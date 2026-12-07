@@ -10,7 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from core.config import DEFAULT_ROOT, ENV_VAR, SOURCE_ROOT, SUBDIRS, ConfigError, Settings
 from core.market import SHANGHAI, normalize_symbol, now_shanghai
@@ -87,6 +87,8 @@ from report import (
     ExportedDashboard,
     ExportedFactorIndex,
     ExportedFactorReport,
+    ExportedMultiFactorIndex,
+    ExportedMultiFactorReport,
     ExportedPublicSite,
     ExportedReport,
     PublicSiteCommitResult,
@@ -95,32 +97,45 @@ from report import (
     export_dashboard,
     export_factor_index,
     export_factor_report,
+    export_multifactor_index,
+    export_multifactor_report,
     export_public_site,
     export_report,
     render_chat_summary,
     scan_factor_report_files,
+    scan_multifactor_report_files,
 )
 from research import (
     DEFAULT_ANCHOR_FACTORS,
+    DEFAULT_STRESS_WINDOWS,
     BufferedBacktestSpec,
     PreprocessSpec,
     UniverseSpec,
+    allocate_multifactor_report_path,
     allocate_research_report_path,
     assert_isolated_research_path,
     cancel_factor_study_job,
+    cancel_multifactor_study_job,
     compare_forward_accounts,
     get_factor_study_job,
+    get_multifactor_study_job,
     list_arena_reports,
     list_experiments,
     list_factor_studies,
     list_factor_study_jobs,
     list_mining_runs,
+    list_multifactor_studies,
+    list_multifactor_study_jobs,
     load_experiment,
     load_factor_study,
+    load_multifactor_study,
     mine_factors,
+    multifactor_reports_dir,
     research_reports_dir,
+    run_multifactor_study,
     run_single_factor_study,
     start_factor_study_job,
+    start_multifactor_study_job,
 )
 from strategies import (
     StrategyRegistry,
@@ -2189,24 +2204,69 @@ def execute_research_experiments(
     factor_id: str | None = None,
     verdict: str | None = None,
     include_jobs: bool = False,
+    kind: str = "all",
+    scheme_id: str | None = None,
+    stage: str | None = None,
 ) -> dict[str, Any]:
-    """只读列举自动因子挖掘实验、单因子七步研究档案、挖掘轮次、赛马报告与可选后台研究任务。"""
+    """只读列举自动因子挖掘实验、单因子七步研究、多因子合成研究档案、挖掘轮次、赛马报告与可选后台研究任务。"""
+    if kind not in ("all", "single", "multifactor"):
+        raise EntryError(f"kind 必须为 'all' / 'single' / 'multifactor': {kind!r}")
     cap = max(1, min(int(limit), 100))
-    exps = list_experiments(settings, factor_id=factor_id)
-    studies = list_factor_studies(settings, factor_id=factor_id, verdict=verdict, limit=cap)
-    all_studies_count = len(list_factor_studies(settings, factor_id=factor_id, verdict=verdict, limit=None))
-    runs = list_mining_runs(settings)
-    arenas = list_arena_reports(settings)
-    out: dict[str, Any] = {
-        "experiments": exps[:cap],
-        "experiments_count": len(exps),
-        "factor_studies": studies[:cap],
-        "factor_studies_count": all_studies_count,
-        "mining_runs": runs[:cap],
-        "arena_reports": arenas[:cap],
-    }
+
+    out: dict[str, Any] = {"kind": kind}
+    if kind in ("all", "single"):
+        exps = list_experiments(settings, factor_id=factor_id)
+        studies = list_factor_studies(settings, factor_id=factor_id, verdict=verdict, limit=cap)
+        all_studies_count = len(list_factor_studies(settings, factor_id=factor_id, verdict=verdict, limit=None))
+        runs = list_mining_runs(settings)
+        arenas = list_arena_reports(settings)
+        out.update(
+            {
+                "experiments": exps[:cap],
+                "experiments_count": len(exps),
+                "factor_studies": studies[:cap],
+                "factor_studies_count": all_studies_count,
+                "mining_runs": runs[:cap],
+                "arena_reports": arenas[:cap],
+            }
+        )
+    else:
+        out.update(
+            {
+                "experiments": [],
+                "experiments_count": 0,
+                "factor_studies": [],
+                "factor_studies_count": 0,
+                "mining_runs": [],
+                "arena_reports": [],
+            }
+        )
+
+    if kind in ("all", "multifactor"):
+        mf_all = list_multifactor_studies(
+            settings,
+            scheme_id=scheme_id,
+            stage=stage,
+            verdict=verdict,
+            limit=None,
+        )
+        if factor_id is not None:
+            mf_all = [
+                m
+                for m in mf_all
+                if any(str(c.get("factor_id") or "") == factor_id for c in (m.get("components") or ()))
+            ]
+        out["multifactor_studies"] = mf_all[:cap]
+        out["multifactor_studies_count"] = len(mf_all)
+    else:
+        out["multifactor_studies"] = []
+        out["multifactor_studies_count"] = 0
+
     if include_jobs:
-        out["factor_study_jobs"] = list_factor_study_jobs(settings, limit=cap)
+        if kind in ("all", "single"):
+            out["factor_study_jobs"] = list_factor_study_jobs(settings, limit=cap)
+        if kind in ("all", "multifactor"):
+            out["multifactor_study_jobs"] = list_multifactor_study_jobs(settings, limit=cap)
     return out
 
 
@@ -2562,3 +2622,299 @@ def execute_research_factor_study(
         )
         payload["report"] = rep
     return payload
+
+
+def execute_research_multifactor_study_job_start(
+    settings: Settings,
+    primary_spec: Any,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """启动独立后台子进程运行多因子合成与消融研究（mfjob_...），立即返回 job_id。"""
+    return start_multifactor_study_job(settings, primary_spec, **kwargs)
+
+
+def execute_research_multifactor_study_job_get(settings: Settings, job_id: str) -> dict[str, Any]:
+    """查询单个后台多因子研究任务状态与结果。"""
+    return get_multifactor_study_job(settings, job_id)
+
+
+def execute_research_multifactor_study_job_list(
+    settings: Settings,
+    *,
+    limit: int = 20,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """列举后台多因子研究任务清单。"""
+    return list_multifactor_study_jobs(settings, limit=limit, status=status)
+
+
+def execute_research_multifactor_study_job_cancel(settings: Settings, job_id: str) -> dict[str, Any]:
+    """取消运行中的后台多因子研究任务。"""
+    return cancel_multifactor_study_job(settings, job_id)
+
+
+def _backfill_missing_multifactor_reports(
+    settings: Settings,
+    *,
+    overwrite: bool = False,
+    now: datetime | None = None,
+    skip_study_ids: Iterable[str] = (),
+) -> list[str]:
+    """为研究库中历史多因子研究批量零重算补导离线报告（overwrite=True 时原位重导存量报告）。"""
+    rep_dir = multifactor_reports_dir(settings)
+    existing_map = scan_multifactor_report_files(rep_dir)
+    all_html_names = (
+        [p.name for p in rep_dir.iterdir() if p.is_file() and p.suffix.lower() == ".html" and not p.name.startswith(".")]
+        if rep_dir.is_dir()
+        else []
+    )
+    skip_set = {str(x).strip() for x in skip_study_ids if str(x).strip()}
+    backfilled: list[str] = []
+    for item in list_multifactor_studies(settings, limit=None):
+        st_id = str(item.get("study_id") or "").strip()
+        if not st_id or st_id in skip_set:
+            continue
+        matched_existing = existing_map.get(st_id)
+        if matched_existing is None:
+            for fn in sorted(all_html_names, reverse=True):
+                if fn.startswith(f"{st_id}_"):
+                    matched_existing = fn
+                    break
+        if matched_existing is not None and not overwrite:
+            continue
+        st_payload = load_multifactor_study(settings, st_id)
+        if overwrite and matched_existing is not None:
+            st_dest = assert_isolated_research_path(settings, rep_dir / matched_existing)
+        else:
+            st_dest = allocate_multifactor_report_path(settings, st_id, overwrite=overwrite)
+        exported = export_multifactor_report(
+            settings,
+            st_payload,
+            output_path=st_dest,
+            overwrite=overwrite,
+            now=now,
+            refresh_index=False,
+        )
+        existing_map[st_id] = exported.html_filename
+        if exported.html_filename not in all_html_names:
+            all_html_names.append(exported.html_filename)
+        backfilled.append(st_id)
+    return backfilled
+
+
+def execute_research_multifactor_report(
+    settings: Settings,
+    *,
+    study_id: str | None = None,
+    scheme_id: str | None = None,
+    output_path: str | Path | None = None,
+    overwrite: bool = False,
+    rebuild_index: bool = False,
+    backfill_missing: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """只读加载已落盘多因子研究档案，导出离线脱敏 HTML 报告并自动刷新总索引；无参数时一键重刷多因子总索引。"""
+    sid = study_id.strip() if isinstance(study_id, str) and study_id.strip() else None
+    scid = scheme_id.strip() if isinstance(scheme_id, str) and scheme_id.strip() else None
+
+    if sid is not None and scid is not None:
+        raise EntryError("study_id 与 scheme_id 不能同时指定，请二选一")
+
+    if sid is None and scid is None:
+        resolved_out = (
+            assert_isolated_research_path(settings, output_path)
+            if output_path is not None
+            else None
+        )
+        backfilled_ids: list[str] = []
+        if backfill_missing:
+            backfilled_ids = _backfill_missing_multifactor_reports(
+                settings,
+                overwrite=overwrite,
+                now=now,
+            )
+        idx: ExportedMultiFactorIndex = export_multifactor_index(
+            settings,
+            output_path=resolved_out,
+            now=now,
+        )
+        vc = idx.verdict_counts
+        summary_lines = [
+            f"【多因子研究总索引已刷新】共 {idx.total_schemes} 份多因子研究方案，已关联报告 {idx.with_report_count} 份，"
+            f"样本内消融×调仓频率网格累计 {idx.in_sample_grid_count} 条。",
+            f"- 评级分布：合格候选 {vc.get('pass', 0)} | 观察待定 {vc.get('watch', 0)} | 淘汰 {vc.get('reject', 0)}",
+        ]
+        if backfilled_ids:
+            action_lbl = "已重导/补导多因子报告" if overwrite else "已补导缺失多因子报告"
+            summary_lines.append(f"- {action_lbl}：{len(backfilled_ids)} 份")
+        summary_lines.append(f"- 离线总索引页：data/research/multifactor_reports/{idx.html_filename}")
+        return {
+            "mode": "index_only",
+            "index_html_filename": idx.html_filename,
+            "index_html_path": str(idx.html_path),
+            "index_rel_path": f"data/research/multifactor_reports/{idx.html_filename}",
+            "total_schemes": idx.total_schemes,
+            "with_report_count": idx.with_report_count,
+            "in_sample_grid_count": idx.in_sample_grid_count,
+            "verdict_counts": dict(idx.verdict_counts),
+            "backfilled_count": len(backfilled_ids),
+            "backfilled_study_ids": backfilled_ids,
+            "chat_summary": "\n".join(summary_lines),
+        }
+
+    if sid is not None:
+        payload = load_multifactor_study(settings, sid)
+        report_id = sid
+    else:
+        assert scid is not None
+        studies = list_multifactor_studies(settings, scheme_id=scid, limit=1)
+        if not studies:
+            raise EntryError(f"未找到方案 {scid!r} 的已落盘多因子研究档案，请先运行 multifactor-study --save")
+        target_sid = str(studies[0]["study_id"])
+        payload = load_multifactor_study(settings, target_sid)
+        report_id = target_sid
+
+    dest = allocate_multifactor_report_path(
+        settings,
+        report_id,
+        output_path=output_path,
+        overwrite=overwrite,
+    )
+    exported: ExportedMultiFactorReport = export_multifactor_report(
+        settings,
+        payload,
+        output_path=dest,
+        overwrite=overwrite,
+        now=now,
+        refresh_index=not backfill_missing,
+    )
+    backfilled_ids = []
+    index_path = exported.index_html_path
+    index_filename = exported.index_html_filename
+    if backfill_missing:
+        backfilled_ids = _backfill_missing_multifactor_reports(
+            settings,
+            overwrite=overwrite,
+            now=now,
+            skip_study_ids=(report_id,),
+        )
+        idx_after = export_multifactor_index(settings, now=now)
+        index_path = idx_after.html_path
+        index_filename = idx_after.html_filename
+    elif rebuild_index and index_path is None:
+        idx_after = export_multifactor_index(settings, now=now)
+        index_path = idx_after.html_path
+        index_filename = idx_after.html_filename
+
+    out: dict[str, Any] = {
+        "study_id": exported.study_id,
+        "scheme_id": exported.scheme_id,
+        "verdict": exported.verdict,
+        "verdict_label": exported.verdict_label,
+        "verdict_summary": exported.view.verdict_summary,
+        "html_filename": exported.html_filename,
+        "html_path": str(exported.html_path),
+        "report_rel_path": f"data/research/multifactor_reports/{exported.html_filename}",
+        "index_html_filename": index_filename,
+        "index_html_path": str(index_path) if index_path is not None else None,
+        "index_rel_path": f"data/research/multifactor_reports/{index_filename}" if index_filename else None,
+        "chat_summary": exported.chat_summary,
+    }
+    if backfill_missing:
+        out["backfilled_count"] = len(backfilled_ids)
+        out["backfilled_study_ids"] = backfilled_ids
+    return out
+
+
+def _normalize_stress_windows(
+    stress_windows: Sequence[Any] | None,
+) -> tuple[tuple[str, str, str], ...]:
+    if stress_windows is None:
+        return DEFAULT_STRESS_WINDOWS
+    out: list[tuple[str, str, str]] = []
+    for item in stress_windows:
+        if isinstance(item, Mapping):
+            name = str(item.get("name") or "").strip()
+            s_iso = parse_iso_date(item.get("start_date"), "stress_windows.start_date").isoformat()
+            e_iso = parse_iso_date(item.get("end_date"), "stress_windows.end_date").isoformat()
+        elif isinstance(item, (list, tuple)) and len(item) == 3:
+            name = str(item[0] or "").strip()
+            s_iso = parse_iso_date(item[1], "stress_windows.start_date").isoformat()
+            e_iso = parse_iso_date(item[2], "stress_windows.end_date").isoformat()
+        else:
+            raise EntryError(f"stress_windows 条目格式无效（需为 [name, start_date, end_date] 或对象）: {item!r}")
+        if not name:
+            raise EntryError("stress_windows.name 不能为空")
+        if s_iso > e_iso:
+            raise EntryError(f"stress_windows 起止日期倒挂: {name} ({s_iso} > {e_iso})")
+        out.append((name, s_iso, e_iso))
+    return tuple(out)
+
+
+def execute_research_multifactor_study(
+    settings: Settings,
+    primary_spec: Any,
+    *,
+    ablation_specs: Sequence[Any] = (),
+    start_date: str | date = "2015-01-01",
+    end_date: str | date = "2026-11-27",
+    train_end: str | date = "2020-12-31",
+    valid_end: str | date = "2023-12-31",
+    top_n: int = 50,
+    buffer_size: int = 150,
+    max_per_industry: int = 10,
+    rebalance_freqs: Sequence[int] = (1, 5, 10, 20),
+    execution_price_mode: str = "open",
+    backend: str = "auto",
+    compare_uncapped_industry: bool = True,
+    neighbor_top_ns: Sequence[int] = (),
+    stress_windows: Sequence[Any] | None = None,
+    attach_datasets: str | Sequence[str] | None = None,
+    run_backtest: bool = True,
+    run_random_baseline: bool = False,
+    random_baseline_trials: int = 20,
+    save: bool = True,
+    export_report: bool = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """执行标准初池多因子合成、三级消融/调仓频率横评与样本内盲选冻结，可选自动落盘并导出离线 HTML 报告。"""
+    s_iso = parse_iso_date(start_date, "start_date").isoformat()
+    e_iso = parse_iso_date(end_date, "end_date").isoformat()
+    tr_e_iso = parse_iso_date(train_end, "train_end").isoformat()
+    va_e_iso = parse_iso_date(valid_end, "valid_end").isoformat()
+    eff_sw = _normalize_stress_windows(stress_windows)
+    eff_save = bool(save or export_report)
+    res = run_multifactor_study(
+        settings,
+        primary_spec,
+        ablation_specs=ablation_specs,
+        start_date=s_iso,
+        end_date=e_iso,
+        train_end=tr_e_iso,
+        valid_end=va_e_iso,
+        top_n=int(top_n),
+        buffer_size=int(buffer_size),
+        max_per_industry=int(max_per_industry),
+        rebalance_freqs=tuple(int(f) for f in rebalance_freqs),
+        execution_price_mode=str(execution_price_mode),
+        backend=backend,
+        compare_uncapped_industry=bool(compare_uncapped_industry),
+        neighbor_top_ns=tuple(int(k) for k in (neighbor_top_ns or ())),
+        stress_windows=eff_sw,
+        attach_datasets=attach_datasets,
+        run_backtest=bool(run_backtest),
+        run_random_baseline=bool(run_random_baseline),
+        random_baseline_trials=int(random_baseline_trials),
+        save=eff_save,
+    )
+    payload = res.to_dict()
+    payload["summary_text"] = res.format_summary()
+    if export_report:
+        rep = execute_research_multifactor_report(
+            settings,
+            study_id=res.study_id,
+            now=now,
+        )
+        payload["report"] = rep
+    return payload
+

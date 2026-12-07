@@ -54,6 +54,9 @@ from entry.workspace import (
     execute_research_factor_study_job_get,
     execute_research_factor_study_job_start,
     execute_research_mine,
+    execute_research_multifactor_report,
+    execute_research_multifactor_study,
+    execute_research_multifactor_study_job_start,
     execute_review,
     list_strategy_summaries,
     run_data_doctor,
@@ -279,6 +282,101 @@ def _optional_horizons(args: dict[str, Any], key: str = "horizons") -> tuple[int
         if item not in out:
             out.append(item)
     return tuple(out)
+
+
+def _optional_int_list(
+    args: dict[str, Any],
+    key: str,
+    *,
+    minimum: int,
+    maximum: int,
+    max_len: int = 16,
+    allow_empty: bool = False,
+) -> tuple[int, ...] | None:
+    if key not in args or args[key] is None:
+        return None
+    raw = args[key]
+    if not isinstance(raw, list):
+        raise ValueError(f"参数 {key!r} 必须为整数数组")
+    if not raw and not allow_empty:
+        raise ValueError(f"参数 {key!r} 不能为空数组")
+    if len(raw) > max_len:
+        raise ValueError(f"参数 {key!r} 最多允许 {max_len} 项")
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int) or item < minimum or item > maximum:
+            raise ValueError(f"参数 {key!r} 元素必须为 {minimum}..{maximum} 的整数: {item!r}")
+        if item not in out:
+            out.append(item)
+    return tuple(out)
+
+
+def _optional_dict_list(args: dict[str, Any], key: str) -> list[dict[str, Any]] | None:
+    if key not in args or args[key] is None:
+        return None
+    raw = args[key]
+    if not isinstance(raw, list):
+        raise ValueError(f"参数 {key!r} 必须为对象数组")
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError(f"参数 {key!r} 数组元素必须为 JSON 对象")
+        out.append(dict(item))
+    return out
+
+
+def _optional_stress_windows(args: dict[str, Any], key: str = "stress_windows") -> list[Any] | None:
+    if key not in args or args[key] is None:
+        return None
+    raw = args[key]
+    if not isinstance(raw, list):
+        raise ValueError(f"参数 {key!r} 必须为压力窗口数组")
+    return list(raw)
+
+
+def _multifactor_spec_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "scheme_id": {"type": "string", "description": "方案唯一标识（如 mf_b2_capped_ew）。"},
+            "name": {"type": "string", "description": "方案中文名称。"},
+            "stage": {"type": "string", "default": "A", "description": "消融阶段标签（如 A/B/C）。"},
+            "scoring_method": {
+                "type": "string",
+                "enum": ["rank", "zscore"],
+                "default": "rank",
+                "description": "横截面合成口径（默认 rank=[0,100] 百分位；可选 zscore 对照）。",
+            },
+            "components": {
+                "type": "array",
+                "minItems": 1,
+                "description": "因子组分清单（打分/前端硬踢/单边扣分）。",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "factor_id": {"type": "string", "description": "因子 ID。"},
+                        "direction": {"type": "integer", "enum": [-1, 1], "default": 1, "description": "方向（+1 越大越好 / -1 越小越好）。"},
+                        "weight": {"type": "number", "default": 1.0, "description": "简单比例权重（score 角色必填 > 0）。"},
+                        "role": {
+                            "type": "string",
+                            "enum": ["score", "filter_drop", "penalty"],
+                            "default": "score",
+                            "description": "因子分工：score（参与打分）/ filter_drop（前端硬踢）/ penalty（单边只扣不加）。",
+                        },
+                        "cap_quantile": {"type": "number", "description": "可选头部截断分位（如 90.0 防价值陷阱 D10 折返）。"},
+                        "tail_quantile": {"type": "number", "description": "排雷/扣分触发尾部分位（如 90.0 表示踢出/惩罚最差 10%）。"},
+                        "penalty_points": {"type": "number", "default": 0.0, "description": "单边扣分值（penalty 角色生效，其余正常标的记 0 分）。"},
+                        "label": {"type": "string", "description": "可选组分中文说明。"},
+                    },
+                    "required": ["factor_id"],
+                },
+            },
+            "preprocess": {"type": "boolean", "default": True, "description": "是否对组分因子执行 3×MAD + 申万行业 + ln(总市值) OLS 中性化。"},
+            "min_valid_score_factors": {"type": "integer", "minimum": 1, "description": "最少有效打分因子数（缺数保持 null 不填零）。"},
+            "description": {"type": "string", "description": "可选方案中文说明与研究备注。"},
+        },
+        "required": ["scheme_id", "components"],
+    }
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
@@ -733,20 +831,28 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "quant_research_experiments",
-            "description": "只读列举自动因子挖掘全量实验留痕（含失败记录）、单因子七步研究档案、挖掘轮次、赛马报告，以及可选查询/取消后台单因子研究任务。",
+            "description": "只读列举自动因子挖掘全量实验留痕（含失败记录）、单因子七步研究档案、多因子合成研究档案、挖掘轮次、赛马报告，以及可选查询/取消后台单因子（fsjob_）或多因子（mfjob_）研究任务。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["all", "single", "multifactor"],
+                        "default": "all",
+                        "description": "研究类别过滤（all=全部 / single=单因子与挖掘 / multifactor=多因子合成研究，默认 all 保持向后兼容）。",
+                    },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "返回最大条数。"},
-                    "factor_id": {"type": "string", "description": "可选按因子 ID 过滤单因子研究与实验记录。"},
+                    "factor_id": {"type": "string", "description": "可选按因子 ID 过滤单因子研究、实验记录及包含该因子的多因子方案。"},
+                    "scheme_id": {"type": "string", "description": "可选按方案 ID 过滤多因子研究档案。"},
+                    "stage": {"type": "string", "description": "可选按消融阶段（如 A/B/C）过滤多因子研究档案。"},
                     "verdict": {
                         "type": "string",
                         "enum": ["pass", "filter_only", "watch", "reject", "unrated"],
-                        "description": "可选按定性评级过滤单因子研究档案。",
+                        "description": "可选按定性评级过滤单因子或多因子研究档案。",
                     },
-                    "job_id": {"type": "string", "description": "可选查询单个后台异步单因子研究任务的状态、实时进度与结果摘要。"},
-                    "include_jobs": {"type": "boolean", "default": False, "description": "是否在返回中附带后台单因子研究任务清单。"},
-                    "cancel_job_id": {"type": "string", "description": "可选取消指定运行中的后台单因子研究任务 ID。"},
+                    "job_id": {"type": "string", "description": "可选查询单个后台异步研究任务（支持 fsjob_ 与 mfjob_）的状态、实时进度与结果摘要。"},
+                    "include_jobs": {"type": "boolean", "default": False, "description": "是否在返回中附带后台单因子/多因子研究任务清单。"},
+                    "cancel_job_id": {"type": "string", "description": "可选取消指定运行中的后台研究任务 ID（支持 fsjob_ 与 mfjob_）。"},
                 },
                 "additionalProperties": False,
             },
@@ -833,6 +939,83 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "quant_research_multifactor_study",
+            "description": "按标准 PIT 初池运行原生多因子合成研究（Rank [0,100] / Z-Score 合成、cap_quantile 头部截断、filter_drop 前端硬踢与 penalty 单边扣分、A/B/C 消融×调仓频率网格、严格样本内盲选冻结主方案、无行业上限水分对照、持仓只数邻域与同初池随机选股基线），自动隔离落盘 JSON、登记 SQLite 并导出离线 HTML 报告与总索引；长周期建议设 async_job=true 后台运行并用 quant_research_experiments(job_id=...) 追踪。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "primary_spec": _multifactor_spec_schema(),
+                    "ablation_specs": {
+                        "type": "array",
+                        "items": _multifactor_spec_schema(),
+                        "description": "可选多组消融对照方案规格（共享同一次 12 年初池与基础因子预处理，样本内按确定性规则盲选冻结主方案）。",
+                    },
+                    "start_date": {"type": "string", "default": "2015-01-01", "description": "研究起始日 YYYY-MM-DD。"},
+                    "end_date": {"type": "string", "default": "2026-11-27", "description": "研究结束日 YYYY-MM-DD。"},
+                    "train_end": {"type": "string", "default": "2020-12-31", "description": "Train 结束日 YYYY-MM-DD。"},
+                    "valid_end": {"type": "string", "default": "2023-12-31", "description": "Valid 结束日 YYYY-MM-DD。"},
+                    "rebalance_freqs": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1, "maximum": 60},
+                        "default": [1, 5, 10, 20],
+                        "description": "调仓频率网格（交易日间隔列表，默认 [1, 5, 10, 20]）。",
+                    },
+                    "top_n": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "目标持仓只数 Top N（默认 50）。"},
+                    "buffer_size": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 150, "description": "缓冲区大小 Buffer M（默认 150）。"},
+                    "max_per_industry": {"type": "integer", "minimum": 0, "maximum": 500, "default": 10, "description": "单申万一级行业只数上限（默认 10 即 20%；0=不限）。"},
+                    "execution_price_mode": {"type": "string", "enum": ["open", "close"], "default": "open", "description": "撮合价口径（默认 open 次日开盘价）。"},
+                    "compare_uncapped_industry": {"type": "boolean", "default": True, "description": "是否附跑 max_per_industry=0 无行业上限对照以量化行业集中度水分。"},
+                    "neighbor_top_ns": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1, "maximum": 500},
+                        "description": "可选持仓只数邻域对照列表（如 [20, 30, 50]，同步按比例缩放 Buffer 与单行业上限）。",
+                    },
+                    "stress_windows": {
+                        "type": "array",
+                        "description": "可选极端压力窗口列表（每项为 {name, start_date, end_date} 或 [name, start_date, end_date]，默认含 2024.01-02 踩踏期等）。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "start_date": {"type": "string"},
+                                "end_date": {"type": "string"},
+                            },
+                            "required": ["name", "start_date", "end_date"],
+                        },
+                    },
+                    "attach_datasets": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选显式附加扩展 PIT 辅助表（默认按全部组分因子依赖自动挂载）。",
+                    },
+                    "run_backtest": {"type": "boolean", "default": True, "description": "是否运行扣费组合回测与消融/调仓频率横评。"},
+                    "backend": {"type": "string", "enum": ["auto", "rust", "python"], "default": "auto", "description": "回测核后端。"},
+                    "run_random_baseline": {"type": "boolean", "default": False, "description": "是否对冻结主方案运行同初池固定规则随机选股对照基线。"},
+                    "random_baseline_trials": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "随机选股对照试验次数。"},
+                    "save": {"type": "boolean", "default": True, "description": "是否不可变落盘至隔离研究区并登记 SQLite multifactor_studies 表。"},
+                    "export_report": {"type": "boolean", "default": True, "description": "研究完成后是否自动导出离线脱敏多因子 HTML 报告并刷新总索引。"},
+                    "async_job": {"type": "boolean", "default": False, "description": "是否作为独立后台子进程（mfjob_...）异步启动并立即返回 job_id。"},
+                },
+                "required": ["primary_spec"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "quant_research_multifactor_report",
+            "description": "只读加载已落盘多因子研究档案（study_id 或 scheme_id），秒级导出零外链离线脱敏 HTML 多因子报告并自动刷新总索引 data/research/multifactor_reports/index.html；不传 study_id/scheme_id（或设 rebuild_index=true）时一键重刷总索引，支持 backfill_missing=true 零重算补导缺失报告。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "study_id": {"type": "string", "description": "已落盘多因子研究档案 ID（mfstudy_...）。"},
+                    "scheme_id": {"type": "string", "description": "可选按多因子方案 ID 自动选取最新一条已落盘档案（未传 study_id 时生效）。"},
+                    "overwrite": {"type": "boolean", "default": False, "description": "是否允许覆盖同名报告文件（默认自动递增 _r2.html；与 backfill_missing=true 联用时原位重导全部存量报告）。"},
+                    "rebuild_index": {"type": "boolean", "default": False, "description": "是否一键重刷多因子总索引页 data/research/multifactor_reports/index.html（无目标 ID 时默认执行）。"},
+                    "backfill_missing": {"type": "boolean", "default": False, "description": "刷新总索引前是否为多因子研究库中已有 JSON 零重算补导离线 HTML 报告。"},
+                },
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -891,6 +1074,8 @@ class QuantMCPServer:
             "quant_research_arena_forward": self._handle_research_arena_forward,
             "quant_research_factor_study": self._handle_research_factor_study,
             "quant_research_factor_report": self._handle_research_factor_report,
+            "quant_research_multifactor_study": self._handle_research_multifactor_study,
+            "quant_research_multifactor_report": self._handle_research_multifactor_report,
         }
 
     def _current_now(self) -> datetime | None:
@@ -930,6 +1115,7 @@ class QuantMCPServer:
             rep = safe.get("report")
             if isinstance(rep, dict):
                 rep.pop("html_path", None)
+                rep.pop("index_html_path", None)
         return sanitize_data(safe, self._sanitize_ctx(settings))
 
     def _handle_data_doctor(self, args: dict[str, Any]) -> tuple[Any, Settings]:
@@ -1421,8 +1607,13 @@ class QuantMCPServer:
 
     def _handle_research_experiments(self, args: dict[str, Any]) -> tuple[Any, Settings]:
         settings = self._resolve_settings()
+        kind = _optional_str(args, "kind") or "all"
+        if kind not in ("all", "single", "multifactor"):
+            raise ValueError(f"kind 必须为 'all' / 'single' / 'multifactor': {kind!r}")
         limit = _clamp_int(args.get("limit"), default=20, minimum=1, maximum=100)
         factor_id = _optional_str(args, "factor_id")
+        scheme_id = _optional_str(args, "scheme_id")
+        stage = _optional_str(args, "stage")
         verdict = _optional_str(args, "verdict")
         job_id = _optional_str(args, "job_id")
         include_jobs = _optional_bool(args, "include_jobs", False)
@@ -1442,6 +1633,9 @@ class QuantMCPServer:
                 factor_id=factor_id,
                 verdict=verdict,
                 include_jobs=include_jobs,
+                kind=kind,
+                scheme_id=scheme_id,
+                stage=stage,
             ),
             settings,
         )
@@ -1638,6 +1832,197 @@ class QuantMCPServer:
             "index_html_filename": res.get("index_html_filename"),
             "index_rel_path": res.get("index_rel_path"),
             "compare_count": res["compare_count"],
+            "chat_summary": res["chat_summary"],
+        }
+        if "backfilled_count" in res:
+            out["backfilled_count"] = res["backfilled_count"]
+            out["backfilled_study_ids"] = res["backfilled_study_ids"]
+        return out, settings
+
+    def _handle_research_multifactor_study(self, args: dict[str, Any]) -> tuple[Any, Settings]:
+        settings = self._resolve_settings()
+        primary_spec = _optional_dict(args, "primary_spec")
+        if primary_spec is None:
+            raise ValueError("缺少必填对象参数: 'primary_spec'")
+        ablation_specs = _optional_dict_list(args, "ablation_specs") or []
+        start_date = _optional_iso_date(args, "start_date") or "2015-01-01"
+        end_date = _optional_iso_date(args, "end_date") or "2026-11-27"
+        train_end = _optional_iso_date(args, "train_end") or "2020-12-31"
+        valid_end = _optional_iso_date(args, "valid_end") or "2023-12-31"
+        rebalance_freqs = _optional_int_list(
+            args,
+            "rebalance_freqs",
+            minimum=1,
+            maximum=60,
+            max_len=12,
+        ) or (1, 5, 10, 20)
+        top_n = _clamp_int(args.get("top_n"), default=50, minimum=1, maximum=500)
+        buffer_size = _clamp_int(args.get("buffer_size"), default=150, minimum=1, maximum=1000)
+        max_per_ind = _clamp_int(args.get("max_per_industry"), default=10, minimum=0, maximum=500)
+        exec_mode = _optional_str(args, "execution_price_mode") or "open"
+        if exec_mode not in ("open", "close"):
+            raise ValueError(f"execution_price_mode 必须为 'open' 或 'close': {exec_mode!r}")
+        compare_uncapped = _optional_bool(args, "compare_uncapped_industry", True)
+        neighbor_top_ns = (
+            _optional_int_list(
+                args,
+                "neighbor_top_ns",
+                minimum=1,
+                maximum=500,
+                max_len=10,
+                allow_empty=True,
+            )
+            or ()
+        )
+        stress_windows = _optional_stress_windows(args, "stress_windows")
+        attach_datasets = _optional_str_list(args, "attach_datasets")
+        run_backtest = _optional_bool(args, "run_backtest", True)
+        backend = _optional_str(args, "backend") or "auto"
+        run_random_baseline = _optional_bool(args, "run_random_baseline", False)
+        random_trials = _clamp_int(args.get("random_baseline_trials"), default=20, minimum=1, maximum=100)
+        save = _optional_bool(args, "save", True)
+        export_report = _optional_bool(args, "export_report", True)
+        async_job = _optional_bool(args, "async_job", False)
+
+        if async_job:
+            job = execute_research_multifactor_study_job_start(
+                settings,
+                primary_spec,
+                ablation_specs=ablation_specs,
+                start_date=start_date,
+                end_date=end_date,
+                train_end=train_end,
+                valid_end=valid_end,
+                top_n=top_n,
+                buffer_size=buffer_size,
+                max_per_industry=max_per_ind,
+                rebalance_freqs=rebalance_freqs,
+                execution_price_mode=exec_mode,
+                backend=backend,
+                compare_uncapped_industry=compare_uncapped,
+                neighbor_top_ns=neighbor_top_ns,
+                stress_windows=stress_windows,
+                attach_datasets=attach_datasets,
+                run_backtest=run_backtest,
+                run_random_baseline=run_random_baseline,
+                random_baseline_trials=random_trials,
+                save=save,
+                export_report=export_report,
+            )
+            return job, settings
+
+        raw = execute_research_multifactor_study(
+            settings,
+            primary_spec,
+            ablation_specs=ablation_specs,
+            start_date=start_date,
+            end_date=end_date,
+            train_end=train_end,
+            valid_end=valid_end,
+            top_n=top_n,
+            buffer_size=buffer_size,
+            max_per_industry=max_per_ind,
+            rebalance_freqs=rebalance_freqs,
+            execution_price_mode=exec_mode,
+            backend=backend,
+            compare_uncapped_industry=compare_uncapped,
+            neighbor_top_ns=neighbor_top_ns,
+            stress_windows=stress_windows,
+            attach_datasets=attach_datasets,
+            run_backtest=run_backtest,
+            run_random_baseline=run_random_baseline,
+            random_baseline_trials=random_trials,
+            save=save,
+            export_report=export_report,
+            now=self._current_now(),
+        )
+        compact_bts = [
+            {k: v for k, v in b.items() if k != "nav_curve"}
+            for b in (raw.get("backtests") or ())
+        ]
+        rep = raw.get("report") if isinstance(raw.get("report"), dict) else None
+        out = {
+            "study_id": raw["study_id"],
+            "scheme_id": raw["scheme_id"],
+            "scheme_name": raw.get("scheme_name"),
+            "stage": raw.get("stage"),
+            "scoring_method": raw.get("scoring_method"),
+            "frozen_primary_scheme_id": raw.get("frozen_primary_scheme_id"),
+            "frozen_primary_rebalance_days": raw.get("frozen_primary_rebalance_days"),
+            "selection_audit": raw.get("selection_audit"),
+            "verdict": raw.get("verdict"),
+            "verdict_label": raw.get("verdict_label"),
+            "verdict_summary": raw.get("verdict_summary"),
+            "n_trials": raw.get("n_trials"),
+            "required_abs_t_stat": raw.get("required_abs_t_stat"),
+            "adjusted_p_value": raw.get("adjusted_p_value"),
+            "coverage_by_split": raw.get("coverage_by_split"),
+            "ablation_results": raw.get("ablation_results"),
+            "rebalance_freq_results": raw.get("rebalance_freq_results"),
+            "in_sample_grid": raw.get("in_sample_grid"),
+            "uncapped_industry_comparison": raw.get("uncapped_industry_comparison"),
+            "neighbor_backtests": raw.get("neighbor_backtests"),
+            "stress_windows": raw.get("stress_windows"),
+            "random_baseline": raw.get("random_baseline"),
+            "backtests": compact_bts,
+            "gate_checks": raw.get("gate_checks"),
+            "warnings": raw.get("warnings"),
+            "elapsed_sec": raw.get("elapsed_sec"),
+            "summary_text": raw.get("summary_text"),
+            "report": (
+                {
+                    "html_filename": rep["html_filename"],
+                    "report_rel_path": rep["report_rel_path"],
+                    "index_html_filename": rep.get("index_html_filename"),
+                    "index_rel_path": rep.get("index_rel_path"),
+                    "chat_summary": rep["chat_summary"],
+                }
+                if rep is not None
+                else None
+            ),
+        }
+        return out, settings
+
+    def _handle_research_multifactor_report(self, args: dict[str, Any]) -> tuple[Any, Settings]:
+        settings = self._resolve_settings()
+        study_id = _optional_str(args, "study_id")
+        scheme_id = _optional_str(args, "scheme_id")
+        overwrite = _optional_bool(args, "overwrite", False)
+        rebuild_index = _optional_bool(args, "rebuild_index", False)
+        backfill_missing = _optional_bool(args, "backfill_missing", False)
+        res = execute_research_multifactor_report(
+            settings,
+            study_id=study_id,
+            scheme_id=scheme_id,
+            overwrite=overwrite,
+            rebuild_index=rebuild_index,
+            backfill_missing=backfill_missing,
+            now=self._current_now(),
+        )
+        if res.get("mode") == "index_only":
+            return {
+                "mode": "index_only",
+                "index_html_filename": res["index_html_filename"],
+                "index_rel_path": res["index_rel_path"],
+                "total_schemes": res["total_schemes"],
+                "with_report_count": res["with_report_count"],
+                "in_sample_grid_count": res["in_sample_grid_count"],
+                "verdict_counts": res["verdict_counts"],
+                "backfilled_count": res["backfilled_count"],
+                "backfilled_study_ids": res["backfilled_study_ids"],
+                "chat_summary": res["chat_summary"],
+            }, settings
+
+        out: dict[str, Any] = {
+            "study_id": res["study_id"],
+            "scheme_id": res["scheme_id"],
+            "verdict": res["verdict"],
+            "verdict_label": res["verdict_label"],
+            "verdict_summary": res["verdict_summary"],
+            "html_filename": res["html_filename"],
+            "report_rel_path": res["report_rel_path"],
+            "index_html_filename": res.get("index_html_filename"),
+            "index_rel_path": res.get("index_rel_path"),
             "chat_summary": res["chat_summary"],
         }
         if "backfilled_count" in res:

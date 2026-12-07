@@ -3039,6 +3039,7 @@ def run_buffered_factor_backtest(
     industry_col: str = "sw_industry_code",
     split_markers: Sequence[str] = (),
     include_curves: bool = True,
+    on_raw_result: Callable[[str, float, Any], None] | None = None,
 ) -> tuple[BufferedBacktestSummary, ...]:
     """在标准初池打分列上执行 Top-N / Buffer-M 扣费回测（默认不限行业、1x/2x 滑点、对标 H00852.CSI）。"""
     bt_spec = spec or BufferedBacktestSpec()
@@ -3091,6 +3092,8 @@ def run_buffered_factor_backtest(
                 carry_pending_sells=bt_spec.carry_pending_sells,
                 save=False,
             )
+            if on_raw_result is not None:
+                on_raw_result(win_name, float(mult), res)
             m = res.metrics
             b_cmp = next((b for b in res.benchmarks if b.board_code == primary_bench), None)
             p_cmp = next((b for b in res.benchmarks if b.board_code != primary_bench), None)

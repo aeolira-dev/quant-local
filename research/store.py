@@ -97,6 +97,16 @@ def research_jobs_dir(settings: Settings) -> Path:
     return assert_isolated_research_path(settings, research_root(settings) / "_jobs")
 
 
+def multifactor_studies_dir(settings: Settings) -> Path:
+    """返回多因子合成研究档案目录 `<private>/data/research/multifactor_studies/`。"""
+    return assert_isolated_research_path(settings, research_root(settings) / "multifactor_studies")
+
+
+def multifactor_reports_dir(settings: Settings) -> Path:
+    """返回隔离式多因子复盘 HTML 报告目录 `<private>/data/research/multifactor_reports/`。"""
+    return assert_isolated_research_path(settings, research_root(settings) / "multifactor_reports")
+
+
 def assert_isolated_research_path(settings: Settings, target: str | Path) -> Path:
     """代码级硬隔离守卫：确保任何写入路径严格位于 `<private>/data/research/` 内。
 
@@ -267,6 +277,56 @@ def _connect(settings: Settings) -> sqlite3.Connection:
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_factor_studies_created_at ON factor_studies (created_at)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS multifactor_studies ("
+            "study_id TEXT PRIMARY KEY, "
+            "scheme_id TEXT NOT NULL, "
+            "scheme_name TEXT NOT NULL, "
+            "stage TEXT NOT NULL, "
+            "scoring_method TEXT NOT NULL, "
+            "components_json TEXT NOT NULL, "
+            "top_n INTEGER NOT NULL, "
+            "buffer_size INTEGER NOT NULL, "
+            "rebalance_every_n_days INTEGER NOT NULL, "
+            "max_per_industry INTEGER NOT NULL, "
+            "is_frozen_primary INTEGER NOT NULL, "
+            "verdict TEXT NOT NULL, "
+            "passed INTEGER NOT NULL, "
+            "n_trials INTEGER NOT NULL, "
+            "train_start TEXT NOT NULL, "
+            "train_end TEXT NOT NULL, "
+            "valid_start TEXT NOT NULL, "
+            "valid_end TEXT NOT NULL, "
+            "test_start TEXT NOT NULL, "
+            "test_end TEXT NOT NULL, "
+            "test_rank_ic REAL, "
+            "test_icir REAL, "
+            "test_t_nw REAL, "
+            "test_monotonicity_5 REAL, "
+            "is_2x_excess_ann_pct REAL, "
+            "is_2x_ir REAL, "
+            "oos_1x_excess_ann_pct REAL, "
+            "oos_1x_ir REAL, "
+            "oos_2x_excess_ann_pct REAL, "
+            "oos_2x_ir REAL, "
+            "oos_bilateral_turnover_pct REAL, "
+            "mean_top1_industry_pct REAL, "
+            "artifact_rel_path TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, "
+            "elapsed_sec REAL NOT NULL)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_scheme_id ON multifactor_studies (scheme_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_stage ON multifactor_studies (stage)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_verdict ON multifactor_studies (verdict)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_created_at ON multifactor_studies (created_at)"
         )
     return conn
 
@@ -752,16 +812,19 @@ def _extract_study_index_fields(payload: dict[str, Any], rel_path: str) -> dict[
 
 
 def count_total_trials(settings: Settings) -> int:
-    """统计隔离研究库累计试错次数（experiments + factor_studies，含未入库历史 JSON）。"""
+    """统计隔离研究库累计试错次数（experiments + factor_studies + multifactor_studies，含未入库历史 JSON）。"""
     db_file = experiments_db_path(settings)
     exp_cnt = 0
     db_study_ids: set[str] = set()
+    db_mf_ids: set[str] = set()
     if db_file.is_file():
         with closing(_connect(settings)) as conn:
             row_e = conn.execute("SELECT COUNT(*) AS c FROM experiments").fetchone()
             exp_cnt = int(row_e["c"]) if row_e else 0
             rows_s = conn.execute("SELECT study_id FROM factor_studies").fetchall()
             db_study_ids = {str(r["study_id"]) for r in rows_s}
+            rows_mf = conn.execute("SELECT study_id FROM multifactor_studies").fetchall()
+            db_mf_ids = {str(r["study_id"]) for r in rows_mf}
 
     extra_disk = 0
     s_dir = factor_studies_dir(settings)
@@ -776,7 +839,22 @@ def count_total_trials(settings: Settings) -> int:
                     extra_disk += 1
             except (OSError, ValueError):
                 continue
-    return exp_cnt + len(db_study_ids) + extra_disk
+
+    extra_mf_disk = 0
+    mf_dir = multifactor_studies_dir(settings)
+    if mf_dir.is_dir():
+        for path in mf_dir.glob("*.json"):
+            if path.name.startswith("."):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                sid = str(data.get("study_id") or "")
+                if sid and sid not in db_mf_ids:
+                    extra_mf_disk += 1
+            except (OSError, ValueError):
+                continue
+
+    return exp_cnt + len(db_study_ids) + extra_disk + len(db_mf_ids) + extra_mf_disk
 
 
 def save_factor_study_record(settings: Settings, payload: dict[str, Any]) -> Path:
@@ -1048,4 +1126,412 @@ def collect_factor_index_inputs(
     ]
     studies = list_factor_studies(settings, limit=None)
     return registered_factors, studies
+
+
+def _extract_multifactor_study_index_fields(
+    payload: dict[str, Any],
+    rel_path: str,
+) -> dict[str, Any]:
+    """从多因子研究 JSON 字典提取索引摘要字段。"""
+    study_id = str(payload.get("study_id") or "")
+    primary_spec = payload.get("primary_spec") if isinstance(payload.get("primary_spec"), dict) else {}
+    scheme_id = str(
+        payload.get("scheme_id")
+        or payload.get("frozen_primary_scheme_id")
+        or primary_spec.get("scheme_id")
+        or ""
+    )
+    scheme_name = str(payload.get("scheme_name") or primary_spec.get("name") or scheme_id)
+    stage = str(payload.get("stage") or primary_spec.get("stage") or "primary")
+    scoring_method = str(payload.get("scoring_method") or primary_spec.get("scoring_method") or "rank")
+    raw_components = primary_spec.get("components") if isinstance(primary_spec.get("components"), list) else []
+    components = [dict(c) for c in raw_components if isinstance(c, dict)]
+
+    bt_spec = payload.get("backtest_spec") if isinstance(payload.get("backtest_spec"), dict) else {}
+    top_n = int(bt_spec.get("top_n") or 50)
+    buffer_size = int(bt_spec.get("buffer_size") or 150)
+    rebalance_days = int(
+        payload.get("frozen_primary_rebalance_days")
+        or bt_spec.get("rebalance_every_n_days")
+        or 1
+    )
+    max_per_industry = int(bt_spec.get("max_per_industry") or 0)
+    is_frozen_primary = bool(payload.get("is_frozen_primary", True))
+    verdict = str(payload.get("verdict") or "reject")
+    passed = verdict == "pass"
+    n_trials = max(1, int(payload.get("n_trials") or 1))
+
+    split = payload.get("split") if isinstance(payload.get("split"), dict) else {}
+    tr = split.get("train") if isinstance(split.get("train"), dict) else {}
+    va = split.get("valid") if isinstance(split.get("valid"), dict) else {}
+    te = split.get("test") if isinstance(split.get("test"), dict) else {}
+
+    ic_decay = payload.get("ic_decay_by_split") if isinstance(payload.get("ic_decay_by_split"), dict) else {}
+    te_dec = ic_decay.get("test") if isinstance(ic_decay.get("test"), dict) else {}
+    te_pts = te_dec.get("points") if isinstance(te_dec.get("points"), list) else []
+    primary_pt: dict[str, Any] | None = None
+    for pt in te_pts:
+        if isinstance(pt, dict) and int(pt.get("horizon") or 0) == 20:
+            primary_pt = pt
+            break
+    if primary_pt is None and te_pts and isinstance(te_pts[-1], dict):
+        primary_pt = te_pts[-1]
+
+    test_rank_ic = primary_pt.get("rank_ic_mean") if primary_pt else None
+    test_icir = primary_pt.get("icir") if primary_pt else None
+    test_t_nw = primary_pt.get("rank_ic_t_stat") if primary_pt else None
+
+    q5_all = payload.get("quantiles_5") if isinstance(payload.get("quantiles_5"), dict) else {}
+    q5_te = q5_all.get("test") if isinstance(q5_all.get("test"), dict) else {}
+    q5_primary = q5_te.get("20") or q5_te.get(20)
+    if q5_primary is None and q5_te:
+        q5_primary = q5_te[sorted(q5_te.keys(), key=lambda x: int(x))[-1]]
+    test_mono_5 = (
+        q5_primary.get("directional_monotonicity") if isinstance(q5_primary, dict) else None
+    )
+
+    is_2x: dict[str, Any] | None = None
+    oos_1x: dict[str, Any] | None = None
+    oos_2x: dict[str, Any] | None = None
+    for bt in payload.get("backtests") or ():
+        if not isinstance(bt, dict):
+            continue
+        wn = str(bt.get("window_name") or "")
+        mult = float(bt.get("slippage_mult") or 1.0)
+        if wn == "is" and abs(mult - 2.0) < 1e-6 and is_2x is None:
+            is_2x = bt
+        elif wn == "oos":
+            if abs(mult - 1.0) < 1e-6 and oos_1x is None:
+                oos_1x = bt
+            elif abs(mult - 2.0) < 1e-6 and oos_2x is None:
+                oos_2x = bt
+
+    return {
+        "study_id": study_id,
+        "scheme_id": scheme_id,
+        "scheme_name": scheme_name,
+        "stage": stage,
+        "scoring_method": scoring_method,
+        "components": components,
+        "top_n": top_n,
+        "buffer_size": buffer_size,
+        "rebalance_every_n_days": rebalance_days,
+        "max_per_industry": max_per_industry,
+        "is_frozen_primary": is_frozen_primary,
+        "verdict": verdict,
+        "passed": passed,
+        "n_trials": n_trials,
+        "train_start": str(tr.get("start_date") or ""),
+        "train_end": str(tr.get("end_date") or ""),
+        "valid_start": str(va.get("start_date") or ""),
+        "valid_end": str(va.get("end_date") or ""),
+        "test_start": str(te.get("start_date") or ""),
+        "test_end": str(te.get("end_date") or ""),
+        "test_rank_ic": test_rank_ic,
+        "test_icir": test_icir,
+        "test_t_nw": test_t_nw,
+        "test_monotonicity_5": test_mono_5,
+        "is_2x_excess_ann_pct": is_2x.get("excess_annualized_return_pct") if is_2x else None,
+        "is_2x_ir": is_2x.get("information_ratio") if is_2x else None,
+        "oos_1x_excess_ann_pct": oos_1x.get("excess_annualized_return_pct") if oos_1x else None,
+        "oos_1x_ir": oos_1x.get("information_ratio") if oos_1x else None,
+        "oos_2x_excess_ann_pct": oos_2x.get("excess_annualized_return_pct") if oos_2x else None,
+        "oos_2x_ir": oos_2x.get("information_ratio") if oos_2x else None,
+        "oos_bilateral_turnover_pct": (
+            oos_1x.get("bilateral_annualized_turnover_pct") if oos_1x else None
+        ),
+        "mean_top1_industry_pct": (
+            oos_1x.get("mean_top1_industry_pct")
+            if oos_1x
+            else (is_2x.get("mean_top1_industry_pct") if is_2x else None)
+        ),
+        "artifact_rel_path": rel_path,
+        "created_at": str(payload.get("created_at") or ""),
+        "elapsed_sec": float(payload.get("elapsed_sec") or 0.0),
+    }
+
+
+def save_multifactor_study_record(settings: Settings, payload: dict[str, Any]) -> Path:
+    """不可变落盘多因子合成研究档案，并同步登记至 `experiments.sqlite` 的 `multifactor_studies` 表。"""
+    study_id = _validate_safe_id(str(payload.get("study_id") or ""), "study_id")
+    scheme_id = str(
+        payload.get("scheme_id")
+        or payload.get("frozen_primary_scheme_id")
+        or (payload.get("primary_spec") or {}).get("scheme_id")
+        or ""
+    ).strip()
+    if not scheme_id:
+        raise ResearchError("scheme_id 不能为空")
+    safe_sid = re.sub(r"[^A-Za-z0-9_.\-]+", "_", scheme_id)[:48]
+    out_dir = multifactor_studies_dir(settings)
+    artifact_file = assert_isolated_research_path(settings, out_dir / f"{study_id}_{safe_sid}.json")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    payload_text = json.dumps(payload, ensure_ascii=False, indent=2)
+    try:
+        with open(artifact_file, "x", encoding="utf-8") as fp:
+            fp.write(payload_text)
+    except FileExistsError as exc:
+        raise ResearchError(f"多因子研究归档 {study_id} 已存在，不可变留痕禁止原地覆盖") from exc
+
+    rel_path = f"multifactor_studies/{artifact_file.name}"
+    idx = _extract_multifactor_study_index_fields(payload, rel_path)
+    try:
+        with closing(_connect(settings)) as conn:
+            with conn:
+                conn.execute(
+                    "INSERT INTO multifactor_studies ("
+                    "study_id, scheme_id, scheme_name, stage, scoring_method, components_json, "
+                    "top_n, buffer_size, rebalance_every_n_days, max_per_industry, is_frozen_primary, "
+                    "verdict, passed, n_trials, train_start, train_end, valid_start, valid_end, "
+                    "test_start, test_end, test_rank_ic, test_icir, test_t_nw, test_monotonicity_5, "
+                    "is_2x_excess_ann_pct, is_2x_ir, oos_1x_excess_ann_pct, oos_1x_ir, "
+                    "oos_2x_excess_ann_pct, oos_2x_ir, oos_bilateral_turnover_pct, mean_top1_industry_pct, "
+                    "artifact_rel_path, created_at, elapsed_sec"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        idx["study_id"],
+                        idx["scheme_id"],
+                        idx["scheme_name"],
+                        idx["stage"],
+                        idx["scoring_method"],
+                        json.dumps(idx["components"], ensure_ascii=False),
+                        idx["top_n"],
+                        idx["buffer_size"],
+                        idx["rebalance_every_n_days"],
+                        idx["max_per_industry"],
+                        1 if idx["is_frozen_primary"] else 0,
+                        idx["verdict"],
+                        1 if idx["passed"] else 0,
+                        idx["n_trials"],
+                        idx["train_start"],
+                        idx["train_end"],
+                        idx["valid_start"],
+                        idx["valid_end"],
+                        idx["test_start"],
+                        idx["test_end"],
+                        idx["test_rank_ic"],
+                        idx["test_icir"],
+                        idx["test_t_nw"],
+                        idx["test_monotonicity_5"],
+                        idx["is_2x_excess_ann_pct"],
+                        idx["is_2x_ir"],
+                        idx["oos_1x_excess_ann_pct"],
+                        idx["oos_1x_ir"],
+                        idx["oos_2x_excess_ann_pct"],
+                        idx["oos_2x_ir"],
+                        idx["oos_bilateral_turnover_pct"],
+                        idx["mean_top1_industry_pct"],
+                        idx["artifact_rel_path"],
+                        idx["created_at"],
+                        idx["elapsed_sec"],
+                    ),
+                )
+    except Exception:
+        try:
+            artifact_file.unlink()
+        except OSError:
+            pass
+        raise
+
+    return artifact_file
+
+
+def list_multifactor_studies(
+    settings: Settings,
+    *,
+    scheme_id: str | None = None,
+    stage: str | None = None,
+    verdict: str | None = None,
+    limit: int | None = 50,
+) -> list[dict[str, Any]]:
+    """只读列举多因子合成研究档案（合并 SQLite 索引与未入库磁盘 JSON，按创建时间降序；limit=None 返回全量）。"""
+    cap = None if limit is None else max(1, min(int(limit), 200))
+    by_id: dict[str, dict[str, Any]] = {}
+
+    db_file = experiments_db_path(settings)
+    if db_file.is_file():
+        clauses: list[str] = []
+        args: list[Any] = []
+        if scheme_id is not None:
+            clauses.append("scheme_id = ?")
+            args.append(scheme_id)
+        if stage is not None:
+            clauses.append("stage = ?")
+            args.append(stage)
+        if verdict is not None:
+            clauses.append("verdict = ?")
+            args.append(verdict)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with closing(_connect(settings)) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM multifactor_studies {where_sql} ORDER BY created_at DESC, study_id DESC",
+                tuple(args),
+            ).fetchall()
+        for r in rows:
+            sid = str(r["study_id"])
+            try:
+                comps = json.loads(str(r["components_json"] or "[]"))
+            except ValueError:
+                comps = []
+            by_id[sid] = {
+                "study_id": sid,
+                "scheme_id": str(r["scheme_id"]),
+                "scheme_name": str(r["scheme_name"]),
+                "stage": str(r["stage"]),
+                "scoring_method": str(r["scoring_method"]),
+                "components": comps if isinstance(comps, list) else [],
+                "top_n": int(r["top_n"]),
+                "buffer_size": int(r["buffer_size"]),
+                "rebalance_every_n_days": int(r["rebalance_every_n_days"]),
+                "max_per_industry": int(r["max_per_industry"]),
+                "is_frozen_primary": bool(r["is_frozen_primary"]),
+                "verdict": str(r["verdict"]),
+                "passed": bool(r["passed"]),
+                "n_trials": int(r["n_trials"]),
+                "train_start": str(r["train_start"]),
+                "train_end": str(r["train_end"]),
+                "valid_start": str(r["valid_start"]),
+                "valid_end": str(r["valid_end"]),
+                "test_start": str(r["test_start"]),
+                "test_end": str(r["test_end"]),
+                "test_rank_ic": r["test_rank_ic"],
+                "test_icir": r["test_icir"],
+                "test_t_nw": r["test_t_nw"],
+                "test_monotonicity_5": r["test_monotonicity_5"],
+                "is_2x_excess_ann_pct": r["is_2x_excess_ann_pct"],
+                "is_2x_ir": r["is_2x_ir"],
+                "oos_1x_excess_ann_pct": r["oos_1x_excess_ann_pct"],
+                "oos_1x_ir": r["oos_1x_ir"],
+                "oos_2x_excess_ann_pct": r["oos_2x_excess_ann_pct"],
+                "oos_2x_ir": r["oos_2x_ir"],
+                "oos_bilateral_turnover_pct": r["oos_bilateral_turnover_pct"],
+                "mean_top1_industry_pct": r["mean_top1_industry_pct"],
+                "artifact_rel_path": str(r["artifact_rel_path"]),
+                "created_at": str(r["created_at"]),
+                "elapsed_sec": float(r["elapsed_sec"]),
+            }
+
+    mf_dir = multifactor_studies_dir(settings)
+    if mf_dir.is_dir():
+        for path in sorted(mf_dir.glob("*.json"), reverse=True):
+            if path.name.startswith("."):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                sid = str(data.get("study_id") or "")
+                if not sid or sid in by_id:
+                    continue
+                idx = _extract_multifactor_study_index_fields(data, f"multifactor_studies/{path.name}")
+                if scheme_id is not None and idx["scheme_id"] != scheme_id:
+                    continue
+                if stage is not None and idx["stage"] != stage:
+                    continue
+                if verdict is not None and idx["verdict"] != verdict:
+                    continue
+                by_id[sid] = idx
+            except (OSError, ValueError):
+                continue
+
+    items = sorted(
+        by_id.values(),
+        key=lambda x: (str(x.get("created_at") or ""), str(x.get("study_id") or "")),
+        reverse=True,
+    )
+    return items if cap is None else items[:cap]
+
+
+def load_multifactor_study(settings: Settings, study_id: str) -> dict[str, Any]:
+    """只读加载单条不可变多因子研究 JSON 档案（兼容 SQLite 索引与磁盘直读）。"""
+    sid = _validate_safe_id(study_id, "study_id")
+
+    db_file = experiments_db_path(settings)
+    if db_file.is_file():
+        with closing(_connect(settings)) as conn:
+            row = conn.execute(
+                "SELECT artifact_rel_path FROM multifactor_studies WHERE study_id = ?",
+                (sid,),
+            ).fetchone()
+        if row is not None and row["artifact_rel_path"]:
+            candidate = assert_isolated_research_path(
+                settings,
+                research_root(settings) / str(row["artifact_rel_path"]),
+            )
+            if candidate.is_file():
+                return dict(json.loads(candidate.read_text(encoding="utf-8")))
+
+    mf_dir = multifactor_studies_dir(settings)
+    if mf_dir.is_dir():
+        exact = assert_isolated_research_path(settings, mf_dir / f"{sid}.json")
+        if exact.is_file():
+            return dict(json.loads(exact.read_text(encoding="utf-8")))
+        for path in sorted(mf_dir.glob(f"{sid}_*.json")):
+            if path.is_file():
+                resolved = assert_isolated_research_path(settings, path)
+                data = json.loads(resolved.read_text(encoding="utf-8"))
+                if str(data.get("study_id") or "") == sid:
+                    return dict(data)
+
+    raise ResearchError(f"多因子研究归档不存在: {sid}")
+
+
+def allocate_multifactor_report_path(
+    settings: Settings,
+    report_id: str,
+    *,
+    output_path: str | Path | None = None,
+    overwrite: bool = False,
+) -> Path:
+    """在 `<private>/data/research/multifactor_reports/` 中分配不覆盖旧版的隔离 HTML 报告路径。"""
+    if output_path is not None:
+        dest = assert_isolated_research_path(settings, output_path)
+        if dest.exists() and not overwrite:
+            raise ResearchError(f"目标多因子研究报告已存在，拒绝覆盖: {dest.name}")
+        return dest
+
+    safe_id = _validate_safe_id(report_id, "report_id")
+    rep_dir = multifactor_reports_dir(settings)
+    rep_dir.mkdir(parents=True, exist_ok=True)
+    base = assert_isolated_research_path(settings, rep_dir / f"{safe_id}.html")
+    if overwrite or not base.exists():
+        return base
+    rev = 2
+    while True:
+        cand = assert_isolated_research_path(settings, rep_dir / f"{safe_id}_r{rev}.html")
+        if not cand.exists():
+            return cand
+        rev += 1
+
+
+def collect_multifactor_index_inputs(
+    settings: Settings,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """只读聚合全部已落盘多因子研究记录与样本内 消融×调仓频率 网格摘要（零重算，不含本机路径）。"""
+    studies = list_multifactor_studies(settings, limit=None)
+    grid_rows: list[dict[str, Any]] = []
+    seen_grid_keys: set[tuple[str, str, int]] = set()
+    for st in studies:
+        sid = str(st.get("study_id") or "")
+        created_at = str(st.get("created_at") or "")
+        if not sid:
+            continue
+        try:
+            full_payload = load_multifactor_study(settings, sid)
+        except Exception:
+            continue
+        for cell in full_payload.get("in_sample_grid") or ():
+            if not isinstance(cell, dict):
+                continue
+            sc_id = str(cell.get("scheme_id") or "")
+            reb = int(cell.get("rebalance_every_n_days") or 1)
+            key = (sid, sc_id, reb)
+            if key in seen_grid_keys:
+                continue
+            seen_grid_keys.add(key)
+            row = dict(cell)
+            row["study_id"] = sid
+            row["created_at"] = created_at
+            grid_rows.append(row)
+    return studies, grid_rows
+
 

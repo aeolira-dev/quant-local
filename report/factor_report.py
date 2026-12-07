@@ -3469,6 +3469,10 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         "</head>\n"
         "<body>\n"
         '<main class="wrap">\n'
+        '<nav class="top-nav" aria-label="研究总索引双向导航">'
+        '<span class="small muted">单因子研究总索引（data/research/reports/index.html）</span>'
+        '<a href="../multifactor_reports/index.html">切换多因子研究总索引 →</a>'
+        "</nav>\n"
         '<header class="hero v-watch">\n'
         '  <div class="brand">单因子研究报告体系 '
         '<span class="pill pill-verdict">总索引 · 自动同步</span> '

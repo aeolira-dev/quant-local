@@ -766,7 +766,7 @@ class TestBackgroundJobsAndMcpIntegration(unittest.TestCase):
             tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
             assert tools_resp is not None
             tools = tools_resp["result"]["tools"]
-            self.assertEqual(len(tools), 27)
+            self.assertEqual(len(tools), 29)
             for t in tools:
                 self.assertIs(t["inputSchema"]["additionalProperties"], False)
 

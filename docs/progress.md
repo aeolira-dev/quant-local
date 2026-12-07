@@ -12,10 +12,10 @@
   - `strategies/`：可解释两段式策略运行器与 3 套纯代码公开示例策略（`demo_momentum_liquid`、`concept_trend_momentum`、`concept_first_to_second`），零默认大模型调用。
   - `ledger/`：不可变运行归档 `runs/`、SQLite 原子防重认领、原名单 T+N 观察表与整数分前向模拟账本 `accounts/`（A 股 T+1、主板 100 股/科创板 200 股、涨跌停/停牌拒单、全额费率与滑点）。
   - `backtest/`：无幸存者偏差 PIT 历史面板、1:1 换码连续性、财报追溯重述冷静期、跌停/停牌跨日顺延卖出、注册制新股无涨跌幅规则、5 宽基含中证全收益基准超额统计、Top-N 缓冲区调仓、零外部 crate Rust C-ABI v3 核 + Polars 加速、体检与只读云端归档同步流水线。
-  - `research/`：严格时序 `Train/Valid/Test(OOS)` + `embargo_days` 隔离切分、PIT ST 过滤、Newey-West HAC 校正、单因子七步研究流水线、后台研究任务与前向/回测同场赛马。
+  - `research/`：严格时序 `Train/Valid/Test(OOS)` + `embargo_days` 隔离切分、PIT ST 过滤、Newey-West HAC 校正、单因子七步研究流水线、原生多因子合成与三级消融/调仓频率横评流水线（`multifactor_lab.py`，仅样本内盲选冻结主方案、无行业上限水分对照、持仓只数邻域与随机选股对照）、后台异步研究任务（`fsjob_` / `mfjob_`）与前向/回测同场赛马。
   - `news/` & `entry/channels/`：巨潮公告、扶摇快讯与 Tushare 要闻采集归档，以及 Telegram、企业微信、Apprise 薄推送桥与零泄漏检查。
-  - `report/`：离线单文件脱敏 HTML 研报、单因子复盘报告（纯内联 SVG）与自动刷新的单因子总索引页（`data/research/reports/index.html`）、可配置精选策略的多策略总览看板与独立公开静态站脱敏导出器。
-  - `entry/` & `.agents/plugins/quant-local/`：统一 CLI、纯标准库 STDIO MCP 服务（27 个工具，带自动热重载外壳）、定时任务生成与可独立安装的 Antigravity 插件模板。
+  - `report/`：离线单文件脱敏 HTML 研报、单因子复盘报告与总索引（`data/research/reports/index.html`）、多因子合成研究 6 板块离线报告与可检索总索引（`data/research/multifactor_reports/index.html`，含可折叠样本内消融×调仓频率网格并与单因子总索引双向互跳）、可配置精选策略的多策略总览看板与独立公开静态站脱敏导出器。
+  - `entry/` & `.agents/plugins/quant-local/`：统一 CLI、纯标准库 STDIO MCP 服务（29 个工具，带自动热重载外壳）、定时任务生成与可独立安装的 Antigravity 插件模板。
   - `core/config.py`：支持单一 `QUANT_PRIVATE_DIR`、按 `QUANT_PRIVATE_CODE_DIR` / `QUANT_DATA_DIR` / `QUANT_STATE_DIR` 分离覆盖，以及无本机私人目录时的 `QUANT_EPHEMERAL_WORKSPACE=1` 云端/CI 临时工作区模式。
 
 ---
@@ -26,7 +26,7 @@
 | --- | --- | --- | :---: |
 | **Stage 0** | 仓库 Git 基线、AI 规范、需求定稿、架构契约与参考库盘点 | **已完成** | 4 / 4 |
 | **Stage 1** | 第一版最小可用闭环（两段式选股 → 离线 HTML 研报 → 原名单复盘与前向模拟 → CLI/MCP/定时任务） | **已完成** | 7 / 7 |
-| **Stage 2** | 平级扩展（28 数据集、股东 PIT 因子、公开静态站导出、`backtest/` + Rust 核、`research/` 单因子七步研究与复盘报告、`news/` 与多渠道推送、27 工具 MCP 插件） | **已完成** | 全部完成 |
+| **Stage 2** | 平级扩展（28 数据集、股东 PIT 因子、公开静态站导出、`backtest/` + Rust 核、`research/` 单因子七步与原生多因子合成研究及离线复盘报告/总索引、`news/` 与多渠道推送、29 工具 MCP 插件） | **已完成** | 全部完成 |
 
 ---
 
@@ -36,7 +36,7 @@
 - [x] **T1.0–T1.6**：`core/` 配置与数据模型、`data/` 多源适配与健康度路由、`factors/` 独立因子库与拓扑预热、`strategies/` 两段式运行器与 3 套公开策略、`ledger/` 不可变档案与前向模拟账本、`report/` 离线 HTML 研报、`entry/` CLI 与零依赖 STDIO MCP。
 - [x] **T2.1 独立公开静态站导出器**：`report/site_export.py` 支持脱敏归一化净值曲线导出、原子 staging 与 `find_leaks` 零泄漏闸门。
 - [x] **T2.2 历史回测引擎与 Rust v3 加速核**：`backtest/` 涵盖无幸存者偏差 PIT 面板、1:1 换码连续性（`backtest/symbol_continuity.py`）、财报重述冷静期、跌停/停牌跨日顺延卖出、注册制新股无涨跌幅规则、5 宽基含全收益基准对比、Rust C-ABI v3 / Python 同契约 0 分对账、以及云端归档与分钟线增量同步。
-- [x] **T2.3 单因子研究与同场赛马**：`research/` 涵盖 `factor_lab.py` 标准初池与七步检验、`diagnostics.py` 衰减/随机基线对照、`store.py` 实验试错账本、`jobs.py` 后台子进程研究、以及 `report/factor_report.py` 离线单文件复盘报告（全中文可读化口径、对称 1x/2x 滑点指标、术语速查与历史档案兼容重导）与自动刷新的单因子总索引页（`index.html`，支持零参数重刷、缺失补导与 `--overwrite` 批量原位重导）。
+- [x] **T2.3 单因子/多因子研究与同场赛马**：`research/` 涵盖 `factor_lab.py` 标准初池与单因子七步检验、`multifactor_lab.py` 原生多因子合成（`Rank [0,100]` / `Z-Score`、`cap_quantile` 封顶、`filter_drop` 前端硬踢、`penalty` 单边扣分、三级消融×调仓频率横评、严格仅样本内盲选冻结主方案、无行业上限水分对照、持仓只数邻域与压力窗口统计）、`diagnostics.py` 衰减/随机基线对照、`store.py` 实验与 `multifactor_studies` 试错账本、`jobs.py` 单因子/多因子异步子进程（`fsjob_`/`mfjob_`），以及 `report/factor_report.py` 与 `report/multifactor_report.py` 离线单文件复盘报告及双向互跳可检索总索引页（支持零参数重刷、缺失补导与 `--overwrite` 批量原位重导）。
 - [x] **T2.4 新闻情绪与多渠道推送**：`news/` 与 `entry/channels/` 纯标准库落地并接入 CLI/MCP。
 - [x] **公私物理分离与云端开发适配**：公开仓零私人策略/因子与本机路径残留，内置 `tests/test_public_repo_hygiene.py` 自动化防泄漏门禁，支持云端沙盒与 CI 零配置跑通全仓单元测试。
 

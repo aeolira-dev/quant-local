@@ -51,8 +51,13 @@ from entry.workspace import (
     execute_research_experiments,
     execute_research_factor_report,
     execute_research_factor_study,
+    execute_research_factor_study_job_cancel,
+    execute_research_factor_study_job_get,
     execute_research_factor_study_job_start,
     execute_research_mine,
+    execute_research_multifactor_report,
+    execute_research_multifactor_study,
+    execute_research_multifactor_study_job_start,
     execute_review,
     execute_telegram_poll,
     init_workspace,
@@ -1127,20 +1132,67 @@ def _cmd_research_mine(args: argparse.Namespace) -> int:
 
 def _cmd_research_experiments(args: argparse.Namespace) -> int:
     settings = _load_ctx_settings(args)
+    job_id = getattr(args, "job_id", None)
+    cancel_job_id = getattr(args, "cancel_job_id", None)
+    if job_id and cancel_job_id:
+        raise EntryError("--job-id 与 --cancel-job-id 不能同时指定")
+    if cancel_job_id:
+        try:
+            job = execute_research_factor_study_job_cancel(settings, cancel_job_id)
+        except FileNotFoundError as exc:
+            raise EntryError(str(exc)) from exc
+        if args.json:
+            _print_json({"action": "cancel", "job": job})
+            return 0
+        print(f"后台研究任务 {job['job_id']} 取消结果：状态 {job['status']}")
+        return 0
+    if job_id:
+        try:
+            job = execute_research_factor_study_job_get(settings, job_id)
+        except FileNotFoundError as exc:
+            raise EntryError(str(exc)) from exc
+        if args.json:
+            _print_json({"job": job})
+            return 0
+        prog = job.get("progress") or {}
+        target = job.get("scheme_id") or job.get("factor_id") or "—"
+        print(
+            f"后台研究任务：{job['job_id']} [{job['status']}] target={target}｜"
+            f"阶段 {prog.get('phase') or '—'} ({float(prog.get('pct') or 0.0):.1f}%)"
+        )
+        if job.get("study_id"):
+            print(f"- 研究档案：{job['study_id']}")
+        if job.get("error"):
+            print(f"- 错误：{job['error']}")
+        return 0
+
     res = execute_research_experiments(
         settings,
         limit=args.limit,
         factor_id=getattr(args, "factor_id", None),
         verdict=getattr(args, "verdict", None),
         include_jobs=bool(getattr(args, "include_jobs", False)),
+        kind=str(getattr(args, "kind", None) or "all"),
+        scheme_id=getattr(args, "scheme_id", None),
+        stage=getattr(args, "stage", None),
     )
     if args.json:
         _print_json(res)
         return 0
     print(
-        f"研究实验档案：挖掘实验 {res['experiments_count']} 条｜单因子七步研究 {res['factor_studies_count']} 条｜"
+        f"研究实验档案（类别={res.get('kind', 'all')}）：挖掘实验 {res['experiments_count']} 条｜"
+        f"单因子七步研究 {res['factor_studies_count']} 条｜"
+        f"多因子合成研究 {res.get('multifactor_studies_count', 0)} 条｜"
         f"挖掘轮次 {len(res['mining_runs'])} 次｜赛马报告 {len(res['arena_reports'])} 份"
     )
+    for mf in res.get("multifactor_studies") or ():
+        ic_s = f"{float(mf['test_rank_ic']):+.4f}" if mf.get("test_rank_ic") is not None else "—"
+        ex1_s = f"{float(mf['oos_1x_excess_ann_pct']):+.2f}%" if mf.get("oos_1x_excess_ann_pct") is not None else "—"
+        ex2_s = f"{float(mf['oos_2x_excess_ann_pct']):+.2f}%" if mf.get("oos_2x_excess_ann_pct") is not None else "—"
+        print(
+            f"- [MF]    {mf['study_id']} [{mf['verdict']}] {mf['scheme_id']} ({mf.get('stage') or '-'}) | "
+            f"OOS IC={ic_s} | 1x超额={ex1_s} | 2x超额={ex2_s}"
+        )
     for st in res.get("factor_studies") or ():
         ic_s = f"{float(st['test_rank_ic']):+.4f}" if st.get("test_rank_ic") is not None else "—"
         ex_s = f"{float(st['oos_1x_excess_ann_pct']):+.2f}%" if st.get("oos_1x_excess_ann_pct") is not None else "—"
@@ -1276,6 +1328,152 @@ def _cmd_research_factor_report(args: argparse.Namespace) -> int:
         experiment_id=args.experiment_id,
         factor_id=args.factor_id,
         compare_study_ids=compare_ids,
+        output_path=args.output,
+        overwrite=args.overwrite,
+        rebuild_index=bool(getattr(args, "rebuild_index", False)),
+        backfill_missing=bool(getattr(args, "backfill_missing", False)),
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    print(res["chat_summary"])
+    return 0
+
+
+def _load_json_arg(raw: str, label: str) -> Any:
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError(f"{label} 不能为空")
+    if text.startswith("@"):
+        fpath = Path(text[1:]).expanduser()
+        if not fpath.is_file():
+            raise ValueError(f"{label} 指定的 JSON 文件不存在: {fpath.name}")
+        text = fpath.read_text(encoding="utf-8")
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"{label} JSON 解析失败: {exc}") from exc
+
+
+def _parse_int_csv(raw: str, label: str, *, minimum: int = 1, maximum: int = 500) -> tuple[int, ...]:
+    parts = [seg.strip() for seg in str(raw or "").split(",") if seg.strip()]
+    if not parts:
+        raise ValueError(f"{label} 不能为空")
+    out: list[int] = []
+    for part in parts:
+        val = int(part)
+        if val < minimum or val > maximum:
+            raise ValueError(f"{label} 元素必须在 {minimum}..{maximum} 之间: {part!r}")
+        if val not in out:
+            out.append(val)
+    return tuple(out)
+
+
+def _cmd_research_multifactor_study(args: argparse.Namespace) -> int:
+    settings = _load_ctx_settings(args)
+    primary_spec = _load_json_arg(args.spec_json, "--spec-json")
+    if not isinstance(primary_spec, dict):
+        raise ValueError("--spec-json 必须解析为 JSON 对象")
+
+    ablation_specs: list[dict[str, Any]] = []
+    for raw_ab in getattr(args, "ablation_json", None) or ():
+        parsed = _load_json_arg(raw_ab, "--ablation-json")
+        if isinstance(parsed, dict):
+            ablation_specs.append(parsed)
+        elif isinstance(parsed, list):
+            for item in parsed:
+                if not isinstance(item, dict):
+                    raise ValueError("--ablation-json 数组元素必须为 JSON 对象")
+                ablation_specs.append(item)
+        else:
+            raise ValueError("--ablation-json 必须解析为 JSON 对象或对象数组")
+
+    rebalance_freqs = _parse_int_csv(args.rebalance_freqs, "--rebalance-freqs", minimum=1, maximum=60)
+    neighbor_top_ns = (
+        _parse_int_csv(args.neighbor_top_ns, "--neighbor-top-ns", minimum=1, maximum=500)
+        if getattr(args, "neighbor_top_ns", None)
+        else ()
+    )
+    stress_windows = (
+        _load_json_arg(args.stress_windows_json, "--stress-windows-json")
+        if getattr(args, "stress_windows_json", None)
+        else None
+    )
+    if stress_windows is not None and not isinstance(stress_windows, list):
+        raise ValueError("--stress-windows-json 必须解析为 JSON 数组")
+
+    if bool(getattr(args, "async_job", False)):
+        job = execute_research_multifactor_study_job_start(
+            settings,
+            primary_spec,
+            ablation_specs=ablation_specs,
+            start_date=args.start,
+            end_date=args.end,
+            train_end=args.train_end,
+            valid_end=args.valid_end,
+            top_n=args.top_n,
+            buffer_size=args.buffer_size,
+            max_per_industry=args.max_per_industry,
+            rebalance_freqs=rebalance_freqs,
+            execution_price_mode=args.mode,
+            backend=args.backend,
+            compare_uncapped_industry=not args.no_uncapped_compare,
+            neighbor_top_ns=neighbor_top_ns,
+            stress_windows=stress_windows,
+            attach_datasets=args.attach,
+            run_backtest=not args.no_backtest,
+            run_random_baseline=bool(getattr(args, "random_baseline", False)),
+            random_baseline_trials=int(getattr(args, "random_trials", 20)),
+            save=True,
+            export_report=bool(getattr(args, "export_report", False)),
+        )
+        if args.json:
+            _print_json(job)
+            return 0
+        print(f"后台多因子研究任务已启动：{job['job_id']} (scheme={job['scheme_id']}, pid={job.get('pid')})")
+        return 0
+
+    res = execute_research_multifactor_study(
+        settings,
+        primary_spec,
+        ablation_specs=ablation_specs,
+        start_date=args.start,
+        end_date=args.end,
+        train_end=args.train_end,
+        valid_end=args.valid_end,
+        top_n=args.top_n,
+        buffer_size=args.buffer_size,
+        max_per_industry=args.max_per_industry,
+        rebalance_freqs=rebalance_freqs,
+        execution_price_mode=args.mode,
+        backend=args.backend,
+        compare_uncapped_industry=not args.no_uncapped_compare,
+        neighbor_top_ns=neighbor_top_ns,
+        stress_windows=stress_windows,
+        attach_datasets=args.attach,
+        run_backtest=not args.no_backtest,
+        run_random_baseline=bool(getattr(args, "random_baseline", False)),
+        random_baseline_trials=int(getattr(args, "random_trials", 20)),
+        save=bool(args.save),
+        export_report=bool(getattr(args, "export_report", False)),
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    print(res["summary_text"])
+    if isinstance(res.get("report"), dict):
+        print(f"\n离线多因子 HTML 报告已导出：{res['report']['report_rel_path']}")
+        if res["report"].get("index_rel_path"):
+            print(f"多因子研究总索引已刷新：{res['report']['index_rel_path']}")
+    return 0
+
+
+def _cmd_research_multifactor_report(args: argparse.Namespace) -> int:
+    settings = _load_ctx_settings(args)
+    res = execute_research_multifactor_report(
+        settings,
+        study_id=args.study_id,
+        scheme_id=args.scheme_id,
         output_path=args.output,
         overwrite=args.overwrite,
         rebuild_index=bool(getattr(args, "rebuild_index", False)),
@@ -1622,11 +1820,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_res_mine.add_argument("--no-save", action="store_true", help="仅内存演练，不落盘实验记录与草稿")
     p_res_mine.set_defaults(handler=_cmd_research_mine)
 
-    p_res_exp = p_res_sub.add_parser("experiments", parents=[common_flags], help="列举历史挖掘实验与单因子七步研究记录")
+    p_res_exp = p_res_sub.add_parser("experiments", parents=[common_flags], help="列举历史挖掘实验、单因子七步研究、多因子合成研究与后台任务")
+    p_res_exp.add_argument("--kind", choices=("all", "single", "multifactor"), default="all", help="研究类别过滤（默认 all）")
     p_res_exp.add_argument("--limit", type=int, default=20, help="返回最大条数（1-100）")
     p_res_exp.add_argument("--factor-id", default=None, help="可选按因子 ID 过滤")
-    p_res_exp.add_argument("--verdict", choices=("pass", "filter_only", "watch", "reject", "unrated"), default=None, help="可选按定性评级过滤单因子研究")
-    p_res_exp.add_argument("--include-jobs", action="store_true", help="附带后台异步单因子研究任务清单")
+    p_res_exp.add_argument("--scheme-id", default=None, help="可选按多因子方案 ID 过滤")
+    p_res_exp.add_argument("--stage", default=None, help="可选按消融阶段（如 A/B/C）过滤多因子研究")
+    p_res_exp.add_argument("--verdict", choices=("pass", "filter_only", "watch", "reject", "unrated"), default=None, help="可选按定性评级过滤研究档案")
+    p_res_exp.add_argument("--include-jobs", action="store_true", help="附带后台异步单因子/多因子研究任务清单")
+    p_res_exp.add_argument("--job-id", default=None, help="查询单个后台异步研究任务（支持 fsjob_ 与 mfjob_）")
+    p_res_exp.add_argument("--cancel-job-id", default=None, help="取消指定运行中的后台异步研究任务（支持 fsjob_ 与 mfjob_）")
     p_res_exp.set_defaults(handler=_cmd_research_experiments)
 
     p_res_arena = p_res_sub.add_parser("arena-forward", parents=[common_flags], help="多策略/AI 独立前向模拟账户同场赛马对比（自动脱敏）")
@@ -1673,6 +1876,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_res_rep.add_argument("--rebuild-index", action="store_true", help="一键重刷因子总索引页 data/research/reports/index.html（无目标 ID 时默认执行）")
     p_res_rep.add_argument("--backfill-missing", action="store_true", help="刷新总索引前为研究库中已有 JSON 批量补导缺失报告（配合 --overwrite 时一并原位覆盖重导全部历史报告）")
     p_res_rep.set_defaults(handler=_cmd_research_factor_report)
+
+    p_res_mf = p_res_sub.add_parser("multifactor-study", parents=[common_flags], help="运行原生多因子合成、消融/调仓频率横评与样本内盲选冻结研究")
+    p_res_mf.add_argument("--spec-json", required=True, help="主方案 MultiFactorSpec JSON 字符串或 @path/to/spec.json 文件路径")
+    p_res_mf.add_argument("--ablation-json", action="append", default=None, help="可选消融对照方案 JSON（对象/数组或 @file.json，可重复指定）")
+    p_res_mf.add_argument("--start", default="2015-01-01", help="研究起始日 YYYY-MM-DD（默认 2015-01-01）")
+    p_res_mf.add_argument("--end", default="2026-11-27", help="研究结束日 YYYY-MM-DD（默认 2026-11-27）")
+    p_res_mf.add_argument("--train-end", default="2020-12-31", help="Train 结束日 YYYY-MM-DD（默认 2020-12-31）")
+    p_res_mf.add_argument("--valid-end", default="2023-12-31", help="Valid 结束日 YYYY-MM-DD（默认 2023-12-31）")
+    p_res_mf.add_argument("--rebalance-freqs", default="1,5,10,20", help="逗号分隔调仓频率网格（交易日间隔，默认 1,5,10,20）")
+    p_res_mf.add_argument("--top-n", type=int, default=50, help="目标持仓只数 Top N（默认 50）")
+    p_res_mf.add_argument("--buffer-size", type=int, default=150, help="缓冲区大小 Buffer M（默认 150）")
+    p_res_mf.add_argument("--max-per-industry", type=int, default=10, help="单申万一级行业上限只数（默认 10 即 20%%；0=不限）")
+    p_res_mf.add_argument("--mode", choices=("open", "close"), default="open", help="撮合价口径（默认 open）")
+    p_res_mf.add_argument("--no-uncapped-compare", action="store_true", help="跳过 max_per_industry=0 无行业上限对照")
+    p_res_mf.add_argument("--neighbor-top-ns", default=None, help="可选逗号分隔持仓只数邻域对照（如 20,30,50）")
+    p_res_mf.add_argument("--stress-windows-json", default=None, help="可选极端压力窗口 JSON 数组或 @file.json")
+    p_res_mf.add_argument("--attach", default=None, help="可选附加数据集（逗号分隔或 'all'，默认按组分因子自动挂载）")
+    p_res_mf.add_argument("--no-backtest", action="store_true", help="跳过组合扣费回测与网格横评，仅运行综合分 IC/分组统计")
+    p_res_mf.add_argument("--backend", choices=("auto", "rust", "python"), default="auto", help="回测核后端")
+    p_res_mf.add_argument("--random-baseline", action="store_true", help="对冻结主方案附跑同初池固定规则随机选股对照基线")
+    p_res_mf.add_argument("--random-trials", type=int, default=20, help="随机选股对照试验次数（默认 20）")
+    p_res_mf.add_argument("--save", action="store_true", help="保存多因子研究档案至 <private>/data/research/multifactor_studies/ 并登记 SQLite")
+    p_res_mf.add_argument("--export-report", action="store_true", help="自动落盘并导出离线脱敏多因子 HTML 报告及总索引")
+    p_res_mf.add_argument("--async", dest="async_job", action="store_true", help="作为独立后台子进程（mfjob_...）异步启动并返回 job_id")
+    p_res_mf.set_defaults(handler=_cmd_research_multifactor_study)
+
+    p_res_mf_rep = p_res_sub.add_parser("multifactor-report", parents=[common_flags], help="基于已落盘多因子研究档案秒级导出离线脱敏 HTML 报告并刷新多因子总索引")
+    p_res_mf_rep.add_argument("--study-id", default=None, help="多因子研究档案 ID（mfstudy_...）")
+    p_res_mf_rep.add_argument("--scheme-id", default=None, help="按多因子方案 ID 自动选取最新一条已落盘档案")
+    p_res_mf_rep.add_argument("--output", default=None, help="可选输出 HTML 文件路径（须位于研究隔离区内）")
+    p_res_mf_rep.add_argument("--overwrite", action="store_true", help="允许覆盖同名目标文件（默认自动递增 _r2.html；配合 --backfill-missing 原位重导全部存量报告）")
+    p_res_mf_rep.add_argument("--rebuild-index", action="store_true", help="一键重刷多因子总索引页 data/research/multifactor_reports/index.html（无目标 ID 时默认执行）")
+    p_res_mf_rep.add_argument("--backfill-missing", action="store_true", help="刷新总索引前为多因子研究库中已有 JSON 零重算补导离线报告")
+    p_res_mf_rep.set_defaults(handler=_cmd_research_multifactor_report)
 
     return parser
 

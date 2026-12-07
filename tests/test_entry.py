@@ -531,7 +531,7 @@ class McpProtocolTests(unittest.TestCase):
             self.assertEqual(by_id[2][1]["result"], {})
 
             tools = by_id[3][1]["result"]["tools"]
-            self.assertEqual(len(tools), 27)
+            self.assertEqual(len(tools), 29)
             tool_names = {t["name"] for t in tools}
             self.assertTrue(
                 {
@@ -554,6 +554,8 @@ class McpProtocolTests(unittest.TestCase):
                     "quant_research_arena_forward",
                     "quant_research_factor_study",
                     "quant_research_factor_report",
+                    "quant_research_multifactor_study",
+                    "quant_research_multifactor_report",
                 }.issubset(tool_names)
             )
             for t in tools:
@@ -875,7 +877,7 @@ class McpProtocolTests(unittest.TestCase):
             self.assertEqual(by_id[1][1]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION)
             self.assertEqual(by_id[2][0], "line")
             self.assertEqual(by_id[2][1]["result"], {})
-            self.assertEqual(len(by_id[3][1]["result"]["tools"]), 27)
+            self.assertEqual(len(by_id[3][1]["result"]["tools"]), 29)
             acc_res = by_id[4][1]["result"]
             self.assertFalse(acc_res["isError"])
             self.assertEqual(json.loads(acc_res["content"][0]["text"])["count"], 0)

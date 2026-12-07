@@ -1,7 +1,7 @@
 {
   "name": "quant-local",
   "displayName": "Quant Local (A-Share)",
-  "description": "Local A-share quantitative research plugin with 28 standardized datasets (Fuyao, Tushare, Eastmoney, Tencent, Sina, BaoStock), explainable two-stage strategies, unbiased PIT backtests, single-factor 7-step research & review reports, simulated T+1 ledger, news screening, and 27 STDIO MCP tools.",
+  "description": "Local A-share quantitative research plugin with 28 standardized datasets (Fuyao, Tushare, Eastmoney, Tencent, Sina, BaoStock), explainable two-stage strategies, unbiased PIT backtests, single-factor 7-step & native multi-factor synthesis research & offline HTML reports, simulated T+1 ledger, news screening, and 29 STDIO MCP tools.",
   "version": "0.2.1",
   "author": "Quant Local",
   "suggestedPrompts": [
