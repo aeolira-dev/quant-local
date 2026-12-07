@@ -1,0 +1,16 @@
+[package]
+name = "quant_backtest_core"
+version = "0.1.0"
+edition = "2021"
+description = "Integer-cent deterministic A-share portfolio execution kernel (C-ABI cdylib)"
+
+[lib]
+name = "quant_backtest_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

@@ -1,0 +1,416 @@
+"""历史库行级体检、统一字段云端导出、Google Drive 增量同步与盘后调度测试。"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import polars as pl
+
+from backtest import (
+    audit_history_quality,
+    backfill_stock_st,
+    backfill_sw_industry,
+    export_cloud_archive,
+    sync_archive_to_gdrive,
+    sync_daily_cloud_pipeline,
+)
+from core.config import Settings
+from core.market import SHANGHAI
+from core.models import DataResult
+from data.history import update_history
+from entry import build_schedule_specs, execute_cloud_sync, init_workspace
+from entry.cli import main as cli_main
+from entry.workspace import EntryError
+
+
+def _ms(d: date) -> int:
+    return int(datetime.combine(d, time.min, SHANGHAI).timestamp() * 1000)
+
+
+def _setup_sample_history(root: Path, *, bad_ohlc: bool = False, bj_vwap_bad: bool = False) -> Settings:
+    init_workspace(root)
+    settings = Settings(root=root, config={}, _credentials={})
+    src_dir = root / "_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+
+    d1, d2 = date(2026, 6, 11), date(2026, 6, 12)
+    dk_rows = [
+        {
+            "thscode": "603883.SH",
+            "currency": "CNY",
+            "interval": "1d",
+            "adjusted": "none",
+            "date_ms": _ms(d1),
+            "open_price": 26.5,
+            "high_price": 26.8,
+            "low_price": 26.4,
+            "close_price": 26.56,
+            "volume": 1000.0,
+            "turnover": 26560.0,
+        },
+        {
+            "thscode": "603883.SH",
+            "currency": "CNY",
+            "interval": "1d",
+            "adjusted": "none",
+            "date_ms": _ms(d2),
+            "open_price": 19.8,
+            "high_price": 19.0 if bad_ohlc else 20.0,  # bad_ohlc: high < open
+            "low_price": 19.1,
+            "close_price": 19.20,
+            "volume": 2000.0,
+            "turnover": 39000.0,
+        },
+        {
+            "thscode": "920523.BJ",
+            "currency": "CNY",
+            "interval": "1d",
+            "adjusted": "none",
+            "date_ms": _ms(d2),
+            "open_price": 11.7,
+            "high_price": 12.0,
+            "low_price": 11.2,
+            "close_price": 11.34,
+            "volume": 2000.0,
+            "turnover": 19000.0 if bj_vwap_bad else 22800.0,  # 19000/2000=9.5 < 0.98*11.2
+        },
+    ]
+    adj_rows = [
+        {
+            "thscode": "603883.SH",
+            "ex_date_ms": _ms(d2),
+            "dividend_per_share": 0.16,
+            "per_share_bonus": 0.0,
+            "allotment_ratio": 0.0,
+            "allotment_price": 0.0,
+        },
+        {
+            "thscode": "603883.SH",
+            "ex_date_ms": _ms(d2),
+            "dividend_per_share": 0.50,
+            "per_share_bonus": 0.30,
+            "allotment_ratio": 0.0,
+            "allotment_price": 0.0,
+        },
+    ]
+    pl.DataFrame(dk_rows).write_parquet(src_dir / "dk.parquet")
+    pl.DataFrame(
+        adj_rows,
+        schema={
+            "thscode": pl.String,
+            "ex_date_ms": pl.Int64,
+            "dividend_per_share": pl.Float64,
+            "per_share_bonus": pl.Float64,
+            "allotment_ratio": pl.Float64,
+            "allotment_price": pl.Float64,
+        },
+    ).write_parquet(src_dir / "adj.parquet")
+
+    update_history(
+        settings,
+        download=lambda k, d: d.write_bytes((src_dir / ("dk.parquet" if k == "daily-k" else "adj.parquet")).read_bytes()),
+        now=datetime(2026, 6, 12, 16, 5, tzinfo=SHANGHAI),
+    )
+
+    aux = settings.path("data") / "history" / "aux"
+    aux.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"trade_date": ["2026-06-11", "2026-06-12"], "is_open": [1, 1]}, schema={"trade_date": pl.String, "is_open": pl.Int8}).write_parquet(
+        aux / "trade_cal.parquet"
+    )
+    pl.DataFrame(
+        [
+            {"symbol": "603883.SH", "name": "老百姓", "industry": "医药", "list_date": "2015-04-23", "delist_date": None, "list_status": "L"},
+            {"symbol": "920523.BJ", "name": "示例京市", "industry": "制造", "list_date": "2023-01-01", "delist_date": None, "list_status": "L"},
+        ],
+        schema={"symbol": pl.String, "name": pl.String, "industry": pl.String, "list_date": pl.String, "delist_date": pl.String, "list_status": pl.String},
+    ).write_parquet(aux / "stock_list_full.parquet")
+    pl.DataFrame(
+        [{"symbol": "603883.SH", "name": "老百姓", "start_date": "2026-06-01", "end_date": None, "ann_date": "2026-05-30", "change_reason": "其他", "is_st": False, "is_delisting_period": False, "is_risk_warning": False}],
+        schema={"symbol": pl.String, "name": pl.String, "start_date": pl.String, "end_date": pl.String, "ann_date": pl.String, "change_reason": pl.String, "is_st": pl.Boolean, "is_delisting_period": pl.Boolean, "is_risk_warning": pl.Boolean},
+    ).write_parquet(aux / "stock_st.parquet")
+    return settings
+
+
+class ArchiveAndSyncTests(unittest.TestCase):
+    def test_import_backtest_archive_zero_polars(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, backtest, backtest.archive, entry; assert 'polars' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_backfill_stock_st_and_sw_industry_clean_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            init_workspace(ws)
+            settings = Settings(root=ws, config={}, _credentials={})
+            aux = settings.path("data") / "history" / "aux"
+            aux.mkdir(parents=True, exist_ok=True)
+            # 预埋 1 条倒挂 sw_industry 与 1 条未收口 stock_st
+            pl.DataFrame(
+                [{"symbol": "000820.SZ", "industry_code": "801970.SI", "industry_name": "环保", "in_date": "2021-07-30", "out_date": "2011-04-27"}]
+            ).write_parquet(aux / "sw_industry.parquet")
+            pl.DataFrame(
+                [{"symbol": "000877.SZ", "name": "天山股份", "start_date": "2020-01-01", "end_date": None, "ann_date": "2020-01-01", "change_reason": "其他", "is_st": False, "is_delisting_period": False, "is_risk_warning": False}]
+            ).write_parquet(aux / "stock_st.parquet")
+
+            def fake_fetcher(ds: str, st: Settings, **kwargs) -> DataResult:
+                now_dt = datetime(2026, 12, 3, 16, 0, tzinfo=SHANGHAI)
+                if ds == "namechange":
+                    return DataResult(
+                        dataset="namechange",
+                        source="tushare",
+                        endpoint="namechange",
+                        requested_at=now_dt,
+                        records=[
+                            {"ts_code": "000877.SZ", "name": "ST天山", "start_date": "20261204", "end_date": None, "ann_date": "20261203", "change_reason": "ST"},
+                            {"ts_code": "688555.SH", "name": "退市泽达", "start_date": "20230608", "end_date": None, "ann_date": "20230601", "change_reason": "退市整理期"},
+                        ],
+                    )
+                if ds == "sw_industry_all":
+                    return DataResult(
+                        dataset="sw_industry",
+                        source="tushare",
+                        endpoint="index_member_all",
+                        requested_at=now_dt,
+                        records=[
+                            {"ts_code": "600519.SH", "l1_code": "801120.SI", "l1_name": "食品饮料", "in_date": "20010827", "out_date": None},
+                            {"ts_code": "600187.SH", "l1_code": "801970.SI", "l1_name": "环保", "in_date": "20210730", "out_date": "20061207"},
+                        ],
+                    )
+                raise AssertionError(ds)
+
+            st_sum = backfill_stock_st(settings, start_date="2020-01-01", end_date="2026-12-31", fetcher=fake_fetcher)
+            self.assertEqual(st_sum["rows"], 3)
+            st_df = pl.read_parquet(aux / "stock_st.parquet").sort(["symbol", "start_date"])
+            old_ts = st_df.filter((pl.col("symbol") == "000877.SZ") & (pl.col("start_date") == "2020-01-01")).to_dicts()[0]
+            new_ts = st_df.filter((pl.col("symbol") == "000877.SZ") & (pl.col("start_date") == "2026-12-04")).to_dicts()[0]
+            self.assertEqual(old_ts["end_date"], "2026-12-03")
+            self.assertTrue(new_ts["is_st"])
+            del_zd = st_df.filter(pl.col("symbol") == "688555.SH").to_dicts()[0]
+            self.assertTrue(del_zd["is_delisting_period"])
+            self.assertFalse(del_zd["is_st"])
+
+            sw_sum = backfill_sw_industry(settings, fetcher=fake_fetcher)
+            self.assertEqual(sw_sum["removed_inverted_rows"], 2)
+            self.assertEqual(sw_sum["rows"], 1)
+
+    def test_audit_detects_stop_and_bj_review_and_blocks_bad_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_bad = _setup_sample_history(Path(tmp) / "bad_ws", bad_ohlc=True, bj_vwap_bad=True)
+            audit_bad = audit_history_quality(settings_bad, write_report=True)
+            self.assertFalse(audit_bad["ok"])
+            self.assertEqual(audit_bad["stop_count"], 1)
+            self.assertEqual(audit_bad["daily_k"]["bad_ohlc_rows"], 1)
+            self.assertEqual(audit_bad["daily_k"]["vwap_mismatch_bj_rows"], 1)
+            self.assertTrue(Path(audit_bad["report_file"]).is_file())
+            with self.assertRaises(ValueError):
+                export_cloud_archive(settings_bad, run_audit=True)
+
+    def test_export_unified_archive_and_incremental_gdrive_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _setup_sample_history(Path(tmp) / "ok_ws", bad_ohlc=False, bj_vwap_bad=True)
+            exp1 = export_cloud_archive(settings, include_adjusted_daily=True, run_audit=True)
+            self.assertTrue(exp1["audit"]["ok"])
+            self.assertEqual(exp1["audit"]["review_count"], 1)
+
+            arch = Path(exp1["archive_dir"])
+            dk_out = pl.read_parquet(arch / "daily_k" / "year=2026.parquet")
+            self.assertEqual(dk_out.columns, ["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount"])
+            adj_out = pl.read_parquet(arch / "adjustment_events.parquet")
+            self.assertEqual(adj_out.columns, ["symbol", "ex_date", "dividend_per_share", "per_share_bonus", "allotment_ratio", "allotment_price"])
+            self.assertAlmostEqual(adj_out["dividend_per_share"][0], 0.66, places=6)
+            self.assertAlmostEqual(adj_out["per_share_bonus"][0], 0.30, places=6)
+
+            der_out = pl.read_parquet(arch / "adjusted_daily" / "year=2026.parquet").filter(
+                (pl.col("symbol") == "603883.SH") & (pl.col("trade_date") == "2026-06-12")
+            )
+            expected_ref = (26.56 - 0.66) / 1.30
+            self.assertAlmostEqual(der_out["prev_close"][0], expected_ref, places=6)
+            self.assertAlmostEqual(der_out["pct_change"][0], round((19.20 / expected_ref - 1.0) * 100.0, 4), places=4)
+
+            manifest = json.loads((arch / "archive_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["max_trade_date"], "2026-06-12")
+            self.assertIn("daily_k/year=2026.parquet", manifest["files"])
+            self.assertFalse((arch / "aux" / "manifest.json").exists())
+
+            # 再次导出：源文件未变时日线/除权/aux 分区应跳过重写
+            exp2 = export_cloud_archive(settings, include_adjusted_daily=True, run_audit=True)
+            self.assertIn("daily_k/year=2026.parquet", exp2["skipped_files"])
+
+            # 模拟 gdrive CLI 测试增量上传、跳过与原地 update
+            remote_items: dict[str, dict[str, dict]] = {"root": {}}
+            next_id = [1]
+
+            def fake_gdrive(args: list[str]) -> tuple[int, str, str]:
+                if args[:2] == ["readonly", "ls"]:
+                    fid = "root" if len(args) < 3 or args[2].startswith("--") else args[2]
+                    return 0, json.dumps(list(remote_items.get(fid, {}).values())), ""
+                if args[:2] == ["mutate", "mkdir"]:
+                    name = args[2]
+                    pid = args[args.index("--parent") + 1] if "--parent" in args else "root"
+                    nid = f"fld_{next_id[0]}"
+                    next_id[0] += 1
+                    remote_items.setdefault(pid, {})[name] = {
+                        "id": nid,
+                        "name": name,
+                        "mimeType": "application/vnd.google-apps.folder",
+                    }
+                    remote_items[nid] = {}
+                    return 0, f"Created folder: {name} (ID: {nid})", ""
+                if args[:2] == ["mutate", "upload"]:
+                    fpath = Path(args[2])
+                    pid = args[args.index("--parent") + 1]
+                    nid = f"file_{next_id[0]}"
+                    next_id[0] += 1
+                    remote_items[pid][fpath.name] = {
+                        "id": nid,
+                        "name": fpath.name,
+                        "mimeType": "application/octet-stream",
+                    }
+                    return 0, f"Uploaded: {fpath.name} (ID: {nid})", ""
+                if args[:2] == ["mutate", "update"]:
+                    fid = args[2]
+                    return 0, json.dumps({"id": fid, "updated": True}), ""
+                raise AssertionError(f"unexpected args: {args}")
+
+            sync1 = sync_archive_to_gdrive(settings, arch, runner=fake_gdrive)
+            self.assertGreater(sync1["uploaded_count"], 5)
+            self.assertEqual(sync1["updated_count"], 0)
+            self.assertEqual(sync1["skipped_count"], 0)
+
+            sync2 = sync_archive_to_gdrive(settings, arch, runner=fake_gdrive)
+            self.assertEqual(sync2["uploaded_count"], 0)
+            self.assertEqual(sync2["updated_count"], 0)
+            self.assertEqual(sync2["skipped_count"], sync1["uploaded_count"])
+
+            # 修改一个文件后再次同步：仅触发 1 次 mutate update
+            (arch / "COLAB_README.md").write_text("# modified", encoding="utf-8")
+            sync3 = sync_archive_to_gdrive(settings, arch, runner=fake_gdrive)
+            self.assertEqual(sync3["uploaded_count"], 0)
+            self.assertEqual(sync3["updated"], ["COLAB_README.md"])
+            self.assertEqual(sync3["skipped_count"], sync1["uploaded_count"] - 1)
+
+    def test_scheduled_cloud_sync_claim_intraday_guard_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _setup_sample_history(Path(tmp) / "sched_ws")
+            # 盘中禁止触发含日线更新的 cloud-sync
+            with self.assertRaises(EntryError):
+                execute_cloud_sync(
+                    settings,
+                    as_of_date="2026-06-12",
+                    now=datetime(2026, 6, 12, 10, 30, tzinfo=SHANGHAI),
+                )
+
+            def ok_cal_fetcher(ds: str, st: Settings, **kwargs) -> DataResult:
+                return DataResult(
+                    dataset="trade_calendar",
+                    source="tushare",
+                    endpoint="trade_cal",
+                    requested_at=datetime(2026, 6, 12, 16, 12, tzinfo=SHANGHAI),
+                    records=[{"trade_date": "2026-06-12"}],
+                )
+
+            res1 = execute_cloud_sync(
+                settings,
+                as_of_date="2026-06-12",
+                scheduled=True,
+                skip_update=True,
+                skip_aux=True,
+                skip_upload=True,
+                fetcher=ok_cal_fetcher,
+                now=datetime(2026, 6, 12, 16, 12, tzinfo=SHANGHAI),
+            )
+            self.assertFalse(res1["skipped"])
+            self.assertTrue(res1["claimed"])
+
+            res2 = execute_cloud_sync(
+                settings,
+                as_of_date="2026-06-12",
+                scheduled=True,
+                skip_update=True,
+                skip_aux=True,
+                skip_upload=True,
+                fetcher=ok_cal_fetcher,
+                now=datetime(2026, 6, 12, 16, 15, tzinfo=SHANGHAI),
+            )
+            self.assertTrue(res2["skipped"])
+
+            specs = build_schedule_specs(settings)
+            task_names = [s.task_name for s in specs]
+            self.assertIn("QuantLocal_cloud_archive_sync", task_names)
+            self.assertIn("QuantLocal_cloud_catchup_sync", task_names)
+            catchup_spec = next(s for s in specs if s.task_name == "QuantLocal_cloud_catchup_sync")
+            self.assertEqual(catchup_spec.trigger_time, "20:30")
+            self.assertIn("--catchup", catchup_spec.command_args)
+
+            # 同一交易日：16:12 cloud_archive 认领后，20:30 cloud_catchup 仍可独立认领并防重复
+            res_cu1 = execute_cloud_sync(
+                settings,
+                as_of_date="2026-06-12",
+                scheduled=True,
+                catchup=True,
+                skip_aux=True,
+                skip_upload=True,
+                include_minute=False,
+                fetcher=ok_cal_fetcher,
+                now=datetime(2026, 6, 12, 20, 30, tzinfo=SHANGHAI),
+            )
+            # catchup 默认开启 include_minute，在无 minute_fetcher / 无 tushare token 下由测试单独覆盖；这里测试独立 claim 即可
+            self.assertFalse(res_cu1["skipped"])
+            self.assertTrue(res_cu1["claimed"])
+            res_cu2 = execute_cloud_sync(
+                settings,
+                as_of_date="2026-06-12",
+                scheduled=True,
+                catchup=True,
+                skip_aux=True,
+                skip_upload=True,
+                include_minute=False,
+                fetcher=ok_cal_fetcher,
+                now=datetime(2026, 6, 12, 20, 35, tzinfo=SHANGHAI),
+            )
+            self.assertTrue(res_cu2["skipped"])
+
+            # 验证 sync_daily_cloud_pipeline(include_minute=True) 在日配额耗尽时不阻断日线与辅助归档主流程
+            from backtest.minute_archive import MinuteDailyQuotaError
+
+            def quota_min_fetcher(syms, day_iso: str, ts_freq: str):
+                raise MinuteDailyQuotaError("quota full")
+
+            pipe_res = sync_daily_cloud_pipeline(
+                settings,
+                update_daily_history=False,
+                backfill_aux=False,
+                upload=False,
+                include_minute=True,
+                minute_freqs=("5m",),
+                minute_fetcher=quota_min_fetcher,
+            )
+            self.assertTrue(pipe_res["ok"])
+            self.assertFalse(pipe_res["minute_sync"]["ok"])
+            self.assertIn("quota full", pipe_res["minute_sync"]["quota_exhausted"])
+
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = cli_main(["--root", str(settings.root), "backtest", "audit", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,36 @@
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime & private artifacts (must stay outside repo; ignore defensively)
+.tmp/
+.tmp-*/
+tmp/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.parquet
+*.log
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "quant-local": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--extra",
+        "baostock",
+        "--directory",
+        "<path-to-quant-local-repo>",
+        "python",
+        "-m",
+        "entry",
+        "mcp"
+      ]
+    }
+  }
+}

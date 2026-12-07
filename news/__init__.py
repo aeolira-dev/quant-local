@@ -1,0 +1,98 @@
+"""平级独立新闻/公告与舆情情绪模块（纯 Python 标准库，零 polars/apprise 导入）。"""
+
+from news.cninfo import (
+    HARD_TOTAL_LIMIT,
+    MAX_PAGES,
+    PAGE_SIZE,
+    build_cninfo_pdf_url,
+    fetch_cninfo_announcements,
+    load_cninfo_stock_map,
+    query_cninfo_top_search,
+    resolve_cninfo_org_id,
+)
+from news.fuyao_news import (
+    extract_encoded_seq,
+    fetch_fuyao_article_detail,
+    fetch_fuyao_flash,
+    fetch_fuyao_hot_topics,
+    fetch_fuyao_stock_news,
+)
+from news.models import (
+    NEWS_CATEGORIES,
+    NEWS_SOURCES,
+    TIME_PRECISIONS,
+    NewsFetchResult,
+    NewsItem,
+    SentimentBrief,
+    classify_time_precision,
+    filter_items_pit,
+    is_item_available_pit,
+    normalize_title_key,
+    strip_html,
+)
+from news.sentiment import (
+    build_sentiment_brief,
+    deduplicate_items,
+    filter_noise_items,
+    is_noise_item,
+    items_to_text_evidences,
+    score_item_sentiment,
+    score_items,
+)
+from news.service import (
+    collect_news,
+    get_news_brief,
+    make_evidence_extractor,
+    render_news_brief,
+)
+from news.store import (
+    archive_db_path,
+    archive_stats,
+    query_news_items,
+    upsert_news_items,
+)
+from news.tushare_news import MAX_ROWS_PER_CALL, fetch_tushare_major_news
+
+__all__ = [
+    "HARD_TOTAL_LIMIT",
+    "MAX_PAGES",
+    "MAX_ROWS_PER_CALL",
+    "NEWS_CATEGORIES",
+    "NEWS_SOURCES",
+    "PAGE_SIZE",
+    "TIME_PRECISIONS",
+    "NewsFetchResult",
+    "NewsItem",
+    "SentimentBrief",
+    "archive_db_path",
+    "archive_stats",
+    "build_cninfo_pdf_url",
+    "build_sentiment_brief",
+    "classify_time_precision",
+    "collect_news",
+    "deduplicate_items",
+    "extract_encoded_seq",
+    "fetch_cninfo_announcements",
+    "fetch_fuyao_article_detail",
+    "fetch_fuyao_flash",
+    "fetch_fuyao_hot_topics",
+    "fetch_fuyao_stock_news",
+    "fetch_tushare_major_news",
+    "filter_items_pit",
+    "filter_noise_items",
+    "get_news_brief",
+    "is_item_available_pit",
+    "is_noise_item",
+    "items_to_text_evidences",
+    "load_cninfo_stock_map",
+    "make_evidence_extractor",
+    "normalize_title_key",
+    "query_cninfo_top_search",
+    "query_news_items",
+    "render_news_brief",
+    "resolve_cninfo_org_id",
+    "score_item_sentiment",
+    "score_items",
+    "strip_html",
+    "upsert_news_items",
+]

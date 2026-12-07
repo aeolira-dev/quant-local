@@ -1,0 +1,984 @@
+"""本机私人多策略总览看板生成器（纯标准库单文件离线 HTML，零外链，只读 ledger 公开接口）。"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+import html
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+from core.config import Settings
+from core.market import SHANGHAI, now_shanghai
+from ledger import (
+    OBSERVATION_DISCLAIMER,
+    AccountSnapshot,
+    AccountState,
+    LedgerEvent,
+    ObservationRecord,
+    get_observations,
+    list_accounts,
+    list_runs,
+    load_account,
+    load_account_events,
+    load_nav_history,
+    load_run,
+)
+from report.builder import ACCOUNT_DISCLAIMER, STAGE_LABELS
+from report.html_renderer import EVENT_TYPE_LABELS
+from report.sanitize import (
+    ReportError,
+    SanitizeContext,
+    build_sanitize_context,
+    find_leaks,
+    sanitize_account_event_text,
+    sanitize_text,
+)
+from report.site_export import (
+    _SERIES_COLORS,
+    _SITE_CSS,
+    STANDARD_OBSERVATION_HORIZONS,
+    _aggregate_observations,
+    _atomic_write_text,
+    _render_bucket_bars,
+    compute_max_drawdown_pct,
+    render_nav_svg,
+)
+
+DEFAULT_DASHBOARD_FILENAME = "dashboard.html"
+DEFAULT_DASHBOARD_TITLE = "本机多策略量化总览看板"
+PRIVATE_DASHBOARD_DISCLAIMER = (
+    "本机自查版（含模拟账户绝对资金与持仓明细，严禁直接对外发布）。"
+    "全部账本数据均为本地前向模拟扣费记录，非真实券商资金，系统永不自动实盘下单。"
+)
+_REPORT_REV_RE = re.compile(r"^(?P<run_id>.+?)(?:_r(?P<rev>\d+))?\.html$")
+
+
+def _resolve_featured_strategy_id(settings: Settings, explicit: str | None = None) -> str | None:
+    if explicit is not None:
+        cleaned = str(explicit).strip()
+        return cleaned or None
+    dash_cfg = settings.config.get("dashboard")
+    if isinstance(dash_cfg, dict):
+        raw = dash_cfg.get("featured_strategy_id")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+@dataclass(frozen=True)
+class ExportedDashboard:
+    """导出的本机多策略总览看板结果。"""
+
+    html_path: Path
+    html_filename: str
+    generated_at: datetime
+    accounts_count: int
+    active_positions_count: int
+    trades_count: int
+    runs_count: int
+    reports_linked_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为字典（供 CLI 与工作区调用方消费）。"""
+        return {
+            "html_path": str(self.html_path),
+            "html_filename": self.html_filename,
+            "generated_at": self.generated_at.isoformat(),
+            "accounts_count": self.accounts_count,
+            "active_positions_count": self.active_positions_count,
+            "trades_count": self.trades_count,
+            "runs_count": self.runs_count,
+            "reports_linked_count": self.reports_linked_count,
+        }
+
+
+def _ensure_tz(dt: datetime | None) -> datetime:
+    cur = dt or now_shanghai()
+    return cur if cur.tzinfo is not None else cur.replace(tzinfo=SHANGHAI)
+
+
+def _esc(val: Any) -> str:
+    return html.escape("" if val is None else str(val), quote=True)
+
+
+def _fmt_yuan(cents: int | None, *, signed: bool = False) -> str:
+    if cents is None:
+        return "—"
+    yuan = cents / 100.0
+    if signed:
+        return f"{yuan:+,.2f} 元"
+    return f"{yuan:,.2f} 元"
+
+
+def _fmt_price(val: float | None) -> str:
+    if val is None:
+        return "—"
+    return f"{val:.2f}"
+
+
+def _fmt_pct_span(val: float | None, *, digits: int = 2, signed: bool = True) -> str:
+    if val is None:
+        return '<span class="muted">—</span>'
+    cls = "up" if val > 0 else ("down" if val < 0 else "muted")
+    fmt = f"{val:+.{digits}f}%" if signed else f"{val:.{digits}f}%"
+    return f'<span class="{cls}">{fmt}</span>'
+
+
+def _fmt_dt(dt_str: str | None) -> str:
+    if not dt_str:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(dt_str)
+        return dt.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return dt_str[:19]
+
+
+def _scan_report_html_index(reports_dir: Path) -> dict[str, str]:
+    """扫描 reports/ 目录，返回 run_id -> 最新修订版单期研报文件名映射。"""
+    if not reports_dir.is_dir():
+        return {}
+    best: dict[str, tuple[int, str]] = {}
+    for entry in sorted(reports_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_file() or entry.suffix.lower() != ".html":
+            continue
+        if entry.name == DEFAULT_DASHBOARD_FILENAME:
+            continue
+        m = _REPORT_REV_RE.match(entry.name)
+        if not m:
+            continue
+        run_id = m.group("run_id")
+        rev = int(m.group("rev")) if m.group("rev") else 1
+        prev = best.get(run_id)
+        if prev is None or rev >= prev[0]:
+            best[run_id] = (rev, entry.name)
+    return {run_id: fname for run_id, (_, fname) in best.items()}
+
+
+def _build_account_record(
+    state: AccountState,
+    nav_snaps: list[AccountSnapshot],
+    events: list[LedgerEvent],
+    *,
+    strategy_name: str,
+    latest_report_filename: str | None,
+    featured_strategy_id: str | None = None,
+) -> dict[str, Any]:
+    ordered_nav = sorted(nav_snaps, key=lambda s: s.trading_day)
+    latest_nav = ordered_nav[-1] if ordered_nav else None
+
+    total_fees_cents = sum(ev.commission_cents + ev.stamp_tax_cents + ev.slippage_cents for ev in events)
+    filled_buys = sum(1 for ev in events if ev.event_type == "order_filled" and ev.side == "buy")
+    filled_sells = sum(1 for ev in events if ev.event_type == "order_filled" and ev.side == "sell")
+    rejected_count = sum(1 for ev in events if ev.event_type == "order_rejected")
+    cost_basis_total_cents = sum(pos.cost_basis_cents for pos in state.positions.values())
+    locked_positions_count = sum(1 for pos in state.positions.values() if pos.locked_today_shares > 0)
+
+    has_unsettled_activity = bool(
+        state.last_trading_day
+        and (latest_nav is None or state.last_trading_day > latest_nav.trading_day)
+        and (filled_buys > 0 or filled_sells > 0)
+    )
+
+    nav_points = [
+        {
+            "trading_day": snap.trading_day,
+            "total_return_pct": snap.total_return_pct,
+            "equity_cents": snap.equity_cents,
+            "cash_cents": snap.cash_cents,
+            "market_value_cents": snap.market_value_cents,
+            "missing_price_symbols": list(snap.missing_price_symbols),
+        }
+        for snap in ordered_nav
+    ]
+
+    return {
+        "account_id": state.account_id,
+        "strategy_id": state.strategy_id,
+        "strategy_name": strategy_name,
+        "strategy_version": state.strategy_version,
+        "is_leader": bool(featured_strategy_id and state.strategy_id == featured_strategy_id),
+        "initial_cash_cents": state.initial_cash_cents,
+        "cash_cents": state.cash_cents,
+        "cost_basis_total_cents": cost_basis_total_cents,
+        "realized_pnl_cents": state.realized_pnl_cents,
+        "total_fees_cents": total_fees_cents,
+        "positions_count": len(state.positions),
+        "locked_positions_count": locked_positions_count,
+        "filled_buys": filled_buys,
+        "filled_sells": filled_sells,
+        "rejected_count": rejected_count,
+        "last_trading_day": state.last_trading_day,
+        "latest_nav_day": latest_nav.trading_day if latest_nav else None,
+        "latest_equity_cents": latest_nav.equity_cents if latest_nav else None,
+        "latest_market_value_cents": latest_nav.market_value_cents if latest_nav else None,
+        "latest_unrealized_pnl_cents": latest_nav.unrealized_pnl_cents if latest_nav else None,
+        "total_return_pct": latest_nav.total_return_pct if latest_nav else None,
+        "max_drawdown_pct": compute_max_drawdown_pct(ordered_nav),
+        "has_unsettled_activity": has_unsettled_activity,
+        "nav_history": nav_points,
+        "latest_report_filename": latest_report_filename,
+    }
+
+
+def build_dashboard_data(
+    settings: Settings,
+    *,
+    title: str | None = None,
+    now: datetime | None = None,
+    recent_trades_limit: int = 120,
+    recent_runs_limit: int = 80,
+    featured_strategy_id: str | None = None,
+) -> dict[str, Any]:
+    """仅从 ledger 公开只读接口与 reports/ 目录聚合本机私人多策略看板数据。"""
+    now_dt = _ensure_tz(now)
+    featured_sid = _resolve_featured_strategy_id(settings, featured_strategy_id)
+    ctx = build_sanitize_context(settings, include_account_amounts=True)
+    reports_dir = settings.path("reports")
+    report_index = _scan_report_html_index(reports_dir)
+
+    all_run_rows = list_runs(settings)
+    strategy_names: dict[str, str] = {}
+    stock_names: dict[str, str] = {}
+    latest_report_by_strategy_ver: dict[tuple[str, str], str] = {}
+
+    run_cards: list[dict[str, Any]] = []
+    obs_all: list[ObservationRecord] = []
+    obs_by_strategy: dict[str, list[ObservationRecord]] = defaultdict(list)
+    obs_runs_all: set[str] = set()
+    obs_runs_by_strategy: dict[str, set[str]] = defaultdict(set)
+    total_runs_by_strategy: Counter[str] = Counter()
+
+    for idx, row in enumerate(all_run_rows):
+        run_id = str(row["run_id"])
+        sid = str(row["strategy_id"])
+        sver = str(row["strategy_version"])
+        stage = str(row["stage"])
+        total_runs_by_strategy[sid] += 1
+
+        rep_fname = report_index.get(run_id)
+        if rep_fname and (sid, sver) not in latest_report_by_strategy_ver:
+            latest_report_by_strategy_ver[(sid, sver)] = rep_fname
+
+        obs_recs = get_observations(settings, run_id, latest_only=True)
+        if obs_recs:
+            obs_all.extend(obs_recs)
+            obs_by_strategy[sid].extend(obs_recs)
+            obs_runs_all.add(run_id)
+            obs_runs_by_strategy[sid].add(run_id)
+
+        plan_loaded = None
+        if idx < recent_runs_limit or sid not in strategy_names:
+            try:
+                plan_loaded = load_run(settings, run_id).plan
+            except Exception:  # noqa: BLE001
+                plan_loaded = None
+
+        if plan_loaded is not None:
+            if plan_loaded.strategy_name:
+                strategy_names.setdefault(sid, sanitize_text(plan_loaded.strategy_name, ctx))
+            for cand in plan_loaded.candidates:
+                if cand.name and cand.symbol not in stock_names:
+                    stock_names[cand.symbol] = sanitize_text(cand.name, ctx)
+
+        if idx < recent_runs_limit:
+            cands = plan_loaded.candidates if plan_loaded is not None else []
+            consider_cnt = sum(1 for c in cands if c.action == "consider")
+            watch_cnt = sum(1 for c in cands if c.action == "watch")
+            skip_cnt = sum(1 for c in cands if c.action == "skip")
+            insuff_cnt = sum(1 for c in cands if c.action == "insufficient_evidence")
+            gap_cnt = len(plan_loaded.gaps) if plan_loaded is not None else 0
+            run_cards.append(
+                {
+                    "run_id": run_id,
+                    "strategy_id": sid,
+                    "strategy_name": strategy_names.get(sid, sid),
+                    "strategy_version": sver,
+                    "stage": stage,
+                    "stage_label": STAGE_LABELS.get(stage, stage),
+                    "as_of_date": str(row["as_of_date"]),
+                    "archived_at": str(row["archived_at"]),
+                    "retrospective": bool(row.get("retrospective")),
+                    "source_run_id": row.get("source_run_id"),
+                    "candidates_count": len(cands),
+                    "consider_count": consider_cnt,
+                    "watch_count": watch_cnt,
+                    "skip_count": skip_cnt,
+                    "insufficient_count": insuff_cnt,
+                    "gap_count": gap_cnt,
+                    "report_filename": rep_fname,
+                }
+            )
+
+    raw_accounts = list_accounts(settings)
+    accounts: list[dict[str, Any]] = []
+    positions_rows: list[dict[str, Any]] = []
+    trade_rows: list[dict[str, Any]] = []
+    symbol_holder_strategies: dict[str, set[str]] = defaultdict(set)
+
+    for item in raw_accounts:
+        sid = str(item["strategy_id"])
+        sver = str(item["strategy_version"])
+        state = load_account(settings, sid, sver)
+        nav_snaps = load_nav_history(settings, sid, sver)
+        events = load_account_events(settings, sid, sver)
+        sname = strategy_names.get(sid, sid)
+
+        acc_rec = _build_account_record(
+            state,
+            nav_snaps,
+            events,
+            strategy_name=sname,
+            latest_report_filename=latest_report_by_strategy_ver.get((sid, sver)),
+            featured_strategy_id=featured_sid,
+        )
+        accounts.append(acc_rec)
+
+        for sym, pos in sorted(state.positions.items()):
+            symbol_holder_strategies[sym].add(sid)
+            weight_pct = (
+                round(pos.cost_basis_cents * 100.0 / state.initial_cash_cents, 2)
+                if state.initial_cash_cents > 0
+                else None
+            )
+            positions_rows.append(
+                {
+                    "account_id": state.account_id,
+                    "strategy_id": sid,
+                    "strategy_name": sname,
+                    "strategy_version": sver,
+                    "is_leader": bool(featured_sid and sid == featured_sid),
+                    "symbol": sym,
+                    "stock_name": stock_names.get(sym, "—"),
+                    "total_shares": pos.total_shares,
+                    "sellable_shares": pos.sellable_shares,
+                    "locked_today_shares": pos.locked_today_shares,
+                    "avg_cost_yuan": round(pos.avg_cost_cents / 100.0, 2),
+                    "cost_basis_cents": pos.cost_basis_cents,
+                    "cost_weight_pct": weight_pct,
+                    "first_buy_day": pos.first_buy_day,
+                    "last_buy_day": pos.last_buy_day,
+                }
+            )
+
+        for ev in events:
+            if ev.event_type not in ("order_filled", "order_rejected"):
+                continue
+            fees_cents = ev.commission_cents + ev.stamp_tax_cents + ev.slippage_cents
+            raw_detail = ev.reject_reason if ev.event_type == "order_rejected" else ev.note
+            detail = sanitize_account_event_text(ev.event_type, ev.reject_code, raw_detail, ctx) or ""
+            trade_rows.append(
+                {
+                    "account_id": state.account_id,
+                    "strategy_id": sid,
+                    "strategy_name": sname,
+                    "strategy_version": sver,
+                    "trading_day": ev.trading_day,
+                    "timestamp": ev.timestamp.isoformat(),
+                    "event_type": ev.event_type,
+                    "event_label": EVENT_TYPE_LABELS.get(ev.event_type, ev.event_type),
+                    "side": ev.side or "",
+                    "symbol": ev.symbol or "—",
+                    "stock_name": stock_names.get(ev.symbol or "", "—") if ev.symbol else "—",
+                    "requested_shares": ev.requested_shares,
+                    "filled_shares": ev.filled_shares,
+                    "raw_price": ev.raw_price,
+                    "gross_cents": ev.gross_cents,
+                    "fees_cents": fees_cents,
+                    "net_cash_delta_cents": ev.net_cash_delta_cents,
+                    "realized_pnl_delta_cents": ev.realized_pnl_delta_cents,
+                    "reject_code": ev.reject_code,
+                    "detail": detail,
+                    "run_id": ev.run_id,
+                    "report_filename": report_index.get(ev.run_id) if ev.run_id else None,
+                }
+            )
+
+    accounts.sort(
+        key=lambda a: (
+            0 if a["is_leader"] else 1,
+            0 if a["positions_count"] > 0 else 1,
+            -(int((a["last_trading_day"] or "0000-00-00").replace("-", ""))),
+            a["account_id"],
+        )
+    )
+
+    for prow in positions_rows:
+        holders = sorted(symbol_holder_strategies.get(prow["symbol"], set()))
+        prow["resonance_count"] = len(holders)
+        prow["resonance_strategies"] = holders
+
+    positions_rows.sort(
+        key=lambda p: (
+            0 if p["is_leader"] else 1,
+            -p["resonance_count"],
+            p["strategy_id"],
+            p["symbol"],
+        )
+    )
+
+    trade_rows.sort(key=lambda t: (t["timestamp"], t["account_id"], t["symbol"]), reverse=True)
+    total_trades_count = len(trade_rows)
+    total_filled_count = sum(1 for t in trade_rows if t["event_type"] == "order_filled")
+    total_rejected_count = sum(1 for t in trade_rows if t["event_type"] == "order_rejected")
+    recent_trades = trade_rows[: max(1, int(recent_trades_limit))]
+
+    obs_overall = _aggregate_observations(
+        obs_all,
+        runs_with_obs_count=len(obs_runs_all),
+        total_runs_count=len(all_run_rows),
+    )
+    obs_strategy_rows: list[dict[str, Any]] = []
+    for sid in sorted(obs_by_strategy.keys()):
+        agg = _aggregate_observations(
+            obs_by_strategy[sid],
+            runs_with_obs_count=len(obs_runs_by_strategy[sid]),
+            total_runs_count=total_runs_by_strategy[sid],
+        )
+        obs_strategy_rows.append(
+            {
+                "strategy_id": sid,
+                "strategy_name": strategy_names.get(sid, sid),
+                **agg,
+            }
+        )
+
+    all_days = [
+        d
+        for d in (
+            *(a["last_trading_day"] for a in accounts),
+            *(a["latest_nav_day"] for a in accounts),
+            *(r["as_of_date"] for r in run_cards),
+        )
+        if d
+    ]
+    latest_day = max(all_days) if all_days else None
+
+    strategy_catalog: dict[str, str] = {}
+    for a in accounts:
+        strategy_catalog.setdefault(a["strategy_id"], a["strategy_name"])
+    for r in run_cards:
+        strategy_catalog.setdefault(r["strategy_id"], r["strategy_name"])
+
+    return {
+        "title": sanitize_text(title or DEFAULT_DASHBOARD_TITLE, ctx),
+        "generated_at": now_dt.isoformat(),
+        "latest_day": latest_day,
+        "summary": {
+            "accounts_count": len(accounts),
+            "accounts_with_positions": sum(1 for a in accounts if a["positions_count"] > 0),
+            "active_positions_count": len(positions_rows),
+            "unique_held_symbols_count": len(symbol_holder_strategies),
+            "resonance_symbols_count": sum(1 for s in symbol_holder_strategies.values() if len(s) >= 2),
+            "total_trades_count": total_trades_count,
+            "filled_trades_count": total_filled_count,
+            "rejected_trades_count": total_rejected_count,
+            "total_runs_count": len(all_run_rows),
+            "shown_runs_count": len(run_cards),
+            "reports_linked_count": sum(1 for r in run_cards if r["report_filename"]),
+        },
+        "strategy_catalog": [
+            {"strategy_id": sid, "strategy_name": sname}
+            for sid, sname in sorted(
+                strategy_catalog.items(),
+                key=lambda kv: (0 if (featured_sid and kv[0] == featured_sid) else 1, kv[0]),
+            )
+        ],
+        "accounts": accounts,
+        "positions": positions_rows,
+        "recent_trades": recent_trades,
+        "observation_reviews": {
+            "overall": obs_overall,
+            "by_strategy": obs_strategy_rows,
+        },
+        "runs": run_cards,
+    }
+
+
+_DASHBOARD_EXTRA_CSS = """
+.pill-local{display:inline-block;background:rgba(251,191,36,.22);color:#fef3c7;border:1px solid rgba(251,191,36,.45);font-size:11.5px;font-weight:700;padding:2px 9px;border-radius:999px}
+.b-leader{background:#fef3c7;color:#92400e;border:1px solid #f59e0b}
+.b-lock{background:#fef3c7;color:#92400e}
+.b-sellable{background:#dcfce7;color:#166534}
+.b-buy{background:#ffe4e6;color:#be123c}
+.b-sell{background:#dcfce7;color:#166534}
+.b-rej{background:#fee2e2;color:#991b1b}
+.b-res{background:#e0e7ff;color:#3730a3}
+tr.leader-row{background:#fffdf5}
+tr.leader-row:hover{background:#fef9e7}
+.sub-line{font-size:11.8px;color:var(--ink3);margin-top:2px}
+""".strip()
+
+_DASHBOARD_SCRIPT = """
+(() => {
+  document.documentElement.classList.add('js');
+  const bindTable = (rootId) => {
+    const root = document.getElementById(rootId);
+    if (!root) return;
+    const input = document.querySelector('[data-filter="' + rootId + '"]');
+    const stratSel = document.querySelector('[data-strategy-filter="' + rootId + '"]');
+    const kindSel = document.querySelector('[data-kind-filter="' + rootId + '"]');
+    const resetBtn = document.querySelector('[data-reset-filter="' + rootId + '"]');
+    const counter = document.querySelector('[data-count="' + rootId + '"]');
+    const items = Array.from(root.querySelectorAll('[data-item]'), (el) => ({
+      el,
+      text: (el.dataset.search || '').toLocaleLowerCase(),
+      strategy: el.dataset.strategy || '',
+      kind: el.dataset.kind || '',
+    }));
+    const apply = () => {
+      const q = input ? input.value.trim().toLocaleLowerCase() : '';
+      const st = stratSel ? stratSel.value : '';
+      const kd = kindSel ? kindSel.value : '';
+      let shown = 0;
+      for (const item of items) {
+        const okText = q === '' || item.text.includes(q);
+        const okStrat = st === '' || item.strategy === st;
+        const okKind = kd === '' || item.kind === kd;
+        const vis = okText && okStrat && okKind;
+        item.el.hidden = !vis;
+        if (vis) shown += 1;
+      }
+      if (counter) counter.textContent = '显示 ' + shown + ' / ' + items.length + ' 条';
+    };
+    if (input) input.addEventListener('input', apply);
+    if (stratSel) stratSel.addEventListener('change', apply);
+    if (kindSel) kindSel.addEventListener('change', apply);
+    if (resetBtn) {
+      resetBtn.addEventListener('click', () => {
+        if (input) input.value = '';
+        if (stratSel) stratSel.value = '';
+        if (kindSel) kindSel.value = '';
+        apply();
+      });
+    }
+    apply();
+  };
+  bindTable('positions-table');
+  bindTable('trades-table');
+  bindTable('runs-table');
+})();
+""".strip()
+
+
+def _report_link_html(filename: str | None, *, allow_href: bool, label: str = "打开研报") -> str:
+    if not filename:
+        return '<span class="muted small">未导出</span>'
+    if allow_href:
+        return f'<a class="btn-link" href="{_esc(filename)}" target="_blank" rel="noopener">{_esc(label)}</a>'
+    return f'<span class="badge">{_esc(filename)}</span>'
+
+
+def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = True) -> str:
+    """将聚合后的私人看板数据渲染为单文件离线 HTML（零外链，禁用 JS 仍完整可读）。"""
+    title = str(data["title"])
+    generated_at = _fmt_dt(str(data["generated_at"]))
+    latest_day = data.get("latest_day") or "尚无记录"
+    summary = data["summary"]
+    accounts = data["accounts"]
+    positions = data["positions"]
+    trades = data["recent_trades"]
+    obs = data["observation_reviews"]
+    runs = data["runs"]
+    catalog = data["strategy_catalog"]
+
+    strat_options = "".join(
+        f'<option value="{_esc(c["strategy_id"])}">{_esc(c["strategy_name"])} ({_esc(c["strategy_id"])})</option>'
+        for c in catalog
+    )
+
+    # 1. 多策略归一化净值对比曲线
+    nav_accounts = [a for a in accounts if a.get("nav_history")]
+    nav_parts: list[str] = [
+        f'<p class="notice-bar"><strong>扣费模拟账本口径</strong>：{_esc(ACCOUNT_DISCLAIMER)}。'
+        '各策略资金完全独立核算，不跨策略合并虚构总资金；若账户标注“含未结算新成交”，表示盘中刚完成新买入/卖出，收盘净值将在盘后盯市时更新。</p>'
+    ]
+    if nav_accounts:
+        series = [
+            {
+                "label": f"{a['strategy_name']} v{a['strategy_version']}",
+                "color": _SERIES_COLORS[idx % len(_SERIES_COLORS)],
+                "nav_history": a["nav_history"],
+            }
+            for idx, a in enumerate(nav_accounts)
+        ]
+        legend_items = []
+        for s, a in zip(series, nav_accounts):
+            ret_str = f"{a['total_return_pct']:+.2f}%" if a["total_return_pct"] is not None else "—"
+            legend_items.append(
+                f'<span class="legend-item"><i class="legend-dot" style="background:{_esc(s["color"])}"></i>'
+                f'{_esc(s["label"])} ({_esc(ret_str)})</span>'
+            )
+        nav_parts.append(f'<div class="legend">{"".join(legend_items)}</div>')
+        nav_parts.append(render_nav_svg(series, width=1040, height=270, title="多策略前向模拟归一化净值曲线（基准 1.0000）"))
+    else:
+        nav_parts.append('<div class="empty">尚无日终盯市净值快照，待首个交易日盘后盯市后自动绘制归一化净值对比曲线。</div>')
+
+    # 2. 各独立模拟账户总览表
+    acc_rows_html: list[str] = []
+    for a in accounts:
+        row_cls = ' class="leader-row"' if a["is_leader"] else ""
+        badges: list[str] = []
+        if a["is_leader"]:
+            badges.append('<span class="badge b-leader">对外精选</span>')
+        if a["has_unsettled_activity"]:
+            badges.append('<span class="badge b-warn">含当日未结算新成交</span>')
+        badge_html = (" " + " ".join(badges)) if badges else ""
+        pos_txt = f"{a['positions_count']} 只"
+        if a["locked_positions_count"] > 0:
+            pos_txt += f"（{a['locked_positions_count']} 只 T+1 锁）"
+        dd_txt = f"-{a['max_drawdown_pct']:.2f}%" if a["max_drawdown_pct"] is not None else "—"
+        trade_stat = f"买 {a['filled_buys']} / 卖 {a['filled_sells']}"
+        if a["rejected_count"] > 0:
+            trade_stat += f" / 拒 {a['rejected_count']}"
+        acc_rows_html.append(
+            f"<tr{row_cls}>"
+            f'<td><strong>{_esc(a["strategy_name"])}</strong>{badge_html}'
+            f'<div class="sub-line"><code>{_esc(a["strategy_id"])}</code> · v{_esc(a["strategy_version"])}</div></td>'
+            f'<td>{_esc(a["last_trading_day"] or "—")}<div class="sub-line">盯市：{_esc(a["latest_nav_day"] or "未盯市")}</div></td>'
+            f'<td class="num">{_esc(_fmt_yuan(a["cash_cents"]))}<div class="sub-line">初始：{_esc(_fmt_yuan(a["initial_cash_cents"]))}</div></td>'
+            f'<td class="num">{_esc(_fmt_yuan(a["cost_basis_total_cents"]))}<div class="sub-line">{_esc(pos_txt)}</div></td>'
+            f'<td class="num">{_esc(_fmt_yuan(a["latest_equity_cents"]))}<div class="sub-line">累计费用：{_esc(_fmt_yuan(a["total_fees_cents"]))}</div></td>'
+            f'<td class="num">{_fmt_pct_span(a["total_return_pct"])}<div class="sub-line">最大回撤：{_esc(dd_txt)}</div></td>'
+            f'<td class="small">{_esc(trade_stat)}</td>'
+            f'<td>{_report_link_html(a["latest_report_filename"], allow_href=allow_report_links, label="最新研报")}</td>'
+            "</tr>"
+        )
+    if acc_rows_html:
+        accounts_table_html = (
+            '<div class="table-wrap"><table>'
+            "<thead><tr>"
+            "<th>策略账户</th><th>最近活动 / 盯市日</th><th class=\"num\">可用现金</th>"
+            "<th class=\"num\">当前持仓成本</th><th class=\"num\">最新收盘总资产</th>"
+            "<th class=\"num\">收盘累计收益</th><th>成交/拒单</th><th>研报</th>"
+            "</tr></thead>"
+            f"<tbody>{''.join(acc_rows_html)}</tbody></table></div>"
+        )
+    else:
+        accounts_table_html = '<div class="empty">当前尚未初始化任何前向模拟账户。</div>'
+
+    # 3. 当前持仓明细
+    pos_rows_html: list[str] = []
+    for p in positions:
+        row_cls = ' class="leader-row"' if p["is_leader"] else ""
+        badges = []
+        if p["is_leader"]:
+            badges.append('<span class="badge b-leader">对外精选</span>')
+        if p["resonance_count"] >= 2:
+            badges.append(f'<span class="badge b-res">共振 ×{p["resonance_count"]}</span>')
+        badge_str = (" " + " ".join(badges)) if badges else ""
+        t1_badge = (
+            '<span class="badge b-lock">T+1 锁定</span>'
+            if p["locked_today_shares"] > 0 and p["sellable_shares"] == 0
+            else (
+                '<span class="badge b-warn">部分锁定</span>'
+                if p["locked_today_shares"] > 0
+                else '<span class="badge b-sellable">已解锁可卖</span>'
+            )
+        )
+        kind_val = "locked" if p["locked_today_shares"] > 0 else "sellable"
+        wt_str = f"{p['cost_weight_pct']:.2f}%" if p["cost_weight_pct"] is not None else "—"
+        search_txt = f"{p['strategy_id']} {p['strategy_name']} {p['symbol']} {p['stock_name']}"
+        pos_rows_html.append(
+            f'<tr{row_cls} data-item="1" data-strategy="{_esc(p["strategy_id"])}" data-kind="{kind_val}" data-search="{_esc(search_txt)}">'
+            f'<td><strong>{_esc(p["strategy_name"])}</strong>{badge_str}<div class="sub-line"><code>{_esc(p["strategy_id"])}</code></div></td>'
+            f'<td><code>{_esc(p["symbol"])}</code> {_esc(p["stock_name"])}</td>'
+            f'<td class="num">{p["total_shares"]:,} 股<div class="sub-line">可卖 {p["sellable_shares"]:,} · 锁 {p["locked_today_shares"]:,}</div></td>'
+            f'<td>{t1_badge}</td>'
+            f'<td class="num">{_esc(_fmt_price(p["avg_cost_yuan"]))}</td>'
+            f'<td class="num">{_esc(_fmt_yuan(p["cost_basis_cents"]))}<div class="sub-line">占初始资金 {_esc(wt_str)}</div></td>'
+            f'<td class="small">{_esc(p["first_buy_day"])}<div class="sub-line">最近：{_esc(p["last_buy_day"])}</div></td>'
+            "</tr>"
+        )
+    if pos_rows_html:
+        positions_html = (
+            '<div class="toolbar">'
+            '<label class="filter-lbl" for="pos-search">搜索</label>'
+            '<input id="pos-search" type="search" data-filter="positions-table" placeholder="代码、名称或策略...">'
+            f'<select data-strategy-filter="positions-table"><option value="">全部策略</option>{strat_options}</select>'
+            '<select data-kind-filter="positions-table"><option value="">全部状态</option><option value="sellable">已解锁可卖</option><option value="locked">T+1 锁定</option></select>'
+            '<button type="button" class="btn-reset" data-reset-filter="positions-table">清空</button>'
+            '<span class="count-pill" data-count="positions-table" role="status" aria-live="polite"></span>'
+            "</div>"
+            '<div class="table-wrap" id="positions-table"><table>'
+            "<thead><tr>"
+            "<th>所属策略</th><th>股票</th><th class=\"num\">持股数量</th><th>T+1 状态</th>"
+            "<th class=\"num\">成本均价</th><th class=\"num\">持仓成本</th><th>建仓日期</th>"
+            "</tr></thead>"
+            f"<tbody>{''.join(pos_rows_html)}</tbody></table></div>"
+        )
+    else:
+        positions_html = '<div class="empty">全部前向模拟账户当前均为空仓。</div>'
+
+    # 4. 近期模拟成交与拒单流水
+    trade_rows_html: list[str] = []
+    for t in trades:
+        if t["event_type"] == "order_rejected":
+            kind_val = "rejected"
+            act_badge = '<span class="badge b-rej">风控拒单</span>'
+            shares_txt = f"申 {t['requested_shares']:,} 股"
+        elif t["side"] == "buy":
+            kind_val = "buy"
+            act_badge = '<span class="badge b-buy">模拟买入</span>'
+            shares_txt = f"{t['filled_shares']:,} 股"
+        else:
+            kind_val = "sell"
+            act_badge = '<span class="badge b-sell">模拟卖出</span>'
+            shares_txt = f"{t['filled_shares']:,} 股"
+        pnl_txt = _fmt_yuan(t["realized_pnl_delta_cents"], signed=True) if t["realized_pnl_delta_cents"] else "—"
+        search_txt = f"{t['trading_day']} {t['strategy_id']} {t['strategy_name']} {t['symbol']} {t['stock_name']} {t['detail']}"
+        trade_rows_html.append(
+            f'<tr data-item="1" data-strategy="{_esc(t["strategy_id"])}" data-kind="{kind_val}" data-search="{_esc(search_txt)}">'
+            f'<td class="small">{_esc(t["trading_day"])}<div class="sub-line">{_esc(_fmt_dt(t["timestamp"])[11:])}</div></td>'
+            f'<td><strong>{_esc(t["strategy_name"])}</strong><div class="sub-line"><code>{_esc(t["strategy_id"])}</code></div></td>'
+            f'<td>{act_badge}</td>'
+            f'<td><code>{_esc(t["symbol"])}</code> {_esc(t["stock_name"])}</td>'
+            f'<td class="num">{_esc(shares_txt)}<div class="sub-line">原价：{_esc(_fmt_price(t["raw_price"]))}</div></td>'
+            f'<td class="num">{_esc(_fmt_yuan(t["gross_cents"]))}<div class="sub-line">费/滑点：{_esc(_fmt_yuan(t["fees_cents"]))}</div></td>'
+            f'<td class="num small">{_esc(pnl_txt)}</td>'
+            f'<td class="small">{_esc(t["detail"] or "—")}</td>'
+            f'<td>{_report_link_html(t["report_filename"], allow_href=allow_report_links, label="研报")}</td>'
+            "</tr>"
+        )
+    if trade_rows_html:
+        trades_html = (
+            '<div class="toolbar">'
+            '<label class="filter-lbl" for="trade-search">搜索</label>'
+            '<input id="trade-search" type="search" data-filter="trades-table" placeholder="日期、代码、名称或理由...">'
+            f'<select data-strategy-filter="trades-table"><option value="">全部策略</option>{strat_options}</select>'
+            '<select data-kind-filter="trades-table"><option value="">全部动作</option><option value="buy">模拟买入</option><option value="sell">模拟卖出</option><option value="rejected">风控拒单</option></select>'
+            '<button type="button" class="btn-reset" data-reset-filter="trades-table">清空</button>'
+            '<span class="count-pill" data-count="trades-table" role="status" aria-live="polite"></span>'
+            "</div>"
+            '<div class="table-wrap" id="trades-table"><table>'
+            "<thead><tr>"
+            "<th>日期/时刻</th><th>策略</th><th>动作</th><th>标的</th>"
+            "<th class=\"num\">股数/原价</th><th class=\"num\">成交额/费用</th><th class=\"num\">已实现盈亏</th><th>明细/拒单原因</th><th>研报</th>"
+            "</tr></thead>"
+            f"<tbody>{''.join(trade_rows_html)}</tbody></table></div>"
+        )
+    else:
+        trades_html = '<div class="empty">尚无模拟成交或风控拒单流水。</div>'
+
+    # 5. 原名单观察复盘（物理分栏）
+    obs_overall = obs["overall"]
+    obs_parts: list[str] = [
+        f'<p class="notice-obs"><strong>原名单观察口径（独立账本）</strong>：{_esc(OBSERVATION_DISCLAIMER)}。</p>'
+    ]
+    by_h = obs_overall.get("by_horizon") or {}
+    has_any_obs = any(int((by_h.get(str(h)) or {}).get("total_count", 0)) > 0 for h in STANDARD_OBSERVATION_HORIZONS)
+    if has_any_obs:
+        bars = [
+            _render_bucket_bars(f"T+{h} 原名单收益分布", by_h[str(h)])
+            for h in STANDARD_OBSERVATION_HORIZONS
+            if str(h) in by_h
+        ]
+        obs_parts.append(f'<div class="chart-grid">{"".join(bars)}</div>')
+        strat_obs_rows: list[str] = []
+        for s_obs in obs["by_strategy"]:
+            sh = s_obs.get("by_horizon") or {}
+            cells: list[str] = []
+            for h in STANDARD_OBSERVATION_HORIZONS:
+                hs = sh.get(str(h)) or {}
+                cnt = int(hs.get("observed_count", 0))
+                if cnt > 0:
+                    cells.append(
+                        f'<td class="num">{_fmt_pct_span(hs.get("mean_return_pct"))}'
+                        f'<div class="sub-line">胜率 {hs.get("win_rate_pct", 0):.1f}% · {cnt} 条</div></td>'
+                    )
+                else:
+                    pend = int(hs.get("pending_count", 0))
+                    cells.append(f'<td class="num muted small">待到达 {pend}</td>')
+            trig = f"{s_obs['trigger_rate_pct']:.1f}%" if s_obs.get("trigger_rate_pct") is not None else "—"
+            strat_obs_rows.append(
+                "<tr>"
+                f'<td><strong>{_esc(s_obs["strategy_name"])}</strong><div class="sub-line"><code>{_esc(s_obs["strategy_id"])}</code></div></td>'
+                f'<td class="num">{s_obs["reviewed_runs_count"]} / {s_obs["total_runs_count"]}</td>'
+                f'<td class="num">{_esc(trig)}</td>'
+                f'{"".join(cells)}'
+                "</tr>"
+            )
+        if strat_obs_rows:
+            obs_parts.append(
+                '<div class="table-wrap"><table>'
+                "<thead><tr><th>策略</th><th class=\"num\">已复盘/总归档</th><th class=\"num\">T+1 限价触发率</th>"
+                "<th class=\"num\">T+1 均值/红盘率</th><th class=\"num\">T+3 均值/红盘率</th><th class=\"num\">T+5 均值/红盘率</th></tr></thead>"
+                f"<tbody>{''.join(strat_obs_rows)}</tbody></table></div>"
+            )
+    else:
+        obs_parts.append('<div class="empty">尚无已归档的原名单 T+1 / T+3 / T+5 观察复盘记录，待盘后复盘运行后自动展示。</div>')
+
+    # 6. 运行归档与离线研报入口
+    run_rows_html: list[str] = []
+    for r in runs:
+        stage_badge = '<span class="badge b-pass">交易前复核</span>' if r["stage"] == "confirm" else '<span class="badge">盘后初选</span>'
+        if r["retrospective"]:
+            stage_badge += ' <span class="badge b-warn">事后补查</span>'
+        cand_summary = f"可考虑 {r['consider_count']} / 观察 {r['watch_count']} / 放弃 {r['skip_count']}"
+        if r["insufficient_count"] > 0:
+            cand_summary += f" / 缺证 {r['insufficient_count']}"
+        search_txt = f"{r['as_of_date']} {r['strategy_id']} {r['strategy_name']} {r['run_id']} {r['stage_label']}"
+        run_rows_html.append(
+            f'<tr data-item="1" data-strategy="{_esc(r["strategy_id"])}" data-kind="{_esc(r["stage"])}" data-search="{_esc(search_txt)}">'
+            f'<td class="small">{_esc(r["as_of_date"])}<div class="sub-line">{_esc(_fmt_dt(r["archived_at"])[11:])}</div></td>'
+            f'<td>{stage_badge}</td>'
+            f'<td><strong>{_esc(r["strategy_name"])}</strong><div class="sub-line"><code>{_esc(r["strategy_id"])}</code> · v{_esc(r["strategy_version"])}</div></td>'
+            f'<td class="small">{_esc(cand_summary)}<div class="sub-line">共 {r["candidates_count"]} 只 · 缺口 {r["gap_count"]} 项</div></td>'
+            f'<td class="small"><code>{_esc(r["run_id"])}</code></td>'
+            f'<td>{_report_link_html(r["report_filename"], allow_href=allow_report_links, label="打开研报")}</td>'
+            "</tr>"
+        )
+    if run_rows_html:
+        runs_html = (
+            '<div class="toolbar">'
+            '<label class="filter-lbl" for="runs-search">搜索</label>'
+            '<input id="runs-search" type="search" data-filter="runs-table" placeholder="日期、策略或 run_id...">'
+            f'<select data-strategy-filter="runs-table"><option value="">全部策略</option>{strat_options}</select>'
+            '<select data-kind-filter="runs-table"><option value="">全部阶段</option><option value="confirm">交易前复核</option><option value="draft">盘后初选</option></select>'
+            '<button type="button" class="btn-reset" data-reset-filter="runs-table">清空</button>'
+            '<span class="count-pill" data-count="runs-table" role="status" aria-live="polite"></span>'
+            "</div>"
+            '<div class="table-wrap" id="runs-table"><table>'
+            "<thead><tr><th>业务日/归档时间</th><th>阶段</th><th>策略</th><th>候选分布</th><th>归档编号</th><th>离线研报</th></tr></thead>"
+            f"<tbody>{''.join(run_rows_html)}</tbody></table></div>"
+        )
+    else:
+        runs_html = '<div class="empty">尚无运行归档记录。</div>'
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{_esc(title)}</title>
+<style>
+{_SITE_CSS}
+{_DASHBOARD_EXTRA_CSS}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <div class="brand">
+      <span>QUANT LOCAL · PRIVATE DASHBOARD</span>
+      <span class="pill-local">本机自查版 · 仅限本地阅读</span>
+      <span class="pill-safe">离线单文件 · 零外链</span>
+    </div>
+    <h1>{_esc(title)}</h1>
+    <div class="meta">
+      最近数据日：<b>{_esc(latest_day)}</b> ｜ 刷新时刻：<b>{_esc(generated_at)}</b> ｜ 独立模拟账户：<b>{summary['accounts_count']}</b> 个 ｜ 累计运行归档：<b>{summary['total_runs_count']}</b> 次
+    </div>
+    <div class="hero-banner">
+      <strong>边界声明：</strong>{_esc(PRIVATE_DASHBOARD_DISCLAIMER)}
+    </div>
+  </header>
+
+  <nav class="jump-links" aria-label="板块快捷跳转">
+    <a href="#sec-nav">1. 净值曲线</a>
+    <a href="#sec-accounts">2. 模拟账户总览 ({summary['accounts_count']})</a>
+    <a href="#sec-positions">3. 当前持仓 ({summary['active_positions_count']})</a>
+    <a href="#sec-trades">4. 近期成交与拒单 ({summary['total_trades_count']})</a>
+    <a href="#sec-obs">5. 原名单观察复盘</a>
+    <a href="#sec-runs">6. 归档与离线研报 ({summary['reports_linked_count']})</a>
+  </nav>
+
+  <div class="env-grid">
+    <div class="env gold"><div class="v">{summary['accounts_count']}</div><div class="k">独立模拟账户（有持仓 {summary['accounts_with_positions']} 个）</div></div>
+    <div class="env"><div class="v">{summary['active_positions_count']}</div><div class="k">当前持仓笔数（去重 {summary['unique_held_symbols_count']} 只，跨策略共振 {summary['resonance_symbols_count']} 只）</div></div>
+    <div class="env"><div class="v">{summary['filled_trades_count']}</div><div class="k">累计模拟成交笔数（风控拒单 {summary['rejected_trades_count']} 笔）</div></div>
+    <div class="env"><div class="v">{summary['reports_linked_count']} / {summary['shown_runs_count']}</div><div class="k">近期归档已关联离线 HTML 研报</div></div>
+  </div>
+
+  <section id="sec-nav">
+    <h2><span class="num">1</span>多策略归一化净值对比曲线</h2>
+    {''.join(nav_parts)}
+  </section>
+
+  <section id="sec-accounts">
+    <h2><span class="num">2</span>独立前向模拟账户总览</h2>
+    <p class="lead">对外精选组合置顶展示；各策略资金独立核算，点击右侧按钮可直接打开对应策略最新离线 HTML 研报。</p>
+    {accounts_table_html}
+  </section>
+
+  <section id="sec-positions">
+    <h2><span class="num">3</span>当前全部持仓明细</h2>
+    <p class="lead">支持按策略、T+1 锁定状态与股票代码/名称筛选；跨策略同时持有的标的自动标注“共振 ×N”。</p>
+    {positions_html}
+  </section>
+
+  <section id="sec-trades">
+    <h2><span class="num">4</span>近期模拟成交与风控拒单流水</h2>
+    <p class="lead">按时间倒序展示最近 {len(trades)} 条成交/拒单记录（总计 {summary['total_trades_count']} 条），含佣金、印花税与双边滑点。</p>
+    {trades_html}
+  </section>
+
+  <section id="sec-obs">
+    <h2><span class="num">5</span>原名单 T+N 观察复盘（独立于扣费模拟账户）</h2>
+    {''.join(obs_parts)}
+  </section>
+
+  <section id="sec-runs">
+    <h2><span class="num">6</span>近期运行归档与离线研报入口</h2>
+    <p class="lead">展示最近 {summary['shown_runs_count']} 条不可变归档（总计 {summary['total_runs_count']} 条），可直接点开对应单期脱敏 HTML 研报。</p>
+    {runs_html}
+  </section>
+
+  <footer>
+    本页面由本地量化系统离线生成，不含任何外部网络请求、本机绝对路径或 API 密钥；请勿将含个人资金明细的自查看板直接公开发布。
+  </footer>
+</div>
+<script>
+{_DASHBOARD_SCRIPT}
+</script>
+</body>
+</html>
+"""
+
+
+def export_dashboard(
+    settings: Settings,
+    *,
+    output_path: str | Path | None = None,
+    title: str | None = None,
+    now: datetime | None = None,
+    recent_trades_limit: int = 120,
+    recent_runs_limit: int = 80,
+    featured_strategy_id: str | None = None,
+) -> ExportedDashboard:
+    """聚合全部前向模拟账户、持仓、成交、观察复盘与研报索引，原子导出单文件离线看板 HTML。"""
+    now_dt = _ensure_tz(now)
+    reports_dir = settings.path("reports")
+    dest = Path(output_path).expanduser().resolve() if output_path is not None else (reports_dir / DEFAULT_DASHBOARD_FILENAME)
+    allow_links = dest.parent.resolve() == reports_dir.resolve()
+
+    data = build_dashboard_data(
+        settings,
+        title=title,
+        now=now_dt,
+        recent_trades_limit=recent_trades_limit,
+        recent_runs_limit=recent_runs_limit,
+        featured_strategy_id=featured_strategy_id,
+    )
+    html_text = render_dashboard_html(data, allow_report_links=allow_links)
+
+    ctx = build_sanitize_context(settings, include_account_amounts=True)
+    leaks = find_leaks(html_text, ctx)
+    if leaks:
+        raise ReportError("本机总览看板防泄漏自检未通过，已中止导出: " + "；".join(leaks))
+
+    _atomic_write_text(dest, html_text)
+    summary = data["summary"]
+    return ExportedDashboard(
+        html_path=dest,
+        html_filename=dest.name,
+        generated_at=now_dt,
+        accounts_count=int(summary["accounts_count"]),
+        active_positions_count=int(summary["active_positions_count"]),
+        trades_count=int(summary["total_trades_count"]),
+        runs_count=int(summary["total_runs_count"]),
+        reports_linked_count=int(summary["reports_linked_count"]),
+    )

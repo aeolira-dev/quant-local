@@ -1,0 +1,266 @@
+"""私人工作区路径定位与配置（config.toml / .env）只读解析。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import os
+from pathlib import Path
+import tomllib
+from typing import Any
+
+ENV_VAR = "QUANT_PRIVATE_DIR"
+CODE_DIR_ENV_VAR = "QUANT_PRIVATE_CODE_DIR"
+DATA_DIR_ENV_VAR = "QUANT_DATA_DIR"
+STATE_DIR_ENV_VAR = "QUANT_STATE_DIR"
+EPHEMERAL_ENV_VAR = "QUANT_EPHEMERAL_WORKSPACE"
+DEFAULT_ROOT = Path.home() / "Documents" / "QuantPrivate"
+SOURCE_ROOT = Path(__file__).resolve().parents[1]
+SUBDIRS = ("factors", "strategies", "data", "runs", "accounts", "reports")
+_CODE_SUBDIRS = frozenset({"factors", "strategies"})
+_DATA_SUBDIRS = frozenset({"data"})
+_STATE_SUBDIRS = frozenset({"runs", "accounts", "reports"})
+
+DEFAULT_ACCOUNT_INITIAL_CASH_CENTS = 100_000_000
+DEFAULT_ACCOUNT_COMMISSION_RATE_BPS = 1.0
+DEFAULT_ACCOUNT_MIN_COMMISSION_CENTS = 500
+DEFAULT_ACCOUNT_STAMP_TAX_SELL_BPS = 5.0
+DEFAULT_ACCOUNT_SLIPPAGE_BPS = 10.0
+
+_ACCOUNT_KEYS = frozenset(
+    {
+        "initial_cash_cents",
+        "commission_rate_bps",
+        "min_commission_cents",
+        "stamp_tax_sell_bps",
+        "slippage_bps",
+    }
+)
+
+
+class ConfigError(Exception):
+    """私人工作区定位或配置文件解析失败。"""
+
+
+@dataclass(frozen=True)
+class AccountDefaults:
+    """工作区 [account] 默认前向模拟账户资金与费率配置。"""
+
+    initial_cash_cents: int = DEFAULT_ACCOUNT_INITIAL_CASH_CENTS
+    commission_rate_bps: float = DEFAULT_ACCOUNT_COMMISSION_RATE_BPS
+    min_commission_cents: int = DEFAULT_ACCOUNT_MIN_COMMISSION_CENTS
+    stamp_tax_sell_bps: float = DEFAULT_ACCOUNT_STAMP_TAX_SELL_BPS
+    slippage_bps: float = DEFAULT_ACCOUNT_SLIPPAGE_BPS
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为字典。"""
+        return {
+            "initial_cash_cents": self.initial_cash_cents,
+            "commission_rate_bps": self.commission_rate_bps,
+            "min_commission_cents": self.min_commission_cents,
+            "stamp_tax_sell_bps": self.stamp_tax_sell_bps,
+            "slippage_bps": self.slippage_bps,
+        }
+
+
+def _parse_int_field(table: dict[str, Any], key: str, default: int, *, minimum: int) -> int:
+    if key not in table:
+        return default
+    raw = table[key]
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ConfigError(f"[account].{key} 必须为整数，收到: {raw!r}")
+    if raw < minimum:
+        op = "> 0" if minimum == 1 else f">= {minimum}"
+        raise ConfigError(f"[account].{key} 必须 {op}，收到: {raw!r}")
+    return raw
+
+
+def _parse_rate_field(table: dict[str, Any], key: str, default: float) -> float:
+    if key not in table:
+        return default
+    raw = table[key]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ConfigError(f"[account].{key} 必须为有限数值，收到: {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val) or val < 0:
+        raise ConfigError(f"[account].{key} 必须为非负有限数值，收到: {raw!r}")
+    return val
+
+
+def parse_account_defaults(config: dict[str, Any]) -> AccountDefaults:
+    """解析 config.toml 中的 [account] 默认配置节，缺省时返回标准默认值。"""
+    raw_section = config.get("account")
+    if raw_section is None:
+        return AccountDefaults()
+    if not isinstance(raw_section, dict):
+        raise ConfigError("[account] 配置节必须为表对象")
+    unknown = sorted(set(raw_section.keys()) - _ACCOUNT_KEYS)
+    if unknown:
+        raise ConfigError(f"[account] 包含未知配置项: {', '.join(unknown)}")
+    return AccountDefaults(
+        initial_cash_cents=_parse_int_field(
+            raw_section, "initial_cash_cents", DEFAULT_ACCOUNT_INITIAL_CASH_CENTS, minimum=1
+        ),
+        commission_rate_bps=_parse_rate_field(
+            raw_section, "commission_rate_bps", DEFAULT_ACCOUNT_COMMISSION_RATE_BPS
+        ),
+        min_commission_cents=_parse_int_field(
+            raw_section, "min_commission_cents", DEFAULT_ACCOUNT_MIN_COMMISSION_CENTS, minimum=0
+        ),
+        stamp_tax_sell_bps=_parse_rate_field(
+            raw_section, "stamp_tax_sell_bps", DEFAULT_ACCOUNT_STAMP_TAX_SELL_BPS
+        ),
+        slippage_bps=_parse_rate_field(
+            raw_section, "slippage_bps", DEFAULT_ACCOUNT_SLIPPAGE_BPS
+        ),
+    )
+
+
+def resolve_root(explicit: str | Path | None = None) -> Path:
+    """按 显式参数 > 环境变量 > 默认路径 定位并校验私人工作区根目录。"""
+    if explicit is not None:
+        if isinstance(explicit, str) and not explicit.strip():
+            raise ConfigError("显式指定的私人工作区路径不能为空")
+        candidate = Path(explicit)
+    else:
+        env_value = os.environ.get(ENV_VAR, "").strip()
+        candidate = Path(env_value) if env_value else DEFAULT_ROOT
+
+    root = candidate.expanduser().resolve()
+    if root == SOURCE_ROOT or SOURCE_ROOT in root.parents:
+        raise ConfigError(f"私人工作区不能位于源码仓库内: {root}")
+    if not root.exists():
+        raise ConfigError(
+            f"私人工作区目录不存在: {root}；请先创建目录或通过环境变量 {ENV_VAR} 指定"
+        )
+    if not root.is_dir():
+        raise ConfigError(
+            f"私人工作区路径不是目录: {root}；请通过环境变量 {ENV_VAR} 指定有效目录"
+        )
+    return root
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """解析 .env 键值文件；文件不存在返回空字典，格式错误报错且不回显行内容。"""
+    if not path.exists():
+        return {}
+    if not path.is_file():
+        raise ConfigError(f"凭据路径不是文件: {path.name}")
+
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"读取凭据文件失败: {path.name}") from exc
+
+    credentials: dict[str, str] = {}
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            raise ConfigError(f"{path.name} 第 {lineno} 行格式无效：缺少 '='")
+        key, value = stripped.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ConfigError(f"{path.name} 第 {lineno} 行格式无效：变量名为空")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        credentials[key] = value
+    return credentials
+
+
+def _is_truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_override_dir(env_name: str) -> Path | None:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return None
+    resolved = Path(raw).expanduser().resolve()
+    if resolved == SOURCE_ROOT or SOURCE_ROOT in resolved.parents:
+        raise ConfigError(f"{env_name} 不能位于源码仓库内: {resolved}")
+    return resolved
+
+
+def _ensure_ephemeral_workspace() -> Path:
+    import tempfile
+
+    base = Path(tempfile.gettempdir()) / "quant_local_ephemeral_ws"
+    base.mkdir(parents=True, exist_ok=True)
+    for sub in SUBDIRS:
+        (base / sub).mkdir(parents=True, exist_ok=True)
+    cfg_path = base / "config.toml"
+    if not cfg_path.exists():
+        cfg_path.write_text("# Ephemeral workspace config (auto-created)\n", encoding="utf-8")
+    return base.resolve()
+
+
+@dataclass(frozen=True)
+class Settings:
+    """只读私人工作区配置快照。"""
+
+    root: Path
+    config: dict[str, Any]
+    _credentials: dict[str, str] = field(repr=False)
+    code_root: Path | None = None
+    data_root: Path | None = None
+    state_root: Path | None = None
+
+    def path(self, name: str) -> Path:
+        """返回受支持的私人工作区子目录路径（支持按环境变量独立覆盖代码/数据/状态目录）。"""
+        if name not in SUBDIRS:
+            raise KeyError(f"未知私人工作区子目录: {name!r}")
+        if name in _CODE_SUBDIRS and self.code_root is not None:
+            return self.code_root / name
+        if name in _DATA_SUBDIRS and self.data_root is not None:
+            return self.data_root
+        if name in _STATE_SUBDIRS and self.state_root is not None:
+            return self.state_root / name
+        return self.root / name
+
+    def credential(self, name: str) -> str | None:
+        """读取凭据值；缺失或空字符串返回 None。"""
+        value = self._credentials.get(name)
+        return value if value else None
+
+    def account_defaults(self) -> AccountDefaults:
+        """返回当前工作区 [account] 默认资金与费率配置。"""
+        return parse_account_defaults(self.config)
+
+
+def load_settings(root: str | Path | None = None, *, allow_ephemeral: bool = False) -> Settings:
+    """加载私人工作区的 config.toml 与 .env（进程环境变量优先）。
+
+    当未显式传入 `root` 且未配置 `QUANT_PRIVATE_DIR`，且开启 `allow_ephemeral=True` 或环境变量
+    `QUANT_EPHEMERAL_WORKSPACE=1` 时，若默认工作区不存在则自动创建源码仓外的临时工作区，
+    方便在无本机私人目录的云端沙盒或 CI 环境中独立运行与开发。
+    """
+    use_ephemeral = (
+        root is None
+        and not os.environ.get(ENV_VAR, "").strip()
+        and (allow_ephemeral or _is_truthy_env(EPHEMERAL_ENV_VAR))
+        and not DEFAULT_ROOT.expanduser().exists()
+    )
+    resolved_root = _ensure_ephemeral_workspace() if use_ephemeral else resolve_root(root)
+    config_path = resolved_root / "config.toml"
+    if not config_path.is_file():
+        raise ConfigError(f"缺少 config.toml: {config_path}")
+
+    try:
+        raw_toml = config_path.read_text(encoding="utf-8-sig")
+        config = tomllib.loads(raw_toml)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"解析 config.toml 失败 ({config_path}): {exc}") from exc
+
+    parse_account_defaults(config)
+    credentials = {**parse_env_file(resolved_root / ".env"), **os.environ}
+    return Settings(
+        root=resolved_root,
+        config=config,
+        _credentials=credentials,
+        code_root=_resolve_override_dir(CODE_DIR_ENV_VAR),
+        data_root=_resolve_override_dir(DATA_DIR_ENV_VAR),
+        state_root=_resolve_override_dir(STATE_DIR_ENV_VAR),
+    )
