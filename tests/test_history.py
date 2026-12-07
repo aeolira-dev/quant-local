@@ -449,6 +449,124 @@ class HistoryStoreTests(unittest.TestCase):
             self.assertAlmostEqual(res.records[1]["prev_close"], expected_ref, places=6)
             self.assertAlmostEqual(res.records[1]["pct_change"], expected_pct, places=4)
 
+    def test_board_index_bars_primary_and_cloud_archive_fallback(self) -> None:
+        import subprocess
+        import sys
+        from data.history import (
+            fetch_board_index_bars,
+            is_board_index_bars_ready,
+            is_dataset_ready,
+        )
+
+        # Ensure data.history still keeps polars lazy-imported
+        proc = subprocess.run(
+            [sys.executable, "-c", "import sys, data.history; assert 'polars' not in sys.modules"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _make_settings(Path(tmp))
+            self.assertFalse(is_board_index_bars_ready(settings))
+            self.assertFalse(is_dataset_ready("board_index_bars", settings))
+            with self.assertRaises(SourceError) as ctx_empty:
+                fetch_board_index_bars({"symbol": "000300.SH", "start": "2026-01-01", "end": "2026-01-10"}, settings)
+            self.assertEqual(ctx_empty.exception.code, "NO_DATA")
+
+            # 1) Fallback to cloud_archive/aux/board_index_bars when history/aux/board_index_bars is absent
+            cloud_dir = settings.path("data") / "cloud_archive" / "aux" / "board_index_bars"
+            cloud_dir.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame(
+                [
+                    {
+                        "board_code": "000300.SH",
+                        "trade_date": "2026-01-05",
+                        "open": 3950.0,
+                        "high": 3980.0,
+                        "low": 3940.0,
+                        "close": 3970.0,
+                        "prev_close": 3945.0,
+                        "volume": 12_000_000_000.0,
+                        "amount": 300_000_000_000.0,
+                        "pct_change": 0.6337,
+                        "turnover_rate": None,
+                    },
+                    {
+                        "board_code": "000300.SH",
+                        "trade_date": "2026-01-06",
+                        "open": 3972.0,
+                        "high": 4010.0,
+                        "low": 3965.0,
+                        "close": 4000.0,
+                        "prev_close": 3970.0,
+                        "volume": 13_000_000_000.0,
+                        "amount": 320_000_000_000.0,
+                        "pct_change": 0.7557,
+                        "turnover_rate": None,
+                    },
+                ]
+            ).write_parquet(cloud_dir / "year=2026.parquet")
+
+            self.assertTrue(is_board_index_bars_ready(settings))
+            self.assertTrue(is_dataset_ready("board_index_bars", settings))
+            # daily_bars readiness remains independent
+            self.assertFalse(is_dataset_ready("daily_bars", settings))
+
+            res_cloud = fetch_board_index_bars(
+                {"symbol": "000300.SH", "start": "2026-01-05", "end": "2026-01-08"},
+                settings,
+            )
+            self.assertEqual(res_cloud.source, "local_history")
+            self.assertEqual(res_cloud.endpoint, "local_history/cloud_archive/aux/board_index_bars")
+            self.assertEqual(res_cloud.units["close"], "points")
+            self.assertEqual(len(res_cloud.records), 2)
+            self.assertEqual([r["close"] for r in res_cloud.records], [3970.0, 4000.0])
+            self.assertTrue(any(g.code == "HISTORY_COVERAGE" for g in res_cloud.gaps))
+
+            # 2) Primary history/aux/board_index_bars takes precedence over cloud_archive
+            primary_dir = settings.path("data") / "history" / "aux" / "board_index_bars"
+            primary_dir.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame(
+                [
+                    {
+                        "board_code": "000300.SH",
+                        "trade_date": "2026-01-05",
+                        "open": 3950.0,
+                        "high": 3980.0,
+                        "low": 3940.0,
+                        "close": 3975.5,  # updated in primary
+                        "prev_close": 3945.0,
+                        "volume": 12_500_000_000.0,
+                        "amount": 310_000_000_000.0,
+                        "pct_change": 0.7731,
+                        "turnover_rate": None,
+                    },
+                    {
+                        "board_code": "000300.SH",
+                        "trade_date": "2026-01-06",
+                        "open": 3975.5,
+                        "high": 4015.0,
+                        "low": 3970.0,
+                        "close": 4010.0,
+                        "prev_close": 3975.5,
+                        "volume": 13_500_000_000.0,
+                        "amount": 330_000_000_000.0,
+                        "pct_change": 0.8678,
+                        "turnover_rate": None,
+                    },
+                ]
+            ).write_parquet(primary_dir / "year=2026.parquet")
+
+            res_primary = fetch_board_index_bars(
+                {"symbols": ["000300.SH", "000852.SH"], "start": "2026-01-05", "end": "2026-01-06"},
+                settings,
+            )
+            self.assertEqual(res_primary.endpoint, "local_history/aux/board_index_bars")
+            self.assertEqual([r["close"] for r in res_primary.records], [3975.5, 4010.0])
+            self.assertTrue(any(g.code == "NO_DATA" and g.symbol == "000852.SH" for g in res_primary.gaps))
+
 
 if __name__ == "__main__":
     unittest.main()

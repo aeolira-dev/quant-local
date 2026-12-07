@@ -11,6 +11,7 @@ from core.models import DataResult, Gap
 from data.fields import (
     AUCTION_STAGES,
     missing_field_gaps,
+    normalize_board_code,
     parse_iso_date,
     parse_number,
     parse_price,
@@ -79,6 +80,20 @@ _AUCTION_FIELDS = frozenset(
         "data_status",
     }
 )
+_BOARD_INDEX_SNAPSHOT_FIELDS = frozenset(
+    {
+        "board_code",
+        "last",
+        "prev_close",
+        "open",
+        "high",
+        "low",
+        "volume",
+        "amount",
+        "pct_change",
+    }
+)
+_INDEX_SNAPSHOT_EXCHANGES = frozenset({"SH", "SZ"})
 
 PROVIDES: dict[str, dict[str, Any]] = {
     "trade_calendar": {
@@ -92,6 +107,10 @@ PROVIDES: dict[str, dict[str, Any]] = {
     "daily_bars": {
         "shapes": ("by_symbol",),
         "fields": _DAILY_FIELDS,
+    },
+    "board_index_snapshot": {
+        "shapes": ("by_symbols",),
+        "fields": _BOARD_INDEX_SNAPSHOT_FIELDS,
     },
     "auction_snapshot": {
         "shapes": ("by_symbols",),
@@ -254,6 +273,123 @@ def fetch_realtime_quote(
         records=records,
         gaps=gaps,
         notes=[_VOLUME_NOTE],
+    )
+
+
+def _to_tencent_index_ticker(board_code: str) -> str:
+    """将沪深交易所宽基指数代码（如 000300.SH / 399001.SZ）转为腾讯行情 ticker（sh000300 / sz399001）。"""
+    code, sep, exchange = board_code.partition(".")
+    if sep != "." or exchange not in _INDEX_SNAPSHOT_EXCHANGES or len(code) != 6 or not code.isdigit():
+        raise SourceError(
+            "CAPABILITY_UNAVAILABLE",
+            f"腾讯实时指数快照仅支持沪深交易所指数（.SH/.SZ），不支持代码 {board_code}",
+        )
+    return f"{exchange.lower()}{code}"
+
+
+def fetch_board_index_snapshot(
+    params: dict[str, Any],
+    credential: str | None = None,
+    http: Callable[..., tuple[bytes, datetime]] = fetch,
+) -> DataResult:
+    """获取腾讯免费沪深交易所宽基指数实时快照（.SH/.SZ；.TI/.DC 等板块代码显式报 CAPABILITY_UNAVAILABLE）。"""
+    del credential
+    raw_symbols = params.get("symbols")
+    if not raw_symbols or not isinstance(raw_symbols, (list, tuple, set)):
+        raise ValueError("board_index_snapshot 需要非空的 symbols 列表")
+    codes = list(dict.fromkeys(normalize_board_code(s) for s in raw_symbols))
+    ticker_to_code = {_to_tencent_index_ticker(bc): bc for bc in codes}
+
+    requested_at = now_shanghai()
+    records: list[dict[str, Any]] = []
+    gaps: list[Gap] = []
+    latest_received: datetime | None = None
+    latest_as_of: datetime | None = None
+
+    tickers = list(ticker_to_code)
+    for offset in range(0, len(tickers), _QT_BATCH_SIZE):
+        batch = tickers[offset : offset + _QT_BATCH_SIZE]
+        raw, received_at = http(
+            f"{_QT_URL}{','.join(batch)}",
+            headers={"Accept": "text/plain"},
+        )
+        latest_received = received_at
+        try:
+            text = raw.decode("gb18030")
+        except UnicodeDecodeError as exc:
+            raise SourceError("SOURCE_RESPONSE", "腾讯实时指数快照 gb18030 解码失败") from exc
+
+        seen_batch: set[str] = set()
+        for line in text.split(";"):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            match = _QT_LINE_RE.match(stripped)
+            if not match:
+                continue
+            ticker, body = match.group(1), match.group(2)
+            if ticker not in ticker_to_code or ticker in seen_batch:
+                continue
+            seen_batch.add(ticker)
+            bc = ticker_to_code[ticker]
+            code = bc.split(".", 1)[0]
+            values = body.split("~")
+            if len(values) < 38 or values[2].strip() != code:
+                gaps.append(
+                    Gap(
+                        code="SOURCE_RESPONSE",
+                        message="腾讯指数快照字段不足 38 段或代码校验不符",
+                        source=NAME,
+                        symbol=bc,
+                    )
+                )
+                continue
+
+            observed_dt = _parse_observed_at(values[30])
+            if observed_dt is not None and (latest_as_of is None or observed_dt > latest_as_of):
+                latest_as_of = observed_dt
+
+            last_px = parse_price(values[3])
+            prev_px = parse_price(values[4])
+            pct = parse_number(values[32])
+            if pct is None and last_px is not None and prev_px is not None and prev_px > 0:
+                pct = round((last_px / prev_px - 1.0) * 100.0, 4)
+
+            records.append(
+                {
+                    "board_code": bc,
+                    "last": last_px,
+                    "prev_close": prev_px,
+                    "open": parse_price(values[5]),
+                    "high": parse_price(values[33]),
+                    "low": parse_price(values[34]),
+                    "volume": parse_number(values[6], multiplier=100),
+                    "amount": parse_number(values[37], multiplier=10000),
+                    "pct_change": pct,
+                }
+            )
+
+        for ticker in batch:
+            if ticker not in seen_batch:
+                gaps.append(
+                    Gap(
+                        code="NO_DATA",
+                        message="腾讯未返回该指数实时快照",
+                        source=NAME,
+                        symbol=ticker_to_code[ticker],
+                    )
+                )
+
+    return DataResult(
+        dataset="board_index_snapshot",
+        source=NAME,
+        endpoint=_QT_URL,
+        requested_at=requested_at,
+        received_at=latest_received,
+        as_of=latest_as_of,
+        units=units_for(_BOARD_INDEX_SNAPSHOT_FIELDS, dataset="board_index_snapshot"),
+        records=records,
+        gaps=gaps,
     )
 
 

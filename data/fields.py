@@ -20,7 +20,7 @@ NORTHBOUND_TURNOVER_CUTOVER = "2024-08-19"
 NORTHBOUND_DISCLOSURE_ERAS = ("net_buy", "turnover")
 DRAGON_TIGER_SIDES = ("buy", "sell")
 
-_BOARD_CODE_RE = re.compile(r"^[A-Z0-9]{4,12}\.(TI|DC|SH|SZ|BJ)$")
+_BOARD_CODE_RE = re.compile(r"^[A-Z0-9]{4,12}\.(TI|DC|SH|SZ|BJ|CSI)$")
 _CLOCK_COLON_RE = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
 _ISO_DATE_CACHE: dict[str, date] = {}
 _NORM_BOARD_CACHE: dict[str, str] = {}

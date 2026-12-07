@@ -1051,7 +1051,7 @@ def backfill_board_index_bars_dc(
         res = fetch_fn("board_index_bars", settings, taxonomy="dc", board_type="concept", trade_date=day_iso)
         for g in res.gaps:
             gaps_out.append({"trade_date": day_iso, "code": g.code, "message": g.message, "source": g.source})
-        if not res.records:
+        if not res.records or (fetcher is None and res.source == "local_history"):
             failed_days.append(day_iso)
             _emit_backfill_progress(
                 progress_callback,
@@ -1101,7 +1101,10 @@ def backfill_board_index_bars_dc(
             idx_code = _normalize_board_or_benchmark_code(str(raw_idx))
             if not overwrite and existing_bench_max.get(idx_code, "") >= bench_end:
                 continue
-            if fetcher is None and idx_code.endswith(".CSI"):
+            if fetcher is None and (
+                idx_code.endswith(".CSI")
+                or (http is not http_fetch and idx_code.endswith((".SH", ".SZ")))
+            ):
                 try:
                     csi_rows, csi_gaps = _fetch_tushare_index_daily(
                         settings,
@@ -1124,6 +1127,16 @@ def backfill_board_index_bars_dc(
             res_idx = fetch_fn("board_index_bars", settings, symbol=idx_code, start=bench_start, end=bench_end)
             for g in res_idx.gaps:
                 gaps_out.append({"symbol": idx_code, "code": g.code, "message": g.message, "source": g.source})
+            if fetcher is None and res_idx.source == "local_history":
+                gaps_out.append(
+                    {
+                        "symbol": idx_code,
+                        "code": "SOURCE_UNAVAILABLE",
+                        "message": "在线源均未返回宽基指数日线，回填跳过 local_history 本地回读",
+                        "source": "local_history",
+                    }
+                )
+                continue
             if res_idx.records:
                 bench_fetched.append(idx_code)
                 for row in res_idx.records:

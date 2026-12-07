@@ -141,6 +141,21 @@ _DC_DAILY_FIELDS = frozenset(
         "turnover_rate",
     }
 )
+_INDEX_DAILY_FIELDS = frozenset(
+    {
+        "board_code",
+        "trade_date",
+        "open",
+        "high",
+        "low",
+        "close",
+        "prev_close",
+        "volume",
+        "amount",
+        "pct_change",
+    }
+)
+_BROAD_INDEX_SUFFIXES = (".SH", ".SZ", ".CSI")
 _LIMIT_POOL_FIELDS = frozenset(
     {
         "symbol",
@@ -452,7 +467,7 @@ PROVIDES: dict[str, dict[str, Any]] = {
     },
     "board_index_bars": {
         "shapes": ("by_symbol", "by_symbols", "by_date", "dc_by_symbol", "dc_by_symbols", "dc_by_date"),
-        "fields": _THS_DAILY_FIELDS | _DC_DAILY_FIELDS,
+        "fields": _THS_DAILY_FIELDS | _DC_DAILY_FIELDS | _INDEX_DAILY_FIELDS,
     },
     "limit_pool": {
         "shapes": ("by_date",),
@@ -1360,7 +1375,7 @@ def fetch_board_index_bars(
     credential: str | None,
     http: Callable[..., tuple[bytes, datetime]] = fetch,
 ) -> DataResult:
-    """获取 Tushare 板块指数日线（ths_daily / dc_daily；成交量均 ×100 换算为股）。"""
+    """获取 Tushare 板块/宽基指数日线（ths_daily / dc_daily / index_daily；成交量 ×100 换算为股，index_daily 成交额 ×1000 换算为元）。"""
     has_by_date = params.get("trade_date") is not None
     raw_symbol = params.get("symbol")
     raw_symbols = params.get("symbols")
@@ -1372,6 +1387,7 @@ def fetch_board_index_bars(
         raise ValueError("board_index_bars 须指定 trade_date 或 symbol/symbols+start+end")
 
     codes: list[str] = []
+    is_broad = False
     if not has_by_date:
         if raw_symbol is not None:
             codes = [normalize_board_code(raw_symbol)]
@@ -1392,8 +1408,14 @@ def fetch_board_index_bars(
             raise ValueError("东财 .DC 代码必须使用 taxonomy='dc'")
         if not is_dc and taxonomy == "dc":
             raise ValueError("taxonomy='dc' 仅支持 .DC 板块代码")
-        if taxonomy == "ths" and not all(c.endswith(".TI") for c in codes):
-            raise SourceError("CAPABILITY_UNAVAILABLE", "Tushare ths_daily 仅支持同花顺板块指数 (.TI)")
+        if taxonomy == "ths":
+            if all(c.endswith(_BROAD_INDEX_SUFFIXES) for c in codes):
+                is_broad = True
+            elif not all(c.endswith(".TI") for c in codes):
+                raise SourceError(
+                    "CAPABILITY_UNAVAILABLE",
+                    "Tushare board_index_bars 仅支持同花顺板块(.TI)、东财板块(.DC)或宽基指数(.SH/.SZ/.CSI)，不支持混用或其他后缀",
+                )
     else:
         td = parse_iso_date(params["trade_date"], "trade_date")
         taxonomy = str(params.get("taxonomy") or "ths").strip().lower()
@@ -1402,14 +1424,19 @@ def fetch_board_index_bars(
 
     token = _require_credential(credential)
     requested_at = now_shanghai()
-    is_ths = taxonomy == "ths"
-    api_name = "ths_daily" if is_ths else "dc_daily"
-    fields_str = (
-        "ts_code,trade_date,open,high,low,close,pre_close,pct_change,vol,turnover_rate,total_mv,float_mv"
-        if is_ths
-        else "ts_code,trade_date,open,high,low,close,pct_change,vol,amount,turnover_rate"
-    )
-    provided = _THS_DAILY_FIELDS if is_ths else _DC_DAILY_FIELDS
+    is_ths = taxonomy == "ths" and not is_broad
+    if is_broad:
+        api_name = "index_daily"
+        fields_str = "ts_code,trade_date,open,high,low,close,pre_close,pct_chg,vol,amount"
+        provided = _INDEX_DAILY_FIELDS
+    elif is_ths:
+        api_name = "ths_daily"
+        fields_str = "ts_code,trade_date,open,high,low,close,pre_close,pct_change,vol,turnover_rate,total_mv,float_mv"
+        provided = _THS_DAILY_FIELDS
+    else:
+        api_name = "dc_daily"
+        fields_str = "ts_code,trade_date,open,high,low,close,pct_change,vol,amount,turnover_rate"
+        provided = _DC_DAILY_FIELDS
 
     raw_rows: list[dict[str, Any]] = []
     any_truncated = False
@@ -1449,7 +1476,7 @@ def fetch_board_index_bars(
             any_truncated = any_truncated or trunc
             if not rows:
                 gaps.append(
-                    Gap(code="NO_DATA", message=f"Tushare {api_name} 未返回该板块区间日线", source=NAME, symbol=bc)
+                    Gap(code="NO_DATA", message=f"Tushare {api_name} 未返回该指数/板块区间日线", source=NAME, symbol=bc)
                 )
             raw_rows.extend(rows)
 
@@ -1459,6 +1486,27 @@ def fetch_board_index_bars(
             bc = normalize_board_code(row.get("ts_code"))
         except ValueError as exc:
             raise SourceError("SOURCE_RESPONSE", f"Tushare {api_name} 代码异常: {row.get('ts_code')!r}") from exc
+        if is_broad:
+            prev_close_val = parse_price(row.get("pre_close"))
+            amount_val = parse_number(row.get("amount"), multiplier=1000)
+            pct_val = parse_number(row.get("pct_chg"))
+            turnover_val = None
+            total_mv_val = None
+            float_mv_val = None
+        elif is_ths:
+            prev_close_val = parse_price(row.get("pre_close"))
+            amount_val = None
+            pct_val = parse_number(row.get("pct_change"))
+            turnover_val = parse_number(row.get("turnover_rate"))
+            total_mv_val = parse_number(row.get("total_mv"))
+            float_mv_val = parse_number(row.get("float_mv"))
+        else:
+            prev_close_val = None
+            amount_val = parse_number(row.get("amount"))
+            pct_val = parse_number(row.get("pct_change"))
+            turnover_val = parse_number(row.get("turnover_rate"))
+            total_mv_val = None
+            float_mv_val = None
         records.append(
             {
                 "board_code": bc,
@@ -1467,13 +1515,13 @@ def fetch_board_index_bars(
                 "high": parse_price(row.get("high")),
                 "low": parse_price(row.get("low")),
                 "close": parse_price(row.get("close")),
-                "prev_close": parse_price(row.get("pre_close")) if is_ths else None,
+                "prev_close": prev_close_val,
                 "volume": parse_number(row.get("vol"), multiplier=100),
-                "amount": None if is_ths else parse_number(row.get("amount")),
-                "pct_change": parse_number(row.get("pct_change")),
-                "turnover_rate": parse_number(row.get("turnover_rate")),
-                "total_mv": parse_number(row.get("total_mv")) if is_ths else None,
-                "float_mv": parse_number(row.get("float_mv")) if is_ths else None,
+                "amount": amount_val,
+                "pct_change": pct_val,
+                "turnover_rate": turnover_val,
+                "total_mv": total_mv_val,
+                "float_mv": float_mv_val,
             }
         )
     records.sort(key=lambda item: (item["board_code"], item["trade_date"]))

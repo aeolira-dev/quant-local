@@ -14,7 +14,15 @@ from core.market import SHANGHAI, normalize_symbol, now_shanghai
 from core.models import DataResult, Gap
 from data import fuyao
 from data.adjust import apply_events
-from data.fields import parse_iso_date, parse_price, units_for
+from data.fields import (
+    TAXONOMIES,
+    missing_field_gaps,
+    normalize_board_code,
+    parse_iso_date,
+    parse_number,
+    parse_price,
+    units_for,
+)
 from data.http import SourceError, download_to_file
 
 NAME = "local_history"
@@ -36,11 +44,31 @@ _DAILY_FIELDS = frozenset(
     }
 )
 
+_BOARD_INDEX_BARS_FIELDS = frozenset(
+    {
+        "board_code",
+        "trade_date",
+        "open",
+        "high",
+        "low",
+        "close",
+        "prev_close",
+        "volume",
+        "amount",
+        "pct_change",
+        "turnover_rate",
+    }
+)
+
 PROVIDES: dict[str, dict[str, Any]] = {
     "daily_bars": {
         "shapes": ("by_date", "by_symbol", "by_symbols"),
         "fields": _DAILY_FIELDS,
-    }
+    },
+    "board_index_bars": {
+        "shapes": ("by_symbol", "by_symbols", "by_date", "dc_by_symbol", "dc_by_symbols", "dc_by_date"),
+        "fields": _BOARD_INDEX_BARS_FIELDS,
+    },
 }
 
 _MANIFEST_VERSION = 1
@@ -232,6 +260,33 @@ def is_ready(settings: Settings) -> bool:
     if not adj_file.is_file() or not daily_dir.is_dir():
         return False
     return any(daily_dir.glob("year=*.parquet"))
+
+
+def _board_index_bars_dirs(settings: Settings) -> tuple[Path, Path]:
+    data_dir = settings.path("data")
+    return (
+        data_dir / "history" / "aux" / "board_index_bars",
+        data_dir / "cloud_archive" / "aux" / "board_index_bars",
+    )
+
+
+def _has_year_parquets(directory: Path) -> bool:
+    return directory.is_dir() and any(directory.glob("year=*.parquet"))
+
+
+def is_board_index_bars_ready(settings: Settings) -> bool:
+    """判断本地历史库或云盘归档中是否存在可用的指数/板块日线 Parquet 分区（不导入 polars）。"""
+    primary_dir, fallback_dir = _board_index_bars_dirs(settings)
+    return _has_year_parquets(primary_dir) or _has_year_parquets(fallback_dir)
+
+
+def is_dataset_ready(dataset: str, settings: Settings) -> bool:
+    """按数据集判断 local_history 是否已就绪（不导入 polars）。"""
+    if dataset == "daily_bars":
+        return is_ready(settings)
+    if dataset == "board_index_bars":
+        return is_board_index_bars_ready(settings)
+    return False
 
 
 def _ms_to_date(ms: int) -> date:
@@ -693,4 +748,269 @@ def fetch_daily_bars(params: dict[str, Any], settings: Settings) -> DataResult:
         records=records,
         gaps=gaps,
         notes=notes,
+    )
+
+
+def _read_board_index_bars_from_dir(
+    ds_dir: Path,
+    *,
+    start_d: date,
+    end_d: date,
+    req_codes: list[str] | None,
+    only_dc: bool,
+) -> tuple[list[dict[str, Any]], str | None, set[int]]:
+    """从单个 board_index_bars 分区目录按年份懒加载过滤指数/板块日线。"""
+    import polars as pl
+
+    all_parts = sorted(ds_dir.glob("year=*.parquet"))
+    if not all_parts:
+        return [], None, set()
+
+    max_covered: str | None = None
+    for part in reversed(all_parts):
+        try:
+            lf_max = pl.scan_parquet(str(part))
+            if "trade_date" not in lf_max.collect_schema().names():
+                continue
+            mx_val = lf_max.select(pl.col("trade_date").cast(pl.String).max()).collect().item()
+            if mx_val:
+                max_covered = str(mx_val)[:10]
+                break
+        except Exception:
+            continue
+
+    out_start_iso = start_d.isoformat()
+    out_end_iso = end_d.isoformat()
+    covered_years: set[int] = set()
+    rows_out: list[dict[str, Any]] = []
+
+    for yr in range(start_d.year, end_d.year + 1):
+        part = ds_dir / f"year={yr}.parquet"
+        if not part.is_file():
+            continue
+        covered_years.add(yr)
+        lf = pl.scan_parquet(str(part))
+        col_names = set(lf.collect_schema().names())
+        if "board_code" not in col_names or "trade_date" not in col_names:
+            continue
+        lf = lf.with_columns(
+            pl.col("board_code").cast(pl.String).str.strip_chars().str.to_uppercase().alias("board_code"),
+            pl.col("trade_date").cast(pl.String).str.slice(0, 10).alias("trade_date"),
+        ).filter(
+            (pl.col("trade_date") >= out_start_iso) & (pl.col("trade_date") <= out_end_iso)
+        )
+        if req_codes is not None:
+            lf = lf.filter(pl.col("board_code").is_in(req_codes))
+        elif only_dc:
+            lf = lf.filter(pl.col("board_code").str.ends_with(".DC"))
+
+        keep = [
+            c
+            for c in (
+                "board_code",
+                "trade_date",
+                "open",
+                "high",
+                "low",
+                "close",
+                "prev_close",
+                "volume",
+                "amount",
+                "pct_change",
+                "turnover_rate",
+            )
+            if c in col_names
+        ]
+        df = lf.select(keep).collect()
+        for row in df.iter_rows(named=True):
+            raw_bc = row.get("board_code")
+            raw_td = row.get("trade_date")
+            if not raw_bc or not raw_td:
+                continue
+            try:
+                bc = normalize_board_code(str(raw_bc))
+                td_iso = parse_iso_date(str(raw_td), "trade_date").isoformat()
+            except ValueError:
+                continue
+            rows_out.append(
+                {
+                    "board_code": bc,
+                    "trade_date": td_iso,
+                    "open": parse_price(row.get("open")),
+                    "high": parse_price(row.get("high")),
+                    "low": parse_price(row.get("low")),
+                    "close": parse_price(row.get("close")),
+                    "prev_close": parse_price(row.get("prev_close")),
+                    "volume": parse_number(row.get("volume")),
+                    "amount": parse_number(row.get("amount")),
+                    "pct_change": parse_number(row.get("pct_change")),
+                    "turnover_rate": parse_number(row.get("turnover_rate")),
+                    "total_mv": None,
+                    "float_mv": None,
+                }
+            )
+
+    return rows_out, max_covered, covered_years
+
+
+def fetch_board_index_bars(params: dict[str, Any], settings: Settings) -> DataResult:
+    """从本地 history/aux/board_index_bars（缺失时回退 cloud_archive/aux/board_index_bars）读取指数/板块历史日线。"""
+    has_by_date = params.get("trade_date") is not None
+    raw_symbol = params.get("symbol")
+    raw_symbols = params.get("symbols")
+    if has_by_date and (
+        raw_symbol is not None
+        or raw_symbols is not None
+        or params.get("start") is not None
+        or params.get("end") is not None
+    ):
+        raise ValueError("board_index_bars 不能同时指定 trade_date 和 symbol/symbols")
+    if raw_symbol is not None and raw_symbols is not None:
+        raise ValueError("board_index_bars 不能同时指定 symbol 和 symbols")
+    if not has_by_date and raw_symbol is None and raw_symbols is None:
+        raise ValueError("board_index_bars 须指定 trade_date、symbol+start+end 或 symbols+start+end")
+
+    req_codes: list[str] | None = None
+    if has_by_date:
+        td = parse_iso_date(params["trade_date"], "trade_date")
+        out_start_d = td
+        out_end_d = td
+        taxonomy = str(params.get("taxonomy") or "ths").strip().lower()
+        if taxonomy not in TAXONOMIES:
+            raise ValueError(f"taxonomy 必须是 {TAXONOMIES} 之一，收到: {taxonomy!r}")
+        only_dc = taxonomy == "dc"
+    else:
+        if raw_symbol is not None:
+            req_codes = [normalize_board_code(raw_symbol)]
+        else:
+            if not raw_symbols or not isinstance(raw_symbols, (list, tuple, set)):
+                raise ValueError("symbols 必须是非空列表")
+            req_codes = list(dict.fromkeys(normalize_board_code(s) for s in raw_symbols))
+        out_start_d = parse_iso_date(params.get("start"), "start")
+        out_end_d = parse_iso_date(params.get("end"), "end")
+        if out_start_d > out_end_d:
+            raise ValueError("start 不能晚于 end")
+        any_dc = any(c.endswith(".DC") for c in req_codes)
+        all_dc = all(c.endswith(".DC") for c in req_codes)
+        if any_dc and not all_dc:
+            raise ValueError("board_index_bars 不能混用 .DC 与非 .DC 板块代码")
+        raw_tax = params.get("taxonomy")
+        taxonomy = str(raw_tax).strip().lower() if raw_tax is not None else ("dc" if all_dc else "ths")
+        if taxonomy not in TAXONOMIES:
+            raise ValueError(f"taxonomy 必须是 {TAXONOMIES} 之一，收到: {taxonomy!r}")
+        if all_dc and taxonomy != "dc":
+            raise ValueError("东财 .DC 代码必须使用 taxonomy='dc'")
+        if not all_dc and taxonomy == "dc":
+            raise ValueError("taxonomy='dc' 仅支持 .DC 板块代码")
+        only_dc = all_dc
+
+    primary_dir, fallback_dir = _board_index_bars_dirs(settings)
+    primary_ok = _has_year_parquets(primary_dir)
+    fallback_ok = _has_year_parquets(fallback_dir)
+    if not primary_ok and not fallback_ok:
+        raise SourceError(
+            "NO_DATA",
+            "本地指数日线历史库未初始化（history/aux/board_index_bars 与 cloud_archive/aux/board_index_bars 均无分区文件）",
+        )
+
+    requested_at = now_shanghai()
+    req_years = set(range(out_start_d.year, out_end_d.year + 1))
+    rows_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    max_dates: list[str] = []
+    used_primary = False
+    used_fallback = False
+
+    if primary_ok:
+        primary_rows, primary_max, primary_years = _read_board_index_bars_from_dir(
+            primary_dir,
+            start_d=out_start_d,
+            end_d=out_end_d,
+            req_codes=req_codes,
+            only_dc=only_dc,
+        )
+        if primary_max:
+            max_dates.append(primary_max)
+        for row in primary_rows:
+            rows_by_key[(row["board_code"], row["trade_date"])] = row
+        if primary_rows:
+            used_primary = True
+        found_primary_codes = {r["board_code"] for r in primary_rows}
+        missing_years = bool(req_years - primary_years)
+        missing_codes = req_codes is not None and any(bc not in found_primary_codes for bc in req_codes)
+        need_fallback = fallback_ok and (missing_years or missing_codes or not primary_rows)
+    else:
+        need_fallback = fallback_ok
+
+    if need_fallback:
+        fb_rows, fb_max, _ = _read_board_index_bars_from_dir(
+            fallback_dir,
+            start_d=out_start_d,
+            end_d=out_end_d,
+            req_codes=req_codes,
+            only_dc=only_dc,
+        )
+        if fb_max:
+            max_dates.append(fb_max)
+        for row in fb_rows:
+            key = (row["board_code"], row["trade_date"])
+            if key not in rows_by_key:
+                rows_by_key[key] = row
+                used_fallback = True
+
+    records = sorted(rows_by_key.values(), key=lambda item: (item["board_code"], item["trade_date"]))
+    max_covered = max(max_dates) if max_dates else None
+    out_start_iso = out_start_d.isoformat()
+    out_end_iso = out_end_d.isoformat()
+
+    gaps: list[Gap] = missing_field_gaps("board_index_bars", _BOARD_INDEX_BARS_FIELDS, NAME)
+    if max_covered is not None and out_end_iso > max_covered:
+        gaps.append(
+            Gap(
+                code="HISTORY_COVERAGE",
+                message=f"本地指数历史库仅覆盖至 {max_covered}，未覆盖到 {out_end_iso}",
+                source=NAME,
+            )
+        )
+
+    if req_codes is not None:
+        found_codes = {r["board_code"] for r in records}
+        for bc in req_codes:
+            if bc not in found_codes:
+                gaps.append(
+                    Gap(
+                        code="NO_DATA",
+                        message="本地指数历史库未包含该指数区间数据",
+                        source=NAME,
+                        symbol=bc,
+                    )
+                )
+    elif not records:
+        gaps.append(
+            Gap(code="NO_DATA", message=f"本地指数历史库在 {out_start_iso} 无数据", source=NAME)
+        )
+
+    if used_primary and used_fallback:
+        endpoint = "local_history/aux/board_index_bars+cloud_archive"
+    elif used_fallback or (not primary_ok and fallback_ok):
+        endpoint = "local_history/cloud_archive/aux/board_index_bars"
+    else:
+        endpoint = "local_history/aux/board_index_bars"
+
+    as_of: datetime | None = None
+    if max_covered is not None:
+        try:
+            as_of = datetime.combine(date.fromisoformat(max_covered), time(15, 0), SHANGHAI)
+        except ValueError:
+            as_of = None
+
+    return DataResult(
+        dataset="board_index_bars",
+        source=NAME,
+        endpoint=endpoint,
+        requested_at=requested_at,
+        received_at=requested_at,
+        as_of=as_of,
+        units=units_for(_BOARD_INDEX_BARS_FIELDS, dataset="board_index_bars"),
+        records=records,
+        gaps=gaps,
     )

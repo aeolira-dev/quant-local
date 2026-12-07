@@ -835,13 +835,55 @@ class TushareAdapterTests(unittest.TestCase):
         self.assertEqual(res_dd.records[0]["volume"], 2016078600.0)
         self.assertEqual(res_dd.records[0]["amount"], 10518660668.0)
 
-        # Exchange index .SH rejected with CAPABILITY_UNAVAILABLE on ths_daily
-        with self.assertRaises(SourceError) as ctx_sh:
-            tushare.fetch_board_index_bars(
-                {"symbol": "000001.SH", "start": "2026-11-20", "end": "2026-11-26"},
-                "tok",
-            )
-        self.assertEqual(ctx_sh.exception.code, "CAPABILITY_UNAVAILABLE")
+        # Broad-based indices (.SH / .SZ / .CSI) route to index_daily: vol x100 -> shares, amount x1000 -> CNY, pct_chg -> pct_change
+        idx_payloads: list[dict] = []
+        idx_resps = [
+            _ts_response(
+                ["ts_code", "trade_date", "open", "high", "low", "close", "pre_close", "pct_chg", "vol", "amount"],
+                [["000300.SH", "20261126", 3980.5, 4012.3, 3960.1, 4005.79, 3990.0, 0.3957, 203372759.0, 530201972.3]],
+            ),
+            _ts_response(
+                ["ts_code", "trade_date", "open", "high", "low", "close", "pre_close", "pct_chg", "vol", "amount"],
+                [["399001.SZ", "20261126", 10600.0, 10740.0, 10520.0, 10701.06, 10650.0, 0.4794, 484901996.0, 708371570.0]],
+            ),
+            _ts_response(
+                ["ts_code", "trade_date", "open", "high", "low", "close", "pre_close", "pct_chg", "vol", "amount"],
+                [["H00300.CSI", "20261126", None, None, None, 6035.34, 6011.55, 0.3957, None, None]],
+            ),
+        ]
+
+        def fake_idx_http(url: str, **kw):
+            idx_payloads.append(json.loads(kw["body"].decode("utf-8")))
+            return idx_resps.pop(0), datetime.now(SHANGHAI)
+
+        res_broad = tushare.fetch_board_index_bars(
+            {"symbols": ["000300.SH", "399001.SZ", "H00300.CSI"], "start": "2026-11-20", "end": "2026-11-26"},
+            "tok",
+            http=fake_idx_http,
+        )
+        self.assertEqual(res_broad.endpoint, "index_daily")
+        self.assertEqual([p["api_name"] for p in idx_payloads], ["index_daily", "index_daily", "index_daily"])
+        self.assertEqual(res_broad.units["close"], "points")
+        self.assertEqual(res_broad.units["amount"], "CNY")
+        self.assertEqual({g.field for g in res_broad.gaps}, {"turnover_rate", "total_mv", "float_mv"})
+        by_code = {r["board_code"]: r for r in res_broad.records}
+        self.assertEqual(by_code["000300.SH"]["close"], 4005.79)
+        self.assertEqual(by_code["000300.SH"]["prev_close"], 3990.0)
+        self.assertEqual(by_code["000300.SH"]["pct_change"], 0.3957)
+        self.assertEqual(by_code["000300.SH"]["volume"], 20337275900.0)
+        self.assertEqual(by_code["000300.SH"]["amount"], 530201972300.0)
+        self.assertEqual(by_code["399001.SZ"]["close"], 10701.06)
+        self.assertIsNone(by_code["H00300.CSI"]["open"])
+        self.assertEqual(by_code["H00300.CSI"]["close"], 6035.34)
+
+        # Mixed .TI + .SH or unsupported .BJ rejected with CAPABILITY_UNAVAILABLE
+        for bad_params in (
+            {"symbols": ["886042.TI", "000300.SH"], "start": "2026-11-20", "end": "2026-11-26"},
+            {"symbol": "899050.BJ", "start": "2026-11-20", "end": "2026-11-26"},
+        ):
+            with self.assertRaises(SourceError) as ctx_bad:
+                tushare.fetch_board_index_bars(bad_params, "tok")
+            self.assertEqual(ctx_bad.exception.code, "CAPABILITY_UNAVAILABLE")
 
     def test_limit_list_stk_limit_and_moneyflow_pagination_and_units(self) -> None:
         # limit_list_d clock time 5-digit normalization and CNY units
@@ -1833,6 +1875,65 @@ class TencentAdapterTests(unittest.TestCase):
             )
         self.assertEqual(res_pre.records[0]["data_status"], "not_ready")
         self.assertIsNone(res_pre.records[0]["auction_price"])
+
+    def test_board_index_snapshot_sh_sz_and_ti_dc_rejection(self) -> None:
+        def make_idx_parts(code: str, name: str, last: str, prev: str, op: str, high: str, low: str, vol_hand: str, amt_wan: str, pct: str) -> str:
+            arr = [""] * 45
+            arr[1] = name
+            arr[2] = code
+            arr[3] = last
+            arr[4] = prev
+            arr[5] = op
+            arr[6] = vol_hand
+            arr[30] = "20261207141500"
+            arr[32] = pct
+            arr[33] = high
+            arr[34] = low
+            arr[37] = amt_wan
+            return "~".join(arr)
+
+        seen_urls: list[str] = []
+        body = (
+            f'v_sh000300="{make_idx_parts("000300", "沪深300", "3994.82", "4005.79", "3994.77", "4007.48", "3968.62", "137128953", "34619990", "-0.27")}";'
+            f'v_sz399001="{make_idx_parts("399001", "深证成指", "10642.94", "10701.06", "10605.19", "10741.21", "10517.69", "484901996", "70837157", "")}";'
+        ).encode("gb18030")
+
+        def fake_http(url: str, **kw):
+            seen_urls.append(url)
+            return body, datetime(2026, 12, 7, 14, 15, 1, tzinfo=SHANGHAI)
+
+        res = tencent.fetch_board_index_snapshot(
+            {"symbols": ["000300.SH", "399001.SZ"]},
+            http=fake_http,
+        )
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.source, "tencent")
+        self.assertEqual(seen_urls, ["https://qt.gtimg.cn/q=sh000300,sz399001"])
+        self.assertEqual(res.units["last"], "points")
+        self.assertEqual(res.units["prev_close"], "points")
+        self.assertEqual(res.as_of, datetime(2026, 12, 7, 14, 15, 0, tzinfo=SHANGHAI))
+        by_code = {r["board_code"]: r for r in res.records}
+        self.assertEqual(by_code["000300.SH"]["last"], 3994.82)
+        self.assertEqual(by_code["000300.SH"]["prev_close"], 4005.79)
+        self.assertEqual(by_code["000300.SH"]["volume"], 13712895300.0)
+        self.assertEqual(by_code["000300.SH"]["amount"], 346199900000.0)
+        self.assertEqual(by_code["000300.SH"]["pct_change"], -0.27)
+        # Empty pct field falls back to (last / prev_close - 1) * 100
+        self.assertEqual(by_code["399001.SZ"]["pct_change"], round((10642.94 / 10701.06 - 1.0) * 100.0, 4))
+
+        # .TI / .DC / .CSI codes explicitly raise CAPABILITY_UNAVAILABLE without making HTTP calls
+        called_on_bad = False
+
+        def never_http(url: str, **kw):
+            nonlocal called_on_bad
+            called_on_bad = True
+            return b"", datetime.now(SHANGHAI)
+
+        for unsupported in (["886042.TI"], ["BK0425.DC"], ["000300.SH", "886042.TI"], ["H00300.CSI"]):
+            with self.assertRaises(SourceError) as ctx_un:
+                tencent.fetch_board_index_snapshot({"symbols": unsupported}, http=never_http)
+            self.assertEqual(ctx_un.exception.code, "CAPABILITY_UNAVAILABLE")
+        self.assertFalse(called_on_bad)
 
 
 class SinaAdapterTests(unittest.TestCase):

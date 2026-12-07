@@ -113,26 +113,18 @@ class RouterAndHealthTests(unittest.TestCase):
             health_map, _ = load_health(health_file_path(settings))
             self.assertNotIn("fuyao.market_snapshot", health_map)
 
-    def test_health_demotes_after_two_failures_and_recovers_after_36h(self) -> None:
+    def test_health_preserves_order_and_ignores_legacy_cooldown_after_failures(self) -> None:
         now = datetime(2026, 11, 26, 15, 0, tzinfo=SHANGHAI)
         health = {
             "fuyao.market_snapshot": {
-                "consecutive_failures": 2,
-                "last_failure_at": (now - timedelta(hours=10)).isoformat(),
+                "consecutive_failures": 5,
+                "last_failure_at": (now - timedelta(minutes=10)).isoformat(),
+                "cooldown_until": (now + timedelta(hours=36)).isoformat(),
             }
         }
-        self.assertEqual(order_by_health(["fuyao", "sina"], "market_snapshot", health, now), ["sina", "fuyao"])
-
-        expired_health = {
-            "fuyao.market_snapshot": {
-                "consecutive_failures": 2,
-                "last_failure_at": (now - timedelta(hours=36, minutes=1)).isoformat(),
-            }
-        }
-        self.assertEqual(
-            order_by_health(["fuyao", "sina"], "market_snapshot", expired_health, now),
-            ["fuyao", "sina"],
-        )
+        self.assertFalse(is_cooling(health["fuyao.market_snapshot"], now))
+        self.assertEqual(order_by_health(["fuyao", "sina"], "market_snapshot", health, now), ["fuyao", "sina"])
+        self.assertEqual(retry_after_seconds(["fuyao", "sina"], "market_snapshot", health, now), 0.0)
 
     def test_all_sources_failed_returns_error_with_gaps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -304,6 +296,7 @@ class RouterAndHealthTests(unittest.TestCase):
 
             patches = [
                 patch("data.history.is_ready", return_value=True),
+                patch("data.history.is_board_index_bars_ready", return_value=True),
                 patch("data.history.manifest", return_value={"version": 1, "daily_k": {"max_date": "2026-11-25"}, "adjustment": {}}),
                 patch("data.baostock.is_baostock_installed", return_value=True),
                 patch(
@@ -317,6 +310,10 @@ class RouterAndHealthTests(unittest.TestCase):
                         if p.get("trade_date") == "2026-11-26"
                         else _make_result("daily_bars", "local_history", [{"symbol": "600000.SH"}])
                     ),
+                ),
+                patch(
+                    "data.history.fetch_board_index_bars",
+                    return_value=_make_result("board_index_bars", "local_history", [{"board_code": "000300.SH"}]),
                 ),
                 patch("data.router.now_shanghai", return_value=datetime(2026, 11, 26, 15, 5, tzinfo=SHANGHAI)),
                 patch("data.fuyao.fetch_trade_calendar", return_value=_make_result("trade_calendar", "fuyao", [{"trade_date": "2026-11-25"}, {"trade_date": "2026-11-26"}])),
@@ -340,6 +337,7 @@ class RouterAndHealthTests(unittest.TestCase):
                 patch("data.fuyao.fetch_concept_members", return_value=_make_result("concept_members", "fuyao", [{"board_code": "886042.TI", "symbol": "600519.SH"}])),
                 patch("data.tushare.fetch_concept_members", return_value=_make_result("concept_members", "tushare", [{"board_code": "886042.TI", "symbol": "600519.SH"}])),
                 patch("data.fuyao.fetch_board_index_snapshot", return_value=_make_result("board_index_snapshot", "fuyao", [{"board_code": "886042.TI"}])),
+                patch("data.tencent.fetch_board_index_snapshot", return_value=_make_result("board_index_snapshot", "tencent", [{"board_code": "000300.SH"}])),
                 patch("data.fuyao.fetch_board_index_bars", return_value=_make_result("board_index_bars", "fuyao", [{"board_code": "886042.TI"}])),
                 patch(
                     "data.tushare.fetch_board_index_bars",
@@ -630,7 +628,7 @@ class RouterAndHealthTests(unittest.TestCase):
             self.assertEqual(res_lp.source, "tushare")
             self.assertEqual(res_lp.attempts[0].error_code, "FIELD_NOT_PROVIDED")
 
-            # 4. limit_pool RATE_LIMITED falls back to tushare and demotes fuyao after 2 consecutive failures
+            # 4. limit_pool RATE_LIMITED falls back to tushare and records failure stats WITHOUT 36h cooldown blocking
             for _ in range(2):
                 with (
                     patch("data.fuyao.fetch_limit_pool", side_effect=SourceError("RATE_LIMITED", "429")),
@@ -644,18 +642,21 @@ class RouterAndHealthTests(unittest.TestCase):
 
             health_map, _ = load_health(health_file_path(settings))
             self.assertEqual(health_map["fuyao.limit_pool"]["consecutive_failures"], 2)
-            # Third call routes to tushare FIRST because fuyao is demoted
+            self.assertIsNone(health_map["fuyao.limit_pool"]["cooldown_until"])
+            # Third call STILL attempts fuyao immediately (no 36h lockout) and recovers when fuyao succeeds
             with (
-                patch("data.fuyao.fetch_limit_pool") as fy_lp3,
                 patch(
-                    "data.tushare.fetch_limit_pool",
-                    return_value=_make_result("limit_pool", "tushare", [{"symbol": "000158.SZ"}]),
-                ) as ts_lp3,
+                    "data.fuyao.fetch_limit_pool",
+                    return_value=_make_result("limit_pool", "fuyao", [{"symbol": "000158.SZ"}]),
+                ) as fy_lp3,
+                patch("data.tushare.fetch_limit_pool") as ts_lp3,
             ):
-                res_demoted = fetch("limit_pool", settings, trade_date="2026-11-26")
-            fy_lp3.assert_not_called()
-            ts_lp3.assert_called_once()
-            self.assertEqual(res_demoted.source, "tushare")
+                res_recovered = fetch("limit_pool", settings, trade_date="2026-11-26")
+            fy_lp3.assert_called_once()
+            ts_lp3.assert_not_called()
+            self.assertEqual(res_recovered.source, "fuyao")
+            health_after, _ = load_health(health_file_path(settings))
+            self.assertEqual(health_after["fuyao.limit_pool"]["consecutive_failures"], 0)
 
             # 5. Parameter validation rejects invalid board codes / mixed .DC + .TI / missing trade_date on DC
             with self.assertRaises(ValueError):
@@ -956,15 +957,9 @@ class RouterAndHealthTests(unittest.TestCase):
             self.assertIn('"event": "http"', log_text)
             self.assertIn('"api_name": "stk_auction"', log_text)
 
-    def test_health_exponential_cooldown_backoff_and_persistence(self) -> None:
-        self.assertEqual(cooldown_for_failures(0), timedelta(0))
-        self.assertEqual(cooldown_for_failures(1), timedelta(0))
-        self.assertEqual(cooldown_for_failures(2), timedelta(hours=36))
-        self.assertEqual(cooldown_for_failures(3), timedelta(hours=72))
-        self.assertEqual(cooldown_for_failures(4), timedelta(hours=144))
-        self.assertEqual(cooldown_for_failures(5), timedelta(hours=288))
-        self.assertEqual(cooldown_for_failures(6), timedelta(days=14))
-        self.assertEqual(cooldown_for_failures(100), timedelta(days=14))
+    def test_health_no_cooldown_blocking_and_legacy_cooldown_ignored(self) -> None:
+        for n in (0, 1, 2, 3, 4, 5, 6, 100):
+            self.assertEqual(cooldown_for_failures(n), timedelta(0))
 
         t0 = datetime(2026, 11, 26, 10, 0, tzinfo=SHANGHAI)
         health: dict[str, dict] = {}
@@ -973,19 +968,18 @@ class RouterAndHealthTests(unittest.TestCase):
         self.assertIsNone(e1["cooldown_until"])
         self.assertFalse(is_cooling(e1, t0))
 
-        e2 = record_failure(health, "fuyao", "market_snapshot", 0.5, "TIMEOUT", "second", now=t0)
+        e2 = record_failure(health, "fuyao", "market_snapshot", 0.5, "SOURCE_UNAVAILABLE", "code=5003", now=t0)
         self.assertEqual(e2["consecutive_failures"], 2)
-        self.assertTrue(is_cooling(e2, t0 + timedelta(hours=36)))
-        self.assertFalse(is_cooling(e2, t0 + timedelta(hours=36, seconds=1)))
+        self.assertIsNone(e2["cooldown_until"])
+        self.assertFalse(is_cooling(e2, t0 + timedelta(minutes=1)))
 
-        t_fail3 = t0 + timedelta(hours=36, seconds=1)
-        e3 = record_failure(health, "fuyao", "market_snapshot", 0.5, "TIMEOUT", "third", now=t_fail3)
+        e3 = record_failure(health, "fuyao", "market_snapshot", 0.5, "SOURCE_UNAVAILABLE", "third", now=t0 + timedelta(minutes=2))
         self.assertEqual(e3["consecutive_failures"], 3)
-        self.assertTrue(is_cooling(e3, t_fail3 + timedelta(hours=40)))
-        self.assertFalse(is_cooling(e3, t_fail3 + timedelta(hours=72, seconds=1)))
+        self.assertIsNone(e3["cooldown_until"])
+        self.assertFalse(is_cooling(e3, t0 + timedelta(minutes=3)))
         self.assertEqual(
-            order_by_health(["fuyao", "sina"], "market_snapshot", health, t_fail3 + timedelta(hours=40)),
-            ["sina", "fuyao"],
+            order_by_health(["fuyao", "sina"], "market_snapshot", health, t0 + timedelta(minutes=3)),
+            ["fuyao", "sina"],
         )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -994,115 +988,58 @@ class RouterAndHealthTests(unittest.TestCase):
             self.assertEqual(notes, [])
             loaded, load_notes = load_health(h_path)
             self.assertEqual(load_notes, [])
-            self.assertEqual(loaded["fuyao.market_snapshot"]["cooldown_until"], e3["cooldown_until"])
-            self.assertTrue(is_cooling(loaded["fuyao.market_snapshot"], t_fail3 + timedelta(hours=40)))
+            self.assertEqual(loaded["fuyao.market_snapshot"]["consecutive_failures"], 3)
+            self.assertIn("SOURCE_UNAVAILABLE: third", loaded["fuyao.market_snapshot"]["last_error"])
+            self.assertIsNone(loaded["fuyao.market_snapshot"]["cooldown_until"])
+            self.assertFalse(is_cooling(loaded["fuyao.market_snapshot"], t0 + timedelta(minutes=3)))
 
-            # Legacy v1 entries without cooldown_until fall back to last_failure_at + exponential backoff
+            # Legacy source_health.json with residual future cooldown_until / probe_until is tolerated and ignored
+            future_iso = (t0 + timedelta(hours=36)).isoformat()
             legacy_payload = {
                 "version": 1,
                 "sources": {
-                    "fuyao.market_snapshot": {
-                        "consecutive_failures": 3,
-                        "last_failure_at": t_fail3.isoformat(),
+                    "fuyao.board_index_bars": {
+                        "consecutive_failures": 4,
+                        "last_failure_at": t0.isoformat(),
+                        "last_error": "SOURCE_UNAVAILABLE: code=5003",
+                        "cooldown_until": future_iso,
+                        "probe_until": future_iso,
                     }
                 },
             }
+            self.assertFalse(is_cooling(legacy_payload["sources"]["fuyao.board_index_bars"], t0 + timedelta(minutes=1)))
             h_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
             legacy_loaded, legacy_notes = load_health(h_path)
             self.assertEqual(legacy_notes, [])
-            self.assertIsNone(legacy_loaded["fuyao.market_snapshot"]["cooldown_until"])
-            self.assertTrue(is_cooling(legacy_loaded["fuyao.market_snapshot"], t_fail3 + timedelta(hours=40)))
-            self.assertFalse(is_cooling(legacy_loaded["fuyao.market_snapshot"], t_fail3 + timedelta(hours=72, seconds=1)))
+            self.assertEqual(legacy_loaded["fuyao.board_index_bars"]["consecutive_failures"], 4)
+            self.assertIn("5003", legacy_loaded["fuyao.board_index_bars"]["last_error"])
+            self.assertIsNone(legacy_loaded["fuyao.board_index_bars"]["cooldown_until"])
+            self.assertIsNone(legacy_loaded["fuyao.board_index_bars"]["probe_until"])
+            self.assertFalse(is_cooling(legacy_loaded["fuyao.board_index_bars"], t0 + timedelta(minutes=1)))
 
-    def test_health_single_per_scope_half_open_probe_rotation_and_recovery(self) -> None:
+    def test_health_no_probe_lockout_and_success_resets_failure_stats(self) -> None:
         t0 = datetime(2026, 11, 20, 9, 0, tzinfo=SHANGHAI)
         health: dict[str, dict] = {}
-        # "c" previously succeeded; "a" and "b" never succeeded; all three then fail twice
         record_success(health, "c", "daily_bars", 0.1, now=t0 - timedelta(hours=2))
         for src in ("a", "b", "c"):
             record_failure(health, src, "daily_bars", 1.0, "TIMEOUT", "down 1", now=t0)
             record_failure(health, src, "daily_bars", 1.0, "TIMEOUT", "down 2", now=t0)
-        # Separate scope remains independent
-        for _ in range(2):
-            record_failure(health, "a", "market_snapshot", 1.0, "TIMEOUT", "snap down", now=t0)
 
-        t_mid = t0 + timedelta(hours=10)
+        t_mid = t0 + timedelta(minutes=5)
         self.assertIsNone(claim_recovery_probe(["a", "c", "b"], "daily_bars", health, now=t_mid))
-        self.assertAlmostEqual(
-            retry_after_seconds(["a", "c", "b"], "daily_bars", health, now=t_mid),
-            26 * 3600.0,
-            places=3,
+        self.assertEqual(retry_after_seconds(["a", "c", "b"], "daily_bars", health, now=t_mid), 0.0)
+        self.assertEqual(
+            order_by_health(["a", "c", "b", "fallback"], "daily_bars", health, now=t_mid),
+            ["a", "c", "b", "fallback"],
         )
 
-        # After 36h cooldown expires, order() promotes at most ONE candidate ("c", previously working)
-        t_exp = t0 + timedelta(hours=36, minutes=1)
-        self.assertEqual(retry_after_seconds(["a", "c", "b"], "daily_bars", health, now=t_exp), 0.0)
-        self.assertEqual(
-            order_by_health(["a", "c", "b", "fallback"], "daily_bars", health, now=t_exp),
-            ["c", "fallback", "a", "b"],
-        )
-
-        # Claiming a half-open probe selects "c" and blocks all further claims within probe_cooldown
-        probe_cd = timedelta(minutes=15)
-        self.assertEqual(
-            claim_recovery_probe(["a", "c", "b"], "daily_bars", health, now=t_exp, probe_cooldown=probe_cd),
-            "c",
-        )
-        for _ in range(10):
-            self.assertIsNone(
-                claim_recovery_probe(["a", "c", "b"], "daily_bars", health, now=t_exp + timedelta(minutes=1), probe_cooldown=probe_cd)
-            )
-        # While probe is active in daily_bars, order() keeps all failed sources behind healthy fallback
-        self.assertEqual(
-            order_by_health(["a", "c", "b", "fallback"], "daily_bars", health, now=t_exp + timedelta(minutes=1)),
-            ["fallback", "a", "c", "b"],
-        )
-        # retry_after_seconds is read-only and returns remaining probe_cooldown when no healthy source exists
-        self.assertAlmostEqual(
-            retry_after_seconds(["a", "c", "b"], "daily_bars", health, now=t_exp + timedelta(minutes=1)),
-            14 * 60.0,
-            places=3,
-        )
-        self.assertEqual(
-            retry_after_seconds(["a", "c", "b", "fallback"], "daily_bars", health, now=t_exp + timedelta(minutes=1)),
-            0.0,
-        )
-        # Unrelated scope market_snapshot can still claim its own probe independently
-        self.assertEqual(
-            claim_recovery_probe(["a", "sina"], "market_snapshot", health, now=t_exp + timedelta(minutes=1), probe_cooldown=probe_cd),
-            "a",
-        )
-
-        # "c" probe fails -> exponential backoff to 72h, and fallback success does NOT lift c's scope probe_cooldown early
-        record_failure(health, "c", "daily_bars", 0.8, "TIMEOUT", "still down", now=t_exp + timedelta(minutes=2))
-        self.assertEqual(health["c.daily_bars"]["consecutive_failures"], 3)
-        record_success(health, "fallback", "daily_bars", 0.2, now=t_exp + timedelta(minutes=2))
-        self.assertIsNone(
-            claim_recovery_probe(["a", "c", "b"], "daily_bars", health, now=t_exp + timedelta(minutes=3), probe_cooldown=probe_cd)
-        )
-
-        # After probe_cooldown expires, "c" is still cooling (72h), so claim rotates to "a"
-        t_rot1 = t_exp + timedelta(minutes=16)
-        self.assertEqual(
-            claim_recovery_probe(["a", "c", "b"], "daily_bars", health, now=t_rot1, probe_cooldown=probe_cd),
-            "a",
-        )
-        # Even if "a" never recorded a failure/success (e.g. timeout/crash), next cycle rotates to unprobed "b"
-        t_rot2 = t_rot1 + timedelta(minutes=16)
-        self.assertEqual(
-            claim_recovery_probe(["a", "c", "b"], "daily_bars", health, now=t_rot2, probe_cooldown=probe_cd),
-            "b",
-        )
-
-        # When "b" succeeds, its failures/cooldown/probe state clear and it returns to normal order
-        record_success(health, "b", "daily_bars", 0.15, now=t_rot2 + timedelta(seconds=5))
+        # When "b" succeeds, its failure stats and last_error clear while stats on other sources stay intact
+        record_success(health, "b", "daily_bars", 0.15, now=t_mid + timedelta(seconds=5))
         self.assertEqual(health["b.daily_bars"]["consecutive_failures"], 0)
+        self.assertIsNone(health["b.daily_bars"]["last_error"])
         self.assertIsNone(health["b.daily_bars"]["cooldown_until"])
         self.assertIsNone(health["b.daily_bars"]["probe_until"])
-        self.assertEqual(
-            order_by_health(["a", "c", "b"], "daily_bars", health, now=t_rot2 + timedelta(minutes=1)),
-            ["a", "b", "c"],
-        )
+        self.assertEqual(health["a.daily_bars"]["consecutive_failures"], 2)
 
     def test_new_five_datasets_routing_required_fields_and_credential_fallback(self) -> None:
         self.assertEqual(set(DEFAULT_ORDER.keys()), set(DATASETS.keys()))
@@ -1110,6 +1047,8 @@ class RouterAndHealthTests(unittest.TestCase):
         self.assertEqual(len(DATASETS), 28)
         self.assertEqual(DEFAULT_ORDER["trade_calendar"], ("fuyao", "tushare", "tencent", "baostock"))
         self.assertEqual(DEFAULT_ORDER["daily_bars"], ("local_history", "fuyao", "tushare", "tencent", "baostock"))
+        self.assertEqual(DEFAULT_ORDER["board_index_bars"], ("fuyao", "tushare", "local_history"))
+        self.assertEqual(DEFAULT_ORDER["board_index_snapshot"], ("fuyao", "tencent"))
         self.assertEqual(DEFAULT_ORDER["southbound_flow"], ("eastmoney",))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1217,12 +1156,12 @@ class RouterAndHealthTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fetch("southbound_flow", with_ts, trade_date="2026-11-30", start="2026-11-01")
 
-    def test_router_cooldown_and_single_half_open_recovery_probe_integration(self) -> None:
+    def test_router_no_cooldown_blocking_ignores_legacy_cooldown_and_keeps_health_stats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = _make_settings(Path(tmp), creds={"TUSHARE_TOKEN": "tk"})
             t0 = datetime(2026, 11, 20, 16, 0, tzinfo=SHANGHAI)
 
-            # 1) Fail both tushare & eastmoney twice on dragon_tiger -> both enter 36h exponential cooldown
+            # 1) Fail both tushare & eastmoney twice on dragon_tiger -> stats recorded, NO cooldown blocking
             for i in range(2):
                 with (
                     patch("data.router.now_shanghai", return_value=t0 + timedelta(minutes=i)),
@@ -1235,94 +1174,230 @@ class RouterAndHealthTests(unittest.TestCase):
             h1, _ = load_health(health_file_path(settings))
             self.assertEqual(h1["tushare.dragon_tiger"]["consecutive_failures"], 2)
             self.assertEqual(h1["eastmoney.dragon_tiger"]["consecutive_failures"], 2)
+            self.assertIsNone(h1["tushare.dragon_tiger"]["cooldown_until"])
+            self.assertIsNone(h1["eastmoney.dragon_tiger"]["cooldown_until"])
 
-            # 2) At t0 + 10h (cooling): neither upstream is called; doctor reports positive retry_after_seconds
-            t_mid = t0 + timedelta(hours=10)
+            # 2) Immediately after (t0 + 3m): BOTH sources are STILL attempted (no 36h skip); doctor retry_after_seconds == 0.0
+            t_next = t0 + timedelta(minutes=3)
             with (
-                patch("data.router.now_shanghai", return_value=t_mid),
-                patch("data.tushare.fetch_dragon_tiger") as ts_cool,
-                patch("data.eastmoney.fetch_dragon_tiger") as em_cool,
-            ):
-                r_cool = fetch("dragon_tiger", settings, trade_date="2026-11-20")
-                doc_cool = doctor(settings, probe=False)
-            ts_cool.assert_not_called()
-            em_cool.assert_not_called()
-            self.assertEqual(r_cool.status, "error")
-            self.assertTrue(any("指数退避冷却中" in (a.skipped_reason or "") for a in r_cool.attempts))
-            self.assertTrue(any("预计" in n and "秒后可重试" in n for n in r_cool.notes))
-            dt_doc = {r["id"]: r for r in doc_cool["datasets"]}["dragon_tiger"]
-            self.assertGreater(dt_doc["retry_after_seconds"], 25 * 3600)
-
-            # 3) At t0 + 36h + 5m (cooldown expired): ONLY ONE probe ("tushare") is called; fails -> 72h, eastmoney stays skipped
-            t_exp = t0 + timedelta(hours=36, minutes=5)
-            with (
-                patch("data.router.now_shanghai", return_value=t_exp),
-                patch("data.tushare.fetch_dragon_tiger", side_effect=SourceError("TIMEOUT", "still down")) as ts_p1,
-                patch("data.eastmoney.fetch_dragon_tiger") as em_p1,
-            ):
-                r_p1 = fetch("dragon_tiger", settings, trade_date="2026-11-20")
-            ts_p1.assert_called_once()
-            em_p1.assert_not_called()
-            self.assertEqual(r_p1.status, "error")
-            self.assertIn("半开恢复探测窗口已由其他渠道占用", r_p1.attempts[1].skipped_reason or "")
-            h2, _ = load_health(health_file_path(settings))
-            self.assertEqual(h2["tushare.dragon_tiger"]["consecutive_failures"], 3)
-            self.assertIsNotNone(h2["tushare.dragon_tiger"]["probe_until"])
-
-            # 4) Within 15m probe_cooldown (t_exp + 5m): neither is called
-            with (
-                patch("data.router.now_shanghai", return_value=t_exp + timedelta(minutes=5)),
-                patch("data.tushare.fetch_dragon_tiger") as ts_hold,
-                patch("data.eastmoney.fetch_dragon_tiger") as em_hold,
-            ):
-                r_hold = fetch("dragon_tiger", settings, trade_date="2026-11-20")
-            ts_hold.assert_not_called()
-            em_hold.assert_not_called()
-            self.assertEqual(r_hold.status, "error")
-
-            # 5) After 15m probe_cooldown expires (t_exp + 16m): probe rotates to eastmoney, succeeds & resets health
-            t_rot = t_exp + timedelta(minutes=16)
-            with (
-                patch("data.router.now_shanghai", return_value=t_rot),
-                patch("data.tushare.fetch_dragon_tiger") as ts_rot,
+                patch("data.router.now_shanghai", return_value=t_next),
+                patch("data.tushare.fetch_dragon_tiger", side_effect=SourceError("TIMEOUT", "still down")) as ts_3,
                 patch(
                     "data.eastmoney.fetch_dragon_tiger",
                     return_value=_make_result("dragon_tiger", "eastmoney", [{"symbol": "300843.SZ", "trade_date": "2026-11-20"}]),
-                ) as em_rot,
+                ) as em_3,
             ):
-                r_rot = fetch("dragon_tiger", settings, trade_date="2026-11-20")
-            ts_rot.assert_not_called()
-            em_rot.assert_called_once()
-            self.assertEqual(r_rot.source, "eastmoney")
-            self.assertEqual(r_rot.status, "ok")
-            h3, _ = load_health(health_file_path(settings))
-            self.assertEqual(h3["eastmoney.dragon_tiger"]["consecutive_failures"], 0)
-            self.assertIsNone(h3["eastmoney.dragon_tiger"]["cooldown_until"])
-            self.assertIsNone(h3["eastmoney.dragon_tiger"]["probe_until"])
+                r_rec = fetch("dragon_tiger", settings, trade_date="2026-11-20")
+                doc = doctor(settings, probe=False)
+            ts_3.assert_called_once()
+            em_3.assert_called_once()
+            self.assertEqual(r_rec.source, "eastmoney")
+            self.assertEqual(r_rec.status, "partial")
+            dt_doc = {r["id"]: r for r in doc["datasets"]}["dragon_tiger"]
+            self.assertEqual(dt_doc["retry_after_seconds"], 0.0)
+            h2, _ = load_health(health_file_path(settings))
+            self.assertEqual(h2["tushare.dragon_tiger"]["consecutive_failures"], 3)
+            self.assertEqual(h2["eastmoney.dragon_tiger"]["consecutive_failures"], 0)
+            self.assertIsNotNone(h2["eastmoney.dragon_tiger"]["last_success_at"])
 
-            # 6) Capability gap during a recovery probe does NOT penalize health or burn the probe slot
-            t_cap = t0 + timedelta(hours=100)
-            save_health(
-                health_file_path(settings),
-                {
-                    "fuyao.board_index_bars": {
-                        "consecutive_failures": 2,
-                        "last_failure_at": (t_cap - timedelta(hours=40)).isoformat(),
-                        "cooldown_until": (t_cap - timedelta(hours=4)).isoformat(),
+            # 3) Residual future cooldown_until in source_health.json does NOT block fuyao
+            h_path = health_file_path(settings)
+            h_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "sources": {
+                            "fuyao.board_index_bars": {
+                                "consecutive_failures": 5,
+                                "last_failure_at": t0.isoformat(),
+                                "last_error": "SOURCE_UNAVAILABLE: code=5003",
+                                "cooldown_until": (t0 + timedelta(hours=36)).isoformat(),
+                                "probe_until": (t0 + timedelta(minutes=15)).isoformat(),
+                            }
+                        },
                     }
-                },
+                ),
+                encoding="utf-8",
             )
             settings_fy = _make_settings(Path(tmp), creds={"FUYAO_API_KEY": "fk", "TUSHARE_TOKEN": "tk"})
             with (
-                patch("data.router.now_shanghai", return_value=t_cap),
+                patch("data.router.now_shanghai", return_value=t0 + timedelta(minutes=5)),
+                patch(
+                    "data.fuyao.fetch_board_index_bars",
+                    return_value=_make_result("board_index_bars", "fuyao", [{"board_code": "000300.SH", "trade_date": "2026-11-20", "close": 4000.0}]),
+                ) as fy_ok,
+                patch("data.tushare.fetch_board_index_bars") as ts_unused,
+            ):
+                r_fy = fetch("board_index_bars", settings_fy, symbol="000300.SH", start="2026-11-10", end="2026-11-20")
+            fy_ok.assert_called_once()
+            ts_unused.assert_not_called()
+            self.assertEqual(r_fy.source, "fuyao")
+            h3, _ = load_health(health_file_path(settings_fy))
+            self.assertEqual(h3["fuyao.board_index_bars"]["consecutive_failures"], 0)
+            self.assertIsNone(h3["fuyao.board_index_bars"]["cooldown_until"])
+
+            # 4) Capability/coverage errors still do NOT increment consecutive_failures
+            with (
+                patch("data.router.now_shanghai", return_value=t0 + timedelta(minutes=10)),
                 patch("data.fuyao.fetch_board_index_bars", side_effect=SourceError("HISTORY_COVERAGE", ">5y")),
                 patch("data.tushare.fetch_board_index_bars", return_value=_make_result("board_index_bars", "tushare", [{"board_code": "886042.TI"}])),
             ):
                 r_cap = fetch("board_index_bars", settings_fy, symbol="886042.TI", start="2019-01-01", end="2026-11-20")
             self.assertEqual(r_cap.source, "tushare")
             h4, _ = load_health(health_file_path(settings_fy))
-            self.assertEqual(h4["fuyao.board_index_bars"]["consecutive_failures"], 2)
-            self.assertIsNone(h4["fuyao.board_index_bars"].get("probe_until"))
+            self.assertEqual(h4["fuyao.board_index_bars"]["consecutive_failures"], 0)
+
+    def test_board_index_bars_broad_index_fallback_to_tushare_and_local_history(self) -> None:
+        import polars as pl
+        from data import tushare as ts_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _make_settings(Path(tmp), creds={"FUYAO_API_KEY": "fk", "TUSHARE_TOKEN": "tk"})
+
+            # 1) fuyao fails (code=5003) on 000300.SH -> falls back to real tushare.fetch_board_index_bars (index_daily)
+            ts_payloads: list[dict] = []
+
+            def fake_ts_http(url: str, **kw):
+                payload = json.loads(kw["body"].decode("utf-8"))
+                ts_payloads.append(payload)
+                resp = {
+                    "code": 0,
+                    "msg": "",
+                    "data": {
+                        "fields": ["ts_code", "trade_date", "open", "high", "low", "close", "pre_close", "pct_chg", "vol", "amount"],
+                        "items": [
+                            ["000300.SH", "20261125", 3980.0, 4010.0, 3970.0, 4000.0, 3975.0, 0.6289, 150000000.0, 380000000.0],
+                            ["000300.SH", "20261126", 4002.0, 4025.0, 3995.0, 4020.0, 4000.0, 0.5, 160000000.0, 400000000.0],
+                        ],
+                    },
+                }
+                return json.dumps(resp).encode("utf-8"), datetime(2026, 11, 26, 15, 5, tzinfo=SHANGHAI)
+
+            orig_ts_bars = ts_mod.fetch_board_index_bars
+            with (
+                patch("data.fuyao.fetch_board_index_bars", side_effect=SourceError("SOURCE_UNAVAILABLE", "code=5003")),
+                patch("data.tushare.fetch_board_index_bars", side_effect=lambda p, c: orig_ts_bars(p, c, http=fake_ts_http)),
+            ):
+                res_ts = fetch("board_index_bars", settings, symbol="000300.SH", start="2026-11-20", end="2026-11-26")
+
+            self.assertEqual(res_ts.source, "tushare")
+            self.assertEqual(res_ts.endpoint, "index_daily")
+            self.assertEqual(ts_payloads[0]["api_name"], "index_daily")
+            self.assertEqual(len(res_ts.records), 2)
+            self.assertEqual(res_ts.records[-1]["close"], 4020.0)
+            self.assertEqual(res_ts.records[-1]["amount"], 400_000_000_000.0)
+
+            # 2) Both fuyao and tushare fail -> falls back to local_history (history/aux/board_index_bars)
+            aux_dir = settings.path("data") / "history" / "aux" / "board_index_bars"
+            aux_dir.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame(
+                [
+                    {
+                        "board_code": "000300.SH",
+                        "trade_date": "2026-11-25",
+                        "open": 3980.0,
+                        "high": 4010.0,
+                        "low": 3970.0,
+                        "close": 4000.0,
+                        "prev_close": 3975.0,
+                        "volume": 15_000_000_000.0,
+                        "amount": 380_000_000_000.0,
+                        "pct_change": 0.6289,
+                        "turnover_rate": None,
+                    },
+                    {
+                        "board_code": "000300.SH",
+                        "trade_date": "2026-11-26",
+                        "open": 4002.0,
+                        "high": 4025.0,
+                        "low": 3995.0,
+                        "close": 4020.0,
+                        "prev_close": 4000.0,
+                        "volume": 16_000_000_000.0,
+                        "amount": 400_000_000_000.0,
+                        "pct_change": 0.5,
+                        "turnover_rate": None,
+                    },
+                ]
+            ).write_parquet(aux_dir / "year=2026.parquet")
+
+            with (
+                patch("data.fuyao.fetch_board_index_bars", side_effect=SourceError("SOURCE_UNAVAILABLE", "code=5003")),
+                patch("data.tushare.fetch_board_index_bars", side_effect=SourceError("TIMEOUT", "ts down")),
+            ):
+                res_lh = fetch("board_index_bars", settings, symbol="000300.SH", start="2026-11-20", end="2026-11-26")
+
+            self.assertEqual(res_lh.source, "local_history")
+            self.assertEqual(res_lh.endpoint, "local_history/aux/board_index_bars")
+            self.assertEqual(len(res_lh.records), 2)
+            self.assertEqual(res_lh.records[-1]["close"], 4020.0)
+            self.assertEqual(
+                [(a.source, a.ok) for a in res_lh.attempts],
+                [("fuyao", False), ("tushare", False), ("local_history", True)],
+            )
+
+    def test_board_index_snapshot_fallback_to_tencent_and_ti_guard(self) -> None:
+        from data import tencent as tc_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _make_settings(Path(tmp), creds={"FUYAO_API_KEY": "fk"})
+
+            arr = [""] * 45
+            arr[1] = "沪深300"
+            arr[2] = "000300"
+            arr[3] = "3994.82"
+            arr[4] = "4005.79"
+            arr[5] = "3994.77"
+            arr[6] = "137128953"
+            arr[30] = "20261207141500"
+            arr[32] = "-0.27"
+            arr[33] = "4007.48"
+            arr[34] = "3968.62"
+            arr[37] = "34619990"
+            qt_body = f'v_sh000300="{"~".join(arr)}";'.encode("gb18030")
+            orig_tc_snap = tc_mod.fetch_board_index_snapshot
+
+            def fake_tc_http(url: str, **kw):
+                return qt_body, datetime(2026, 12, 7, 14, 15, 1, tzinfo=SHANGHAI)
+
+            # 1) 000300.SH: fuyao fails -> falls back to real tencent.fetch_board_index_snapshot
+            with (
+                patch("data.fuyao.fetch_board_index_snapshot", side_effect=SourceError("SOURCE_UNAVAILABLE", "code=5003")),
+                patch("data.tencent.fetch_board_index_snapshot", side_effect=lambda p, c: orig_tc_snap(p, c, http=fake_tc_http)),
+            ):
+                res_sh = fetch("board_index_snapshot", settings, symbols=["000300.SH"])
+
+            self.assertEqual(res_sh.source, "tencent")
+            self.assertEqual(res_sh.status, "partial")
+            self.assertEqual(len(res_sh.records), 1)
+            self.assertEqual(res_sh.records[0]["board_code"], "000300.SH")
+            self.assertEqual(res_sh.records[0]["last"], 3994.82)
+            self.assertEqual(res_sh.units["last"], "points")
+
+            # 2) 886042.TI: fuyao fails -> tencent raises CAPABILITY_UNAVAILABLE (no HTTP call, no health penalty)
+            tc_http_called = False
+
+            def never_http(url: str, **kw):
+                nonlocal tc_http_called
+                tc_http_called = True
+                return b"", datetime.now(SHANGHAI)
+
+            with (
+                patch("data.fuyao.fetch_board_index_snapshot", side_effect=SourceError("SOURCE_UNAVAILABLE", "code=5003")),
+                patch("data.tencent.fetch_board_index_snapshot", side_effect=lambda p, c: orig_tc_snap(p, c, http=never_http)),
+            ):
+                res_ti = fetch("board_index_snapshot", settings, symbols=["886042.TI"])
+
+            self.assertFalse(tc_http_called)
+            self.assertEqual(res_ti.status, "error")
+            self.assertIsNone(res_ti.source)
+            self.assertEqual(
+                [(a.source, a.error_code) for a in res_ti.attempts],
+                [("fuyao", "SOURCE_UNAVAILABLE"), ("tencent", "CAPABILITY_UNAVAILABLE")],
+            )
+            h_map, _ = load_health(health_file_path(settings))
+            self.assertEqual(h_map["tencent.board_index_snapshot"]["consecutive_failures"], 0)
+            self.assertIsNone(h_map["tencent.board_index_snapshot"]["last_failure_at"])
 
     def test_baostock_optional_unavailable_fallback_and_doctor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1338,6 +1413,7 @@ class RouterAndHealthTests(unittest.TestCase):
                     patch("data.tencent.fetch_daily_bars", return_value=_make_result("daily_bars", "tencent", [{"symbol": "600000.SH"}])),
                     patch("data.tencent.fetch_trade_calendar", return_value=_make_result("trade_calendar", "tencent", [{"trade_date": "2026-11-26"}])),
                     patch("data.tencent.fetch_realtime_quote", return_value=_make_result("realtime_quote", "tencent", [{"symbol": "600000.SH"}])),
+                    patch("data.tencent.fetch_board_index_snapshot", return_value=_make_result("board_index_snapshot", "tencent", [{"board_code": "000300.SH"}])),
                     patch("data.tencent.fetch_auction_snapshot", return_value=_make_result("auction_snapshot", "tencent", [{"symbol": "600000.SH"}])),
                     patch("data.sina.fetch_market_snapshot", return_value=_make_result("market_snapshot", "sina", [{"symbol": "600000.SH"}])),
                     patch("data.sina.fetch_stock_list", return_value=_make_result("stock_list", "sina", [{"symbol": "600000.SH"}])),

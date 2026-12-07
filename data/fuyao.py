@@ -1112,6 +1112,8 @@ def fetch_board_index_snapshot(
     codes = list(dict.fromkeys(normalize_board_code(s) for s in raw_symbols))
     if any(c.endswith(".DC") for c in codes):
         raise SourceError("CAPABILITY_UNAVAILABLE", "扶摇指数快照不支持东财 .DC 板块代码")
+    if any(c.endswith(".CSI") for c in codes):
+        raise SourceError("CAPABILITY_UNAVAILABLE", "扶摇指数快照不支持中证 .CSI 指数代码")
 
     key = _require_credential(credential)
     requested_at = now_shanghai()
@@ -1213,6 +1215,8 @@ def fetch_board_index_bars(
 
     if any(c.endswith(".DC") for c in codes):
         raise SourceError("CAPABILITY_UNAVAILABLE", "扶摇指数日线不支持东财 .DC 板块代码")
+    if any(c.endswith(".CSI") for c in codes):
+        raise SourceError("CAPABILITY_UNAVAILABLE", "扶摇指数日线不支持中证 .CSI 指数代码")
 
     start_d = parse_iso_date(params.get("start"), "start")
     end_d = parse_iso_date(params.get("end"), "end")

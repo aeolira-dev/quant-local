@@ -27,10 +27,8 @@ from data.fields import (
     parse_iso_date,
 )
 from data.health import (
-    claim_recovery_probe,
     health_file_path,
     health_key,
-    is_cooling,
     load_health,
     order as order_by_health,
     record_failure,
@@ -62,8 +60,8 @@ DEFAULT_ORDER: dict[str, tuple[str, ...]] = {
     "stock_list": ("fuyao", "tushare", "sina"),
     "concept_list": ("fuyao", "tushare"),
     "concept_members": ("fuyao", "tushare"),
-    "board_index_snapshot": ("fuyao",),
-    "board_index_bars": ("fuyao", "tushare"),
+    "board_index_snapshot": ("fuyao", "tencent"),
+    "board_index_bars": ("fuyao", "tushare", "local_history"),
     "limit_pool": ("fuyao", "tushare"),
     "limit_stats": ("fuyao",),
     "price_limits": ("tushare",),
@@ -584,8 +582,12 @@ def _skip_reason_for(
     settings: Settings,
     req_fields: tuple[str, ...],
 ) -> tuple[SourceAttempt, Gap] | None:
-    if src == "local_history" and not history.is_ready(settings):
-        reason = "本地历史库未初始化（需先执行历史库更新）"
+    if src == "local_history" and not history.is_dataset_ready(dataset, settings):
+        reason = (
+            "本地历史库未初始化（需先执行历史库更新）"
+            if dataset == "daily_bars"
+            else "本地指数日线历史库未初始化（需先回填 aux/board_index_bars）"
+        )
         return (
             SourceAttempt(
                 source=src,
@@ -659,15 +661,6 @@ def _skip_reason_for(
             ),
         )
     return None
-
-
-def _has_cooldown_record(entry: dict[str, Any] | None) -> bool:
-    if not entry:
-        return False
-    failures = int(entry.get("consecutive_failures", 0) or 0)
-    if failures < 2:
-        return False
-    return entry.get("cooldown_until") is not None or entry.get("last_failure_at") is not None
 
 
 def _sync_scope_health_updates(
@@ -754,7 +747,7 @@ def fetch(
     required_fields: Iterable[str] = (),
     **params: Any,
 ) -> DataResult:
-    """按配置顺序与健康度路由拉取标准化数据，支持冷却退避、单半开恢复探测与全市场快照回退。"""
+    """按配置顺序路由拉取标准化数据，记录健康统计并支持全市场快照缓存回退（不做本地冷却熔断拦截）。"""
     shape = validate_params(dataset, params)
     configured = _resolve_order(dataset, settings)
     requested_at = now_shanghai()
@@ -788,9 +781,6 @@ def fetch(
         bypassed_field_gap_ids: set[int] = set()
         health_updates: dict[str, dict[str, Any]] = {}
         prior_notes: list[str] = list(health_notes)
-        probe_attempted = False
-        claimed_probe: str | None = None
-        cooldown_blocked = False
 
         for src in ordered:
             skip = skip_map[src]
@@ -803,67 +793,13 @@ def fetch(
                 continue
 
             key = health_key(src, dataset)
-            prev_entry = health_map.get(key)
-            was_claimed_probe = False
-            prev_probe_snapshot: dict[str, Any] | None = None
-
-            if _has_cooldown_record(prev_entry):
-                if is_cooling(prev_entry, requested_at):
-                    cooldown_blocked = True
-                    wait_sec = retry_after_seconds([src], dataset, health_map, requested_at)
-                    reason = f"指数退避冷却中（约 {math.ceil(wait_sec)} 秒后可探测恢复）"
-                    attempts.append(
-                        SourceAttempt(
-                            source=src,
-                            ok=False,
-                            duration_sec=0.0,
-                            error_code="SOURCE_UNAVAILABLE",
-                            skipped_reason=reason,
-                        )
-                    )
-                    gaps.append(
-                        Gap(code="SOURCE_UNAVAILABLE", message=f"{src} {reason}", source=src)
-                    )
-                    continue
-
-                if not probe_attempted:
-                    probe_attempted = True
-                    prev_probe_snapshot = dict(prev_entry) if isinstance(prev_entry, dict) else None
-                    claimed_probe = claim_recovery_probe(
-                        callable_sources, dataset, health_map, requested_at
-                    )
-                    if claimed_probe == src:
-                        was_claimed_probe = True
-                        health_updates[key] = dict(health_map[key])
-
-                if claimed_probe != src:
-                    cooldown_blocked = True
-                    wait_sec = retry_after_seconds([src], dataset, health_map, requested_at)
-                    reason = (
-                        f"半开恢复探测窗口已由其他渠道占用（约 {math.ceil(wait_sec)} 秒后轮换）"
-                        if wait_sec > 0
-                        else "超出单范围半开恢复探测名额"
-                    )
-                    attempts.append(
-                        SourceAttempt(
-                            source=src,
-                            ok=False,
-                            duration_sec=0.0,
-                            error_code="SOURCE_UNAVAILABLE",
-                            skipped_reason=reason,
-                        )
-                    )
-                    gaps.append(
-                        Gap(code="SOURCE_UNAVAILABLE", message=f"{src} {reason}", source=src)
-                    )
-                    continue
-
             adapter = SOURCES[src]
             cred = settings.credential(adapter.CREDENTIAL) if adapter.CREDENTIAL else None
             t0 = time.monotonic()
             try:
                 if src == "local_history":
-                    result = history.fetch_daily_bars(params, settings)
+                    fetcher = getattr(history, f"fetch_{dataset}")
+                    result = fetcher(params, settings)
                 else:
                     fetcher = getattr(adapter, f"fetch_{dataset}")
                     result = fetcher(params, cred)
@@ -875,16 +811,7 @@ def fetch(
                 gaps.append(
                     Gap(code=exc.code, message=f"{src} 请求失败: {exc.message}", source=src)
                 )
-                if exc.code in _NON_HEALTH_ERROR_CODES:
-                    if was_claimed_probe:
-                        if prev_probe_snapshot is None:
-                            health_map.pop(key, None)
-                        else:
-                            health_map[key] = prev_probe_snapshot
-                        health_updates.pop(key, None)
-                        probe_attempted = False
-                        claimed_probe = None
-                else:
+                if exc.code not in _NON_HEALTH_ERROR_CODES:
                     entry = record_failure(
                         health_map, src, dataset, dur, exc.code, exc.message, now_shanghai()
                     )
@@ -899,14 +826,6 @@ def fetch(
                 )
                 gaps.extend(result.gaps)
                 prior_notes.extend(result.notes)
-                if err_code in _NON_HEALTH_ERROR_CODES and was_claimed_probe:
-                    if prev_probe_snapshot is None:
-                        health_map.pop(key, None)
-                    else:
-                        health_map[key] = prev_probe_snapshot
-                    health_updates.pop(key, None)
-                    probe_attempted = False
-                    claimed_probe = None
                 continue
 
             attempts.append(SourceAttempt(source=src, ok=True, duration_sec=dur))
@@ -966,12 +885,6 @@ def fetch(
 
         write_notes = save_health(h_path, health_updates)
         prior_notes.extend(write_notes)
-        if cooldown_blocked and callable_sources:
-            scope_wait = retry_after_seconds(callable_sources, dataset, health_map, requested_at)
-            if scope_wait > 0:
-                prior_notes.append(
-                    f"全部可用渠道处于指数冷却或半开探测冷却期，预计 {math.ceil(scope_wait)} 秒后可重试"
-                )
 
         if dataset == "market_snapshot":
             cached = _load_last_good_snapshot(
@@ -1025,7 +938,18 @@ _PROBE_SPECS: dict[str, tuple[dict[str, Any], ...]] = {
         },
     ),
     "board_index_snapshot": (
-        {"shape": "by_symbols", "mode": "direct", "params": {"symbols": ["000001.SH", "886042.TI"]}},
+        {
+            "shape": "by_symbols",
+            "mode": "direct",
+            "sources": ("fuyao",),
+            "params": {"symbols": ["000001.SH", "886042.TI"]},
+        },
+        {
+            "shape": "by_symbols",
+            "mode": "direct",
+            "sources": ("tencent",),
+            "params": {"symbols": ["000001.SH", "000300.SH"]},
+        },
     ),
     "board_index_bars": (
         {
@@ -1034,7 +958,13 @@ _PROBE_SPECS: dict[str, tuple[dict[str, Any], ...]] = {
             "sources": ("fuyao",),
             "params": {"symbol": "886042.TI"},
         },
-        {"shape": "by_date", "mode": "by_date_fallback"},
+        {
+            "shape": "by_symbol",
+            "mode": "date_range",
+            "sources": ("local_history",),
+            "params": {"symbol": "000300.SH"},
+        },
+        {"shape": "by_date", "mode": "by_date_fallback", "sources": ("tushare",)},
     ),
     "limit_pool": (
         {"shape": "by_date", "mode": "by_date_fallback", "extra_params": {"pool_type": "limit_up"}},
@@ -1122,7 +1052,8 @@ def _run_probe(
     t0 = time.monotonic()
     try:
         if src == "local_history":
-            res = history.fetch_daily_bars(params, settings)
+            fetcher = getattr(history, f"fetch_{dataset}")
+            res = fetcher(params, settings)
         else:
             fetcher = getattr(adapter, f"fetch_{dataset}")
             res = fetcher(params, cred)
@@ -1303,8 +1234,9 @@ def _doctor_impl(
 
         for src in configured:
             adapter = SOURCES[src]
-            if src == "local_history" and not history.is_ready(settings):
-                pending.append({"source": src, "reason": "本地历史库未初始化"})
+            if src == "local_history" and not history.is_dataset_ready(dataset, settings):
+                reason = "本地历史库未初始化" if dataset == "daily_bars" else "本地指数日线历史库未初始化"
+                pending.append({"source": src, "reason": reason})
                 continue
             if src == "baostock" and not baostock.is_baostock_installed():
                 pending.append({"source": src, "reason": "CAPABILITY_UNAVAILABLE: 未安装可选依赖 baostock"})
@@ -1395,8 +1327,6 @@ def _supplement_stock_list(
 
     for sup_src in ordered:
         if sup_src == result.source:
-            continue
-        if is_cooling(health_map.get(health_key(sup_src, "stock_list")), now_dt):
             continue
         adapter = SOURCES.get(sup_src)
         if adapter is None or "stock_list" not in adapter.PROVIDES:
@@ -1674,8 +1604,6 @@ def _supplement_auction_snapshot(
     tried_sources = {a.source for a in attempts}
     for sup_src in ordered:
         if sup_src == result.source or sup_src in tried_sources:
-            continue
-        if is_cooling(health_map.get(health_key(sup_src, "auction_snapshot")), now_dt):
             continue
         need_syms = [s for s in req_symbols if _needs_backup(s)]
         if not need_syms:

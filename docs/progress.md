@@ -7,7 +7,7 @@
 ## 0. 当前状态总览
 
 - **当前阶段**：`Stage 0 + Stage 1 + Stage 2 通用引擎全部完成`
-  - `data/`：28 个标准化 A 股数据集（扶摇、Tushare、腾讯、新浪、东方财富数据中心、可选 BaoStock），含健康度指数退避与半开恢复探测、事件流除权复权与本地 Parquet 历史库。
+  - `data/`：28 个标准化 A 股数据集（扶摇、Tushare、腾讯、新浪、东方财富数据中心、可选 BaoStock），含渠道健康统计（无本地冷却熔断拦截）、宽基指数日线/实时快照多源兜底、事件流除权复权与本地 Parquet 历史库。
   - `factors/`：24 个公开因子（含 `turnover_mean_20d`、`momentum_12_1`、PIT 财报与股东筹码因子）、依赖拓扑预热与 `3×MAD` + 申万行业 + 市值 OLS 截面中性化。
   - `strategies/`：可解释两段式策略运行器与 3 套纯代码公开示例策略（`demo_momentum_liquid`、`concept_trend_momentum`、`concept_first_to_second`），零默认大模型调用。
   - `ledger/`：不可变运行归档 `runs/`、SQLite 原子防重认领、原名单 T+N 观察表与整数分前向模拟账本 `accounts/`（A 股 T+1、主板 100 股/科创板 200 股、涨跌停/停牌拒单、全额费率与滑点）。

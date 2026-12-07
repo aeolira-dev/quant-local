@@ -203,6 +203,66 @@ class TestTotalReturnBenchmarks(unittest.TestCase):
             self.assertEqual(df_after["volume"].to_list(), [None, 10_000.0])
             self.assertEqual(df_after["amount"].to_list(), [None, 200_000.0])
 
+            # 宽基价格指数（000300.SH / 000852.SH / 000905.SH）同样可通过 Tushare index_daily 稳定入库
+            price_payloads: list[dict] = []
+
+            def fake_price_http(url: str, *, method: str = "GET", headers=None, body=None, timeout=None, **_extra):
+                payload = json.loads(body.decode("utf-8")) if isinstance(body, (bytes, bytearray)) else {}
+                price_payloads.append(payload)
+                code = payload["params"]["ts_code"]
+                resp = {
+                    "code": 0,
+                    "msg": "",
+                    "data": {
+                        "fields": ["ts_code", "trade_date", "open", "high", "low", "close", "pre_close", "pct_chg", "vol", "amount"],
+                        "items": [
+                            [code, "20260105", 4000.0, 4020.0, 3980.0, 4010.0, 3995.0, 0.3755, 1000.0, 5000.0],
+                            [code, "20260107", 4010.0, 4050.0, 4005.0, 4040.0, 4010.0, 0.7481, 1200.0, 6000.0],
+                        ],
+                    },
+                }
+                return json.dumps(resp).encode("utf-8"), now_dt
+
+            price_summary = backfill_board_index_bars_dc(
+                settings_ts,
+                days,
+                benchmark_indices=("000300.SH", "000852.SH", "000905.SH"),
+                include_dc=False,
+                fetcher=None,
+                http=fake_price_http,
+            )
+            self.assertEqual(price_summary["benchmarks_fetched"], ["000300.SH", "000852.SH", "000905.SH"])
+            self.assertEqual([p["api_name"] for p in price_payloads], ["index_daily", "index_daily", "index_daily"])
+            df_px = pl.read_parquet(part)
+            for idx_code in ("000300.SH", "000852.SH", "000905.SH"):
+                sub = df_px.filter(pl.col("board_code") == idx_code).sort("trade_date")
+                self.assertEqual(sub.height, 2)
+                self.assertEqual(sub["close"].to_list(), [4010.0, 4040.0])
+
+            # 在线源均失败而 router 回退 local_history 时，回填不得误将本地旧库计为新拉取成功
+            from unittest.mock import patch
+
+            with patch(
+                "backtest.backfill.data_fetch",
+                return_value=DataResult(
+                    dataset="board_index_bars",
+                    source="local_history",
+                    endpoint="local_history/aux/board_index_bars",
+                    requested_at=now_dt,
+                    received_at=now_dt,
+                    records=[{"board_code": "000300.SH", "trade_date": "2026-01-05", "close": 4010.0}],
+                ),
+            ):
+                stale_summary = backfill_board_index_bars_dc(
+                    settings_ts,
+                    ["2026-01-08"],
+                    benchmark_indices=("000300.SH",),
+                    include_dc=False,
+                    fetcher=None,
+                )
+            self.assertEqual(stale_summary["benchmarks_fetched"], [])
+            self.assertTrue(any(g["source"] == "local_history" for g in stale_summary["gaps"]))
+
     def test_price_vs_total_return_side_by_side_exact_ir_and_excess_mdd(self) -> None:
         days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"]
         initial_cash = 1_000_000
