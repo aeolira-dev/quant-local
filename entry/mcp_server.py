@@ -64,7 +64,7 @@ from strategies import StrategyRegistry
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "quant-local"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.2.1"
 
 _MAX_CONTENT_LENGTH = 16 * 1024 * 1024
 _MAX_HEADER_LINES = 32
