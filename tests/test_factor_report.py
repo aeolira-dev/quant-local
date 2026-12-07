@@ -12,8 +12,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
-from core.config import SOURCE_ROOT, Settings
+from core.config import SOURCE_ROOT, Settings, load_settings
 from core.market import SHANGHAI
 from entry.cli import main as cli_main
 from entry.mcp_server import QuantMCPServer
@@ -24,10 +25,13 @@ from entry.workspace import (
     execute_research_factor_study_job_cancel,
     execute_research_factor_study_job_get,
     execute_research_factor_study_job_start,
+    init_workspace,
 )
+from factors.registry import discover_factors
 from report import (
     ReportError,
     build_sanitize_context,
+    export_factor_index,
     export_factor_report,
     find_leaks,
     render_bar_chart_svg,
@@ -53,6 +57,7 @@ from research import (
     load_factor_study,
     run_single_factor_study,
     save_experiment,
+    save_factor_study_record,
 )
 from research.factor_lab import _evaluate_study_gates
 from tests.test_research_factor_lab import _write_synthetic_full_workspace
@@ -415,9 +420,18 @@ class TestEndToEndFactorReportCliAndMcp(unittest.TestCase):
             html_text = html_path.read_text(encoding="utf-8")
             self.assertIn("ma20_bias", html_text)
             self.assertIn("ret_5d", html_text)
+            self.assertIn('<a href="index.html">← 返回因子总索引</a>', html_text)
             self.assertGreaterEqual(html_text.count("<svg"), 6)
             self.assertIn("daily_h1_next_open_compounded", html_text)
             self.assertIn("图 7：样本内", html_text)
+
+            # 报告导出自动刷新总索引页
+            self.assertEqual(rep1["index_html_filename"], "index.html")
+            self.assertEqual(rep1["index_rel_path"], "data/research/reports/index.html")
+            idx_path = Path(rep1["index_html_path"])
+            self.assertEqual(idx_path, (root / "data" / "research" / "reports" / "index.html").resolve())
+            self.assertTrue(idx_path.is_file())
+            self.assertIn(f'href="{rep1["html_filename"]}"', idx_path.read_text(encoding="utf-8"))
 
             # 零外链校验 + 零泄漏校验
             url_parser = _ExternalUrlFinder()
@@ -430,9 +444,10 @@ class TestEndToEndFactorReportCliAndMcp(unittest.TestCase):
             self.assertNotIn("initial_cash_cents", html_text)
             self.assertNotIn(str(root), html_text)
 
-            # 同 ID 重导递增 _r2.html 不覆盖
+            # 同 ID 重导递增 _r2.html 不覆盖，总索引自动切换链接至最新修订版 _r2.html
             rep1_r2 = execute_research_factor_report(settings, study_id=res1.study_id)
             self.assertTrue(rep1_r2["html_filename"].endswith("_r2.html"))
+            self.assertIn(f'href="{rep1_r2["html_filename"]}"', idx_path.read_text(encoding="utf-8"))
 
             # 3) 兼容未入库历史旧版精简 JSON（缺新字段）
             legacy_id = "study_20250101_000001_000001"
@@ -602,8 +617,11 @@ class TestEndToEndFactorReportCliAndMcp(unittest.TestCase):
             self.assertEqual(rep_mcp["report_id"], res1.study_id)
             self.assertEqual(rep_mcp["compare_count"], 1)
             self.assertTrue(str(rep_mcp["report_rel_path"]).startswith("data/research/reports/"))
+            self.assertEqual(rep_mcp["index_html_filename"], "index.html")
+            self.assertEqual(rep_mcp["index_rel_path"], "data/research/reports/index.html")
+            self.assertNotIn("index_html_path", rep_mcp)
 
-            # 测试 MCP 异步后台研究任务全生命周期（启动 -> 轮询完成 -> 自动产出报告）
+            # 测试 MCP 异步后台研究任务全生命周期（启动 -> 轮询完成 -> 自动产出报告并刷新总索引）
             resp_async = srv.handle_request(
                 {
                     "jsonrpc": "2.0",
@@ -651,9 +669,14 @@ class TestEndToEndFactorReportCliAndMcp(unittest.TestCase):
             self.assertEqual(final_job["status"], "completed", msg=f"异步研究失败: {final_job.get('error')}")
             self.assertTrue(final_job.get("study_id"))
             self.assertTrue(final_job.get("report_filename"))
+            self.assertEqual(final_job.get("index_html_filename"), "index.html")
             self.assertTrue((root / "data" / "research" / "reports" / final_job["report_filename"]).is_file())
+            self.assertIn(
+                f'href="{final_job["report_filename"]}"',
+                idx_path.read_text(encoding="utf-8"),
+            )
 
-            # 8) 同步调用 quant_research_factor_study（含自动出报告与紧凑返回）及非法参数互斥校验
+            # 8) 同步调用 quant_research_factor_study（默认 export_report=True 自动出报告+刷新总索引）及非法参数互斥校验
             resp_sync = srv.handle_request(
                 {
                     "jsonrpc": "2.0",
@@ -669,7 +692,6 @@ class TestEndToEndFactorReportCliAndMcp(unittest.TestCase):
                             "valid_end": valid_end,
                             "run_backtest": False,
                             "save": True,
-                            "export_report": True,
                             "async_job": False,
                         },
                     },
@@ -683,7 +705,13 @@ class TestEndToEndFactorReportCliAndMcp(unittest.TestCase):
             sync_data = json.loads(sync_txt)
             self.assertEqual(sync_data["factor_id"], "volatility_20d")
             self.assertIsNotNone(sync_data.get("report"))
+            self.assertEqual(sync_data["report"]["index_html_filename"], "index.html")
+            self.assertEqual(sync_data["report"]["index_rel_path"], "data/research/reports/index.html")
             self.assertTrue((root / "data" / "research" / "reports" / sync_data["report"]["html_filename"]).is_file())
+            self.assertIn(
+                f'href="{sync_data["report"]["html_filename"]}"',
+                idx_path.read_text(encoding="utf-8"),
+            )
 
             resp_bad = srv.handle_request(
                 {
@@ -698,6 +726,524 @@ class TestEndToEndFactorReportCliAndMcp(unittest.TestCase):
             )
             assert resp_bad is not None
             self.assertTrue(resp_bad["result"]["isError"])
+
+
+class TestFactorIndexPage(unittest.TestCase):
+    """核验离线单文件因子总索引页（data/research/reports/index.html）的聚合、链接、自动刷新、隔离与脱敏。"""
+
+    @staticmethod
+    def _make_study_payload(
+        study_id: str,
+        factor_id: str,
+        factor_name: str,
+        *,
+        verdict: str | None = "pass",
+        direction: int = 1,
+        test_ic: float = 0.045,
+        test_icir: float = 0.48,
+        test_t_nw: float = 4.2,
+        oos_1x_excess: float | None = 9.5,
+        oos_1x_ir: float | None = 0.85,
+        oos_2x_excess: float | None = 6.2,
+        created_at: str = "2026-12-06T16:00:00+08:00",
+        extra_description: str = "",
+    ) -> dict:
+        payload: dict = {
+            "study_id": study_id,
+            "factor_id": factor_id,
+            "factor_meta": {
+                "id": factor_id,
+                "name": factor_name,
+                "version": "1.0.0",
+                "unit": "ratio",
+                "warmup_days": 20,
+                "description": extra_description or f"{factor_name} 描述",
+            },
+            "evaluated_col": f"{factor_id}_clean",
+            "direction": direction,
+            "preprocessed": True,
+            "universe_spec": {},
+            "preprocess_spec": {},
+            "backtest_spec": {},
+            "split": {
+                "train": {"start_date": "2015-01-05", "end_date": "2020-12-31", "count": 1460},
+                "valid": {"start_date": "2021-02-01", "end_date": "2023-12-29", "count": 700},
+                "test": {"start_date": "2024-02-01", "end_date": "2026-11-27", "count": 680},
+                "forward_horizon": 20,
+                "embargo_days": 20,
+                "train_valid_embargo": [],
+                "valid_test_embargo": [],
+                "total_trading_days": 2880,
+            },
+            "universe_rows": 120000,
+            "universe_trading_days": 2880,
+            "raw_coverage_by_split": {"train": 0.96, "valid": 0.95, "test": 0.94},
+            "clean_coverage_by_split": {"train": 0.95, "valid": 0.94, "test": 0.93},
+            "ic_decay_by_split": {
+                "train": {
+                    "points": [
+                        {
+                            "horizon": 20,
+                            "evaluated_days": 1400,
+                            "rank_ic_mean": test_ic * 1.1,
+                            "rank_ic_std": 0.09,
+                            "icir": test_icir * 1.05,
+                            "rank_ic_t_stat": test_t_nw * 1.2,
+                            "rank_ic_t_stat_iid": test_t_nw * 1.6,
+                            "rank_ic_win_rate": 0.72,
+                        }
+                    ],
+                    "peak_horizon": 20,
+                },
+                "test": {
+                    "points": [
+                        {
+                            "horizon": 20,
+                            "evaluated_days": 650,
+                            "rank_ic_mean": test_ic,
+                            "rank_ic_std": 0.09,
+                            "icir": test_icir,
+                            "rank_ic_t_stat": test_t_nw,
+                            "rank_ic_t_stat_iid": test_t_nw * 1.4,
+                            "rank_ic_win_rate": 0.69,
+                        }
+                    ],
+                    "peak_horizon": 20,
+                },
+            },
+            "yearly_ic_by_horizon": {"20": [{"year": "2024", "days": 240, "rank_ic_mean": test_ic, "icir": test_icir, "win_rate": 0.7}]},
+            "quantiles_5": {
+                "test": {
+                    "20": {
+                        "split_name": "test",
+                        "horizon": 20,
+                        "n_groups": 5,
+                        "days": 650,
+                        "direction": direction,
+                        "group_mean_returns_pct": [-0.6, -0.1, 0.1, 0.4, 0.9],
+                        "directional_spread_pct": 1.5,
+                        "directional_monotonicity": 1.0,
+                    }
+                }
+            },
+            "quantiles_10": {},
+            "backtests": (
+                [
+                    {
+                        "window_name": "oos",
+                        "slippage_mult": 1.0,
+                        "slippage_bps": 10.0,
+                        "start_date": "2024-02-01",
+                        "end_date": "2026-11-27",
+                        "trading_days": 680,
+                        "annualized_return_pct": 14.0,
+                        "max_drawdown_pct": 12.0,
+                        "sharpe_ratio": 1.05,
+                        "excess_annualized_return_pct": oos_1x_excess,
+                        "information_ratio": oos_1x_ir,
+                        "annualized_turnover_pct": 180.0,
+                        "bilateral_annualized_turnover_pct": 360.0,
+                        "benchmark_code": "H00852.CSI",
+                    },
+                    {
+                        "window_name": "oos",
+                        "slippage_mult": 2.0,
+                        "slippage_bps": 20.0,
+                        "start_date": "2024-02-01",
+                        "end_date": "2026-11-27",
+                        "trading_days": 680,
+                        "annualized_return_pct": 10.5,
+                        "max_drawdown_pct": 13.5,
+                        "sharpe_ratio": 0.78,
+                        "excess_annualized_return_pct": oos_2x_excess,
+                        "information_ratio": 0.55,
+                        "annualized_turnover_pct": 180.0,
+                        "bilateral_annualized_turnover_pct": 360.0,
+                        "benchmark_code": "H00852.CSI",
+                    },
+                ]
+                if oos_1x_excess is not None
+                else []
+            ),
+            "warnings": [],
+            "n_trials": 4,
+            "required_abs_t_stat": 2.5,
+            "gate_checks": [],
+            "created_at": created_at,
+            "elapsed_sec": 8.2,
+        }
+        if verdict is not None:
+            payload["verdict"] = verdict
+        return payload
+
+    @staticmethod
+    def _write_private_factor(factors_dir: Path, factor_id: str, name: str, description: str) -> Path:
+        factors_dir.mkdir(parents=True, exist_ok=True)
+        path = factors_dir / f"{factor_id}.py"
+        code = (
+            "from core.models import FactorValue\n"
+            f"META = {{\n"
+            f"    'id': {factor_id!r},\n"
+            f"    'name': {name!r},\n"
+            f"    'version': '1.0.0',\n"
+            f"    'visibility': 'private',\n"
+            f"    'required_datasets': ('daily_bars',),\n"
+            f"    'required_fields': ('close',),\n"
+            f"    'warmup_days': 20,\n"
+            f"    'depends_on': (),\n"
+            f"    'unit': 'ratio',\n"
+            f"    'description': {description!r},\n"
+            f"}}\n"
+            "def compute(ctx, universe):\n"
+            "    return {s: FactorValue(value=None, unit='ratio', as_of=ctx.as_of_date, missing_reason='demo') for s in universe}\n"
+        )
+        path.write_text(code, encoding="utf-8")
+        return path
+
+    def test_export_factor_index_mixed_states_counts_and_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_idx_ws"
+            init_workspace(root)
+            settings = load_settings(root)
+            secret_tok = "TEST_INDEX_SECRET_TOKEN_9988776655"
+            (root / ".env").write_text(f"TUSHARE_TOKEN={secret_tok}\n", encoding="utf-8")
+
+            # 两个私有因子：一个已测2次且有多版本HTML（含 _r2 与 _r10），一个未测试
+            self._write_private_factor(
+                root / "factors",
+                "priv_tested_alpha",
+                "私有已测动量因子",
+                f"私有因子说明（含测试敏感串 {secret_tok} 与路径 {root}，应自动脱敏）",
+            )
+            self._write_private_factor(
+                root / "factors",
+                "priv_untested_beta",
+                "私有未测候选因子",
+                "尚未运行单因子回测的私有因子",
+            )
+
+            public_count = len(discover_factors(settings).list_factors(visibility="public"))
+            self.assertGreater(public_count, 0)
+
+            # 1) priv_tested_alpha: 两次研究（旧 reject，新 pass），且存在 base / _r2 / _r10 三个 HTML
+            save_factor_study_record(
+                settings,
+                self._make_study_payload(
+                    "study_20250101_090000_000001",
+                    "priv_tested_alpha",
+                    "私有已测动量因子",
+                    verdict="reject",
+                    test_ic=0.005,
+                    test_t_nw=0.6,
+                    oos_1x_excess=-2.1,
+                    created_at="2025-01-01T15:30:00+08:00",
+                ),
+            )
+            save_factor_study_record(
+                settings,
+                self._make_study_payload(
+                    "study_20261207_093638_034700",
+                    "priv_tested_alpha",
+                    "私有已测动量因子",
+                    verdict="pass",
+                    direction=-1,
+                    test_ic=-0.062,
+                    test_t_nw=-5.8,
+                    oos_1x_excess=12.4,
+                    created_at="2026-12-07T09:36:38+08:00",
+                ),
+            )
+
+            # 2) ma20_bias（公开）: watch，有 _r2.html 修订版
+            save_factor_study_record(
+                settings,
+                self._make_study_payload(
+                    "study_20261206_100000_000001",
+                    "ma20_bias",
+                    "20日均线乖离率",
+                    verdict="watch",
+                    test_ic=-0.031,
+                    test_t_nw=-3.1,
+                    oos_1x_excess=4.2,
+                    created_at="2026-12-06T10:00:00+08:00",
+                ),
+            )
+
+            # 3) ret_5d（公开）: filter_only，有单版 .html
+            save_factor_study_record(
+                settings,
+                self._make_study_payload(
+                    "study_20261206_110000_000001",
+                    "ret_5d",
+                    "5日收益率",
+                    verdict="filter_only",
+                    test_ic=-0.028,
+                    test_t_nw=-2.9,
+                    oos_1x_excess=-0.8,
+                    created_at="2026-12-06T11:00:00+08:00",
+                ),
+            )
+
+            # 4) ret_20d（公开）: reject，有 JSON 但尚无 HTML
+            save_factor_study_record(
+                settings,
+                self._make_study_payload(
+                    "study_20261206_120000_000001",
+                    "ret_20d",
+                    "20日收益率",
+                    verdict="reject",
+                    test_ic=0.008,
+                    test_t_nw=0.9,
+                    oos_1x_excess=-4.5,
+                    created_at="2026-12-06T12:00:00+08:00",
+                ),
+            )
+
+            # 5) removed_legacy_factor（已从注册表移除的历史研究）: 未定级 unrated，尚无 HTML
+            save_factor_study_record(
+                settings,
+                self._make_study_payload(
+                    "study_20250601_120000_000001",
+                    "removed_legacy_factor",
+                    "已移除旧因子",
+                    verdict=None,
+                    test_ic=0.022,
+                    test_t_nw=2.1,
+                    oos_1x_excess=None,
+                    created_at="2025-06-01T12:00:00+08:00",
+                ),
+            )
+
+            rep_dir = root / "data" / "research" / "reports"
+            rep_dir.mkdir(parents=True, exist_ok=True)
+            # 模拟已存在单版与多版本 HTML（含 _r2 与 _r10 验证数值比较而非字典序）
+            (rep_dir / "study_20261207_093638_034700.html").write_text("<html>base</html>", encoding="utf-8")
+            (rep_dir / "study_20261207_093638_034700_r2.html").write_text("<html>r2</html>", encoding="utf-8")
+            (rep_dir / "study_20261207_093638_034700_r10.html").write_text("<html>r10</html>", encoding="utf-8")
+            (rep_dir / "study_20261206_100000_000001.html").write_text("<html>base</html>", encoding="utf-8")
+            (rep_dir / "study_20261206_100000_000001_r2.html").write_text("<html>r2</html>", encoding="utf-8")
+            (rep_dir / "study_20261206_110000_000001.html").write_text("<html>single</html>", encoding="utf-8")
+
+            idx = export_factor_index(settings)
+            self.assertEqual(idx.html_path, (rep_dir / "index.html").resolve())
+            self.assertTrue(idx.html_path.is_file())
+
+            # 精确核验各项统计计数
+            self.assertEqual(idx.private_count, 2)
+            self.assertEqual(idx.public_count, public_count)
+            self.assertEqual(idx.archived_count, 1)
+            self.assertEqual(idx.total_factors, public_count + 2 + 1)
+            self.assertEqual(idx.tested_count, 5)
+            self.assertEqual(idx.untested_count, idx.total_factors - 5)
+            self.assertEqual(idx.with_report_count, 3)
+            self.assertEqual(idx.total_studies_count, 6)
+            self.assertEqual(
+                idx.verdict_counts,
+                {
+                    "pass": 1,
+                    "watch": 1,
+                    "filter_only": 1,
+                    "reject": 1,
+                    "unrated": 1,
+                    "untested": idx.untested_count,
+                },
+            )
+
+            rows_by_id = {r.factor_id: r for r in idx.view.rows}
+            # 私有已测2次，优先最新研究且链接 _r10.html
+            r_priv = rows_by_id["priv_tested_alpha"]
+            self.assertEqual(r_priv.visibility, "private")
+            self.assertEqual(r_priv.study_count, 2)
+            self.assertEqual(r_priv.latest_study_id, "study_20261207_093638_034700")
+            self.assertEqual(r_priv.verdict, "pass")
+            self.assertEqual(r_priv.report_filename, "study_20261207_093638_034700_r10.html")
+
+            # 公开已测 _r2.html 优先于 base.html
+            self.assertEqual(rows_by_id["ma20_bias"].report_filename, "study_20261206_100000_000001_r2.html")
+            self.assertEqual(rows_by_id["ret_5d"].report_filename, "study_20261206_110000_000001.html")
+            # 已测无 HTML
+            self.assertTrue(rows_by_id["ret_20d"].tested)
+            self.assertIsNone(rows_by_id["ret_20d"].report_filename)
+            # 私有未测因子
+            self.assertFalse(rows_by_id["priv_untested_beta"].tested)
+            self.assertEqual(rows_by_id["priv_untested_beta"].visibility, "private")
+            self.assertEqual(rows_by_id["priv_untested_beta"].verdict, "untested")
+            # 已归档/未注册因子
+            r_arch = rows_by_id["removed_legacy_factor"]
+            self.assertFalse(r_arch.is_registered)
+            self.assertEqual(r_arch.visibility, "archived")
+            self.assertEqual(r_arch.source_label, "已归档/未注册")
+            self.assertEqual(r_arch.verdict, "unrated")
+
+            # 核验 HTML 内容、相对链接、交互控件、零外链与脱敏
+            html_text = idx.html_path.read_text(encoding="utf-8")
+            self.assertIn('href="study_20261207_093638_034700_r10.html"', html_text)
+            self.assertIn('href="study_20261206_100000_000001_r2.html"', html_text)
+            self.assertIn('href="study_20261206_110000_000001.html"', html_text)
+            self.assertIn("共 2 次", html_text)
+            self.assertIn("未导出报告", html_text)
+            self.assertIn("未测试", html_text)
+            self.assertIn("已归档/未注册", html_text)
+            self.assertIn('id="index-search"', html_text)
+            self.assertIn('id="index-source"', html_text)
+            self.assertIn('id="index-verdict"', html_text)
+            self.assertIn('id="index-tested"', html_text)
+            self.assertIn('data-sort-key="abs_ic"', html_text)
+            self.assertIn('data-sort-key="abs_t_nw"', html_text)
+            self.assertIn('data-sort-key="oos_excess"', html_text)
+            self.assertIn('data-sort-key="tested_at"', html_text)
+
+            url_parser = _ExternalUrlFinder()
+            url_parser.feed(html_text)
+            self.assertEqual(url_parser.external, [])
+
+            ctx = build_sanitize_context(settings, include_account_amounts=False)
+            self.assertEqual(find_leaks(html_text, ctx), [])
+            self.assertNotIn(secret_tok, html_text)
+            self.assertNotIn(str(root), html_text)
+            self.assertNotIn("initial_cash_cents", html_text)
+
+    def test_export_factor_report_auto_refreshes_index_and_external_output_non_pollution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_auto_ws"
+            external_dir = Path(tmp) / "external_out"
+            init_workspace(root)
+            settings = load_settings(root)
+
+            payload = self._make_study_payload(
+                "study_20261207_100000_000111",
+                "ma20_bias",
+                "20日均线乖离率",
+                verdict="pass",
+            )
+            save_factor_study_record(settings, payload)
+
+            # 1) 直接调用 export_factor_report 自动落盘单因子报告 + 自动刷新默认 index.html
+            exp1 = export_factor_report(settings, payload)
+            default_index = (root / "data" / "research" / "reports" / "index.html").resolve()
+            self.assertEqual(exp1.index_html_path, default_index)
+            self.assertEqual(exp1.index_html_filename, "index.html")
+            self.assertTrue(default_index.is_file())
+            self.assertIn('<a href="index.html">← 返回因子总索引</a>', exp1.html_path.read_text(encoding="utf-8"))
+            self.assertIn(f'href="{exp1.html_filename}"', default_index.read_text(encoding="utf-8"))
+
+            # 2) 同 study_id 二次导出生成 _r2.html，自动刷新 index.html 指向 _r2.html
+            exp2 = export_factor_report(settings, payload)
+            self.assertTrue(exp2.html_filename.endswith("_r2.html"))
+            self.assertIn(f'href="{exp2.html_filename}"', default_index.read_text(encoding="utf-8"))
+
+            # 3) 指定外部自定义 output_path 时，不污染外部目录（仅刷新默认目录 index.html）
+            custom_file = external_dir / "custom_copy.html"
+            exp_ext = export_factor_report(settings, payload, output_path=custom_file)
+            self.assertTrue(custom_file.is_file())
+            self.assertFalse((external_dir / "index.html").exists())
+            self.assertEqual(exp_ext.index_html_path, default_index)
+            self.assertTrue(default_index.is_file())
+
+    def test_factor_index_isolation_and_leak_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_guard_ws"
+            init_workspace(root)
+            settings = load_settings(root)
+            secret_tok = "SECRET_LEAK_CANARY_44556677"
+            (root / ".env").write_text(f"FUYAO_API_KEY={secret_tok}\n", encoding="utf-8")
+
+            # 禁止写入 SOURCE_ROOT
+            with self.assertRaises(ReportError):
+                export_factor_index(settings, output_path=SOURCE_ROOT / "illegal_factor_index.html")
+
+            # 禁止经由工作区入口写入日常选股 reports/ 目录
+            with self.assertRaises(ResearchIsolationError):
+                execute_research_factor_report(
+                    settings,
+                    rebuild_index=True,
+                    output_path=root / "reports" / "illegal_index.html",
+                )
+
+            # 强制 find_leaks() 闸门拦截：若渲染产物残留密钥/账本金额字段/本机路径，立即中止且不落盘
+            default_index = root / "data" / "research" / "reports" / "index.html"
+            with mock.patch(
+                "report.factor_report.render_factor_index_html",
+                return_value=f"<html><body>leaked {secret_tok} initial_cash_cents=100 {root}</body></html>",
+            ):
+                with self.assertRaises(ReportError) as cm:
+                    export_factor_index(settings)
+                self.assertIn("脱敏自检未通过", str(cm.exception))
+            self.assertFalse(default_index.exists())
+
+    def test_mcp_and_cli_zero_arg_rebuild_index_and_backfill_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_rebuild_ws"
+            init_workspace(root)
+            settings = load_settings(root)
+            secret_tok = "MCP_REBUILD_SECRET_999888777"
+            (root / ".env").write_text(f"TUSHARE_TOKEN={secret_tok}\n", encoding="utf-8")
+
+            p1 = self._make_study_payload(
+                "study_20261207_080000_000001",
+                "ma20_bias",
+                "20日均线乖离率",
+                verdict="pass",
+                created_at="2026-12-07T08:00:00+08:00",
+            )
+            p2 = self._make_study_payload(
+                "study_20261207_081000_000002",
+                "ret_5d",
+                "5日收益率",
+                verdict="watch",
+                created_at="2026-12-07T08:10:00+08:00",
+            )
+            save_factor_study_record(settings, p1)
+            save_factor_study_record(settings, p2)
+
+            srv = QuantMCPServer(settings=settings)
+            # 1) 无参数调用 quant_research_factor_report -> 一键重刷总索引（不补导 HTML）
+            resp_idx = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": {"name": "quant_research_factor_report", "arguments": {}},
+                }
+            )
+            assert resp_idx is not None
+            self.assertFalse(resp_idx["result"]["isError"])
+            raw_idx = resp_idx["result"]["content"][0]["text"]
+            self.assertNotIn(str(root), raw_idx)
+            self.assertNotIn(secret_tok, raw_idx)
+            idx_data = json.loads(raw_idx)
+            self.assertEqual(idx_data["mode"], "index_only")
+            self.assertEqual(idx_data["index_html_filename"], "index.html")
+            self.assertEqual(idx_data["index_rel_path"], "data/research/reports/index.html")
+            self.assertNotIn("index_html_path", idx_data)
+            self.assertEqual(idx_data["tested_count"], 2)
+            self.assertEqual(idx_data["with_report_count"], 0)
+            self.assertEqual(idx_data["backfilled_count"], 0)
+
+            # 2) 带 backfill_missing=True -> 自动补导 2 份缺失 HTML 并刷新总索引
+            resp_bf = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 102,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "quant_research_factor_report",
+                        "arguments": {"rebuild_index": True, "backfill_missing": True},
+                    },
+                }
+            )
+            assert resp_bf is not None
+            self.assertFalse(resp_bf["result"]["isError"])
+            bf_data = json.loads(resp_bf["result"]["content"][0]["text"])
+            self.assertEqual(bf_data["backfilled_count"], 2)
+            self.assertEqual(bf_data["with_report_count"], 2)
+            idx_html = (root / "data" / "research" / "reports" / "index.html").read_text(encoding="utf-8")
+            self.assertIn('href="study_20261207_080000_000001.html"', idx_html)
+            self.assertIn('href="study_20261207_081000_000002.html"', idx_html)
+
+            # 3) CLI --rebuild-index 验收
+            rc = cli_main(["--root", str(root), "research", "factor-report", "--rebuild-index", "--json"])
+            self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

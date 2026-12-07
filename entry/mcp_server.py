@@ -64,7 +64,7 @@ from strategies import StrategyRegistry
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "quant-local"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 
 _MAX_CONTENT_LENGTH = 16 * 1024 * 1024
 _MAX_HEADER_LINES = 32
@@ -767,7 +767,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "quant_research_factor_study",
-            "description": "按标准初池与严格防泄漏口径运行单因子七步研究（3×MAD+申万行业/市值中性化、IC衰减与分年拆解、5/10分组单调性、Top-N/Buffer 1x/2x滑点扣费回测、相关性排重与四档定性），可选自动导出单文件离线 HTML 复盘报告；12年全库约需3分钟，建议设 async_job=true 后台运行并用 quant_research_experiments(job_id=...) 追踪。",
+            "description": "按标准初池与严格防泄漏口径运行单因子七步研究（3×MAD+申万行业/市值中性化、IC衰减与分年拆解、5/10分组单调性、Top-N/Buffer 1x/2x滑点扣费回测、相关性排重与四档定性），默认自动导出单文件离线 HTML 复盘报告并刷新总索引 data/research/reports/index.html；12年全库约需3分钟，建议设 async_job=true 后台运行并用 quant_research_experiments(job_id=...) 追踪。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -800,7 +800,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "run_random_baseline": {"type": "boolean", "default": False, "description": "是否附跑固定风控随机选股对照基线。"},
                     "random_baseline_trials": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "随机选股对照试验次数。"},
                     "save": {"type": "boolean", "default": True, "description": "是否不可变落盘至隔离研究区并登记 SQLite。"},
-                    "export_report": {"type": "boolean", "default": True, "description": "研究完成后是否自动导出离线脱敏单因子复盘 HTML 报告。"},
+                    "export_report": {"type": "boolean", "default": True, "description": "研究完成后是否自动导出离线脱敏单因子复盘 HTML 报告并刷新总索引 index.html。"},
                     "compare_study_ids": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -814,7 +814,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "quant_research_factor_report",
-            "description": "只读加载已落盘的单因子研究档案（study_id）或自动挖掘实验（experiment_id）或指定因子的最新研究记录（factor_id），秒级导出零外链离线脱敏 HTML 单因子复盘报告（含累计 IC / 分组净值 / 扣费超额 / 相关性排重内联 SVG 图表）及中文对话摘要，支持 compare_study_ids 零重算参数邻域横向对比。",
+            "description": "只读加载已落盘的单因子研究档案（study_id）或自动挖掘实验（experiment_id）或指定因子的最新研究记录（factor_id），秒级导出零外链离线脱敏 HTML 单因子复盘报告并自动刷新总索引页 data/research/reports/index.html；不传 study_id/experiment_id/factor_id（或设 rebuild_index=true）时无参数一键重刷总索引页，支持 backfill_missing=true 零重算补导历史缺失的 HTML 报告。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -827,6 +827,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "description": "可选同族参数邻域对照 study_id 列表（零重算横向对比）。",
                     },
                     "overwrite": {"type": "boolean", "default": False, "description": "是否允许覆盖同名报告文件（默认自动递增 _r2.html）。"},
+                    "rebuild_index": {"type": "boolean", "default": False, "description": "是否一键重刷因子总索引页 data/research/reports/index.html（无目标 ID 时默认执行）。"},
+                    "backfill_missing": {"type": "boolean", "default": False, "description": "刷新总索引前是否为研究库中已有 JSON 但尚缺 HTML 的历史 study_id 零重算补导离线复盘报告。"},
                 },
                 "additionalProperties": False,
             },
@@ -1573,6 +1575,8 @@ class QuantMCPServer:
                 {
                     "html_filename": rep["html_filename"],
                     "report_rel_path": rep["report_rel_path"],
+                    "index_html_filename": rep.get("index_html_filename"),
+                    "index_rel_path": rep.get("index_rel_path"),
                     "compare_count": rep["compare_count"],
                     "chat_summary": rep["chat_summary"],
                 }
@@ -1589,6 +1593,8 @@ class QuantMCPServer:
         factor_id = _optional_str(args, "factor_id")
         compare_study_ids = _optional_str_list(args, "compare_study_ids")
         overwrite = _optional_bool(args, "overwrite", False)
+        rebuild_index = _optional_bool(args, "rebuild_index", False)
+        backfill_missing = _optional_bool(args, "backfill_missing", False)
         res = execute_research_factor_report(
             settings,
             study_id=study_id,
@@ -1596,10 +1602,31 @@ class QuantMCPServer:
             factor_id=factor_id,
             compare_study_ids=compare_study_ids,
             overwrite=overwrite,
+            rebuild_index=rebuild_index,
+            backfill_missing=backfill_missing,
             now=self._current_now(),
         )
-        # MCP 响应严禁包含本机绝对路径 html_path，只返回文件名与隔离相对路径
-        return {
+        # MCP 响应严禁包含本机绝对路径 html_path / index_html_path，只返回文件名与隔离相对路径
+        if res.get("mode") == "index_only":
+            return {
+                "mode": "index_only",
+                "index_html_filename": res["index_html_filename"],
+                "index_rel_path": res["index_rel_path"],
+                "total_factors": res["total_factors"],
+                "public_count": res["public_count"],
+                "private_count": res["private_count"],
+                "archived_count": res["archived_count"],
+                "tested_count": res["tested_count"],
+                "untested_count": res["untested_count"],
+                "with_report_count": res["with_report_count"],
+                "total_studies_count": res["total_studies_count"],
+                "verdict_counts": res["verdict_counts"],
+                "backfilled_count": res["backfilled_count"],
+                "backfilled_study_ids": res["backfilled_study_ids"],
+                "chat_summary": res["chat_summary"],
+            }, settings
+
+        out: dict[str, Any] = {
             "report_id": res["report_id"],
             "source_kind": res["source_kind"],
             "factor_id": res["factor_id"],
@@ -1608,9 +1635,15 @@ class QuantMCPServer:
             "verdict_summary": res["verdict_summary"],
             "html_filename": res["html_filename"],
             "report_rel_path": res["report_rel_path"],
+            "index_html_filename": res.get("index_html_filename"),
+            "index_rel_path": res.get("index_rel_path"),
             "compare_count": res["compare_count"],
             "chat_summary": res["chat_summary"],
-        }, settings
+        }
+        if "backfilled_count" in res:
+            out["backfilled_count"] = res["backfilled_count"]
+            out["backfilled_study_ids"] = res["backfilled_study_ids"]
+        return out, settings
 
     def handle_request(self, request: dict[str, Any]) -> dict[str, Any] | None:
         """分发单条 JSON-RPC 2.0 请求，通知不返回响应体。"""

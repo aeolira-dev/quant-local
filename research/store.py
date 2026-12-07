@@ -22,7 +22,7 @@ from typing import Any
 
 from core.config import SOURCE_ROOT, Settings
 from core.market import SHANGHAI, now_shanghai
-from factors.registry import FactorRegistryError, FactorSpec, validate_meta
+from factors.registry import FactorRegistryError, FactorSpec, discover_factors, validate_meta
 from research.models import (
     FactorEvaluationResult,
     FactorHypothesis,
@@ -849,10 +849,10 @@ def list_factor_studies(
     *,
     factor_id: str | None = None,
     verdict: str | None = None,
-    limit: int = 50,
+    limit: int | None = 50,
 ) -> list[dict[str, Any]]:
-    """只读列举单因子七步研究档案（合并 SQLite 索引与历史未入库 JSON，按创建时间降序）。"""
-    cap = max(1, min(int(limit), 200))
+    """只读列举单因子七步研究档案（合并 SQLite 索引与历史未入库 JSON，按创建时间降序；limit=None 返回全量）。"""
+    cap = None if limit is None else max(1, min(int(limit), 200))
     by_id: dict[str, dict[str, Any]] = {}
 
     db_file = experiments_db_path(settings)
@@ -928,7 +928,7 @@ def list_factor_studies(
         key=lambda x: (str(x.get("created_at") or ""), str(x.get("study_id") or "")),
         reverse=True,
     )
-    return items[:cap]
+    return items if cap is None else items[:cap]
 
 
 def load_factor_study(settings: Settings, study_id: str) -> dict[str, Any]:
@@ -991,3 +991,27 @@ def allocate_research_report_path(
         if not cand.exists():
             return cand
         rev += 1
+
+
+def collect_factor_index_inputs(
+    settings: Settings,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """只读聚合标准因子注册表（public + private）与全量已落盘单因子七步研究记录（零重算，不含本机路径）。"""
+    registry = discover_factors(settings)
+    registered_factors = [
+        {
+            "id": spec.id,
+            "name": spec.name,
+            "version": spec.version,
+            "visibility": spec.visibility,
+            "unit": spec.unit,
+            "warmup_days": spec.warmup_days,
+            "required_datasets": list(spec.required_datasets),
+            "depends_on": list(spec.depends_on),
+            "description": spec.description,
+        }
+        for spec in registry.list_factors()
+    ]
+    studies = list_factor_studies(settings, limit=None)
+    return registered_factors, studies
+

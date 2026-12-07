@@ -555,6 +555,7 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
             raise FactorStudyCancelledError("后台单因子研究任务已取消")
 
         report_filename: str | None = None
+        index_html_filename: str | None = None
         report_chat_summary: str | None = None
         if bool(p.get("export_report", True)):
             from report.factor_report import export_factor_report
@@ -573,12 +574,14 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
                 output_path=dest,
             )
             report_filename = exported.html_filename
+            index_html_filename = exported.index_html_filename
             report_chat_summary = exported.chat_summary
 
         done_iso = now_shanghai().isoformat()
         record["status"] = "completed"
         record["study_id"] = res.study_id
         record["report_filename"] = report_filename
+        record["index_html_filename"] = index_html_filename
         record["result"] = {
             "study_id": res.study_id,
             "factor_id": res.factor_id,
@@ -590,6 +593,8 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
             "elapsed_sec": res.elapsed_sec,
             "report_filename": report_filename,
             "report_rel_path": f"data/research/reports/{report_filename}" if report_filename else None,
+            "index_html_filename": index_html_filename,
+            "index_rel_path": f"data/research/reports/{index_html_filename}" if index_html_filename else None,
             "summary_text": res.format_summary(),
             "report_chat_summary": report_chat_summary,
         }

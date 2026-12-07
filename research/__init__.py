@@ -92,12 +92,14 @@ from research.models import (
     SplitWindow,
     TemporalSplit,
 )
+from report.factor_report import export_factor_index, register_factor_index_provider
 from research.splits import build_temporal_split, validate_temporal_split
 from research.store import (
     allocate_research_report_path,
     arenas_dir,
     assert_isolated_research_path,
     candidates_dir,
+    collect_factor_index_inputs,
     count_total_trials,
     experiments_db_path,
     experiments_dir,
@@ -121,6 +123,8 @@ from research.store import (
     save_mining_run,
     validate_factor_draft_source,
 )
+
+register_factor_index_provider(collect_factor_index_inputs)
 
 __all__ = [
     "ACCOUNT_LEDGER_DISCLAIMER",
@@ -171,6 +175,7 @@ __all__ = [
     "build_temporal_split",
     "cancel_factor_study_job",
     "candidates_dir",
+    "collect_factor_index_inputs",
     "compare_backtests",
     "compare_forward_accounts",
     "compute_existing_factor_correlations",
@@ -185,6 +190,7 @@ __all__ = [
     "experiments_db_path",
     "experiments_dir",
     "export_candidate_factor_draft",
+    "export_factor_index",
     "factor_studies_dir",
     "filter_pit_st_rows",
     "get_factor_study_job",

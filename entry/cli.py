@@ -1258,6 +1258,8 @@ def _cmd_research_factor_study(args: argparse.Namespace) -> int:
     print(res["summary_text"])
     if isinstance(res.get("report"), dict):
         print(f"\n离线复盘 HTML 报告已导出：{res['report']['report_rel_path']}")
+        if res["report"].get("index_rel_path"):
+            print(f"单因子研究总索引已刷新：{res['report']['index_rel_path']}")
     return 0
 
 
@@ -1276,6 +1278,8 @@ def _cmd_research_factor_report(args: argparse.Namespace) -> int:
         compare_study_ids=compare_ids,
         output_path=args.output,
         overwrite=args.overwrite,
+        rebuild_index=bool(getattr(args, "rebuild_index", False)),
+        backfill_missing=bool(getattr(args, "backfill_missing", False)),
     )
     if args.json:
         _print_json(res)
@@ -1659,13 +1663,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_res_study.add_argument("--async", dest="async_job", action="store_true", help="作为独立后台子进程异步启动并返回 job_id")
     p_res_study.set_defaults(handler=_cmd_research_factor_study)
 
-    p_res_rep = p_res_sub.add_parser("factor-report", parents=[common_flags], help="基于已落盘研究或挖掘档案秒级导出单因子复盘离线 HTML 报告")
+    p_res_rep = p_res_sub.add_parser("factor-report", parents=[common_flags], help="基于已落盘研究或挖掘档案秒级导出单因子复盘离线 HTML 报告并刷新总索引")
     p_res_rep.add_argument("--study-id", default=None, help="单因子七步研究档案 ID（study_...）")
     p_res_rep.add_argument("--experiment-id", default=None, help="自动挖掘实验档案 ID（exp_...）")
     p_res_rep.add_argument("--factor-id", default=None, help="按因子 ID 自动选取最新一条已落盘档案")
     p_res_rep.add_argument("--compare", default=None, help="可选逗号分隔参数邻域对照 study_id 列表（零重算横向对比）")
     p_res_rep.add_argument("--output", default=None, help="可选输出 HTML 文件路径（须位于研究隔离区内）")
     p_res_rep.add_argument("--overwrite", action="store_true", help="允许覆盖同名目标文件（默认自动递增 _r2.html）")
+    p_res_rep.add_argument("--rebuild-index", action="store_true", help="一键重刷因子总索引页 data/research/reports/index.html（无目标 ID 时默认执行）")
+    p_res_rep.add_argument("--backfill-missing", action="store_true", help="刷新总索引前为研究库中已有 JSON 但尚缺 HTML 的 study_id 批量补导报告")
     p_res_rep.set_defaults(handler=_cmd_research_factor_report)
 
     return parser

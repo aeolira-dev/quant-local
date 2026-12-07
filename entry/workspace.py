@@ -85,6 +85,7 @@ from ledger import (
 from news import collect_news, get_news_brief
 from report import (
     ExportedDashboard,
+    ExportedFactorIndex,
     ExportedFactorReport,
     ExportedPublicSite,
     ExportedReport,
@@ -92,10 +93,12 @@ from report import (
     build_report_bundle,
     commit_public_site,
     export_dashboard,
+    export_factor_index,
     export_factor_report,
     export_public_site,
     export_report,
     render_chat_summary,
+    scan_factor_report_files,
 )
 from research import (
     DEFAULT_ANCHOR_FACTORS,
@@ -103,6 +106,7 @@ from research import (
     PreprocessSpec,
     UniverseSpec,
     allocate_research_report_path,
+    assert_isolated_research_path,
     cancel_factor_study_job,
     compare_forward_accounts,
     get_factor_study_job,
@@ -114,6 +118,7 @@ from research import (
     load_experiment,
     load_factor_study,
     mine_factors,
+    research_reports_dir,
     run_single_factor_study,
     start_factor_study_job,
 )
@@ -2189,7 +2194,7 @@ def execute_research_experiments(
     cap = max(1, min(int(limit), 100))
     exps = list_experiments(settings, factor_id=factor_id)
     studies = list_factor_studies(settings, factor_id=factor_id, verdict=verdict, limit=cap)
-    all_studies_count = len(list_factor_studies(settings, factor_id=factor_id, verdict=verdict, limit=200))
+    all_studies_count = len(list_factor_studies(settings, factor_id=factor_id, verdict=verdict, limit=None))
     runs = list_mining_runs(settings)
     arenas = list_arena_reports(settings)
     out: dict[str, Any] = {
@@ -2253,6 +2258,46 @@ def execute_research_factor_study_job_cancel(settings: Settings, job_id: str) ->
     return cancel_factor_study_job(settings, job_id)
 
 
+def _backfill_missing_factor_reports(
+    settings: Settings,
+    *,
+    overwrite: bool = False,
+    now: datetime | None = None,
+    skip_study_ids: Iterable[str] = (),
+) -> list[str]:
+    """为研究库中已有 JSON 但尚无对应 HTML 的历史单因子研究批量零重算补导离线报告。"""
+    rep_dir = research_reports_dir(settings)
+    existing_map = scan_factor_report_files(rep_dir)
+    all_html_names = (
+        [p.name for p in rep_dir.iterdir() if p.is_file() and p.suffix.lower() == ".html" and not p.name.startswith(".")]
+        if rep_dir.is_dir()
+        else []
+    )
+    skip_set = {str(x).strip() for x in skip_study_ids if str(x).strip()}
+    backfilled: list[str] = []
+    for item in list_factor_studies(settings, limit=None):
+        st_id = str(item.get("study_id") or "").strip()
+        if not st_id or st_id in skip_set:
+            continue
+        if st_id in existing_map or any(fn.startswith(f"{st_id}_") for fn in all_html_names):
+            continue
+        st_payload = load_factor_study(settings, st_id)
+        st_dest = allocate_research_report_path(settings, st_id, overwrite=overwrite)
+        exported = export_factor_report(
+            settings,
+            st_payload,
+            source_kind="study",
+            output_path=st_dest,
+            overwrite=overwrite,
+            now=now,
+            refresh_index=False,
+        )
+        existing_map[st_id] = exported.html_filename
+        all_html_names.append(exported.html_filename)
+        backfilled.append(st_id)
+    return backfilled
+
+
 def execute_research_factor_report(
     settings: Settings,
     *,
@@ -2262,15 +2307,68 @@ def execute_research_factor_report(
     compare_study_ids: Sequence[str] | None = None,
     output_path: str | Path | None = None,
     overwrite: bool = False,
+    rebuild_index: bool = False,
+    backfill_missing: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """只读加载已落盘的单因子研究或挖掘档案，导出离线脱敏单文件 HTML 复盘报告与中文对话摘要。"""
+    """只读加载已落盘的单因子研究或挖掘档案，导出离线脱敏单文件 HTML 复盘报告并自动刷新总索引；无参数时一键重刷总索引页。"""
     sid = study_id.strip() if isinstance(study_id, str) and study_id.strip() else None
     eid = experiment_id.strip() if isinstance(experiment_id, str) and experiment_id.strip() else None
     fid = factor_id.strip() if isinstance(factor_id, str) and factor_id.strip() else None
 
     if sum(1 for x in (sid, eid) if x is not None) > 1:
         raise EntryError("study_id 与 experiment_id 不能同时指定，请二选一")
+
+    # 无目标 ID 时：一键重刷总索引页（可选先为缺失 HTML 的历史 study_id 批量补导报告）
+    if sid is None and eid is None and fid is None:
+        if compare_study_ids:
+            raise EntryError("指定 compare_study_ids 时必须提供 study_id、experiment_id 或 factor_id 之一")
+        resolved_out = (
+            assert_isolated_research_path(settings, output_path)
+            if output_path is not None
+            else None
+        )
+        backfilled_ids: list[str] = []
+        if backfill_missing:
+            backfilled_ids = _backfill_missing_factor_reports(
+                settings,
+                overwrite=overwrite,
+                now=now,
+            )
+        idx: ExportedFactorIndex = export_factor_index(
+            settings,
+            output_path=resolved_out,
+            now=now,
+        )
+        vc = idx.verdict_counts
+        summary_lines = [
+            f"【单因子研究总索引已刷新】共 {idx.total_factors} 个因子（私有 {idx.private_count} / 公开 {idx.public_count}"
+            + (f" / 已归档 {idx.archived_count}" if idx.archived_count else "")
+            + f"），已完成回测 {idx.tested_count} 个，已关联报告 {idx.with_report_count} 份。",
+            f"- 评级分布：pass={vc.get('pass', 0)} | watch={vc.get('watch', 0)} | filter_only={vc.get('filter_only', 0)} | reject={vc.get('reject', 0)} | 未测试={vc.get('untested', 0)}"
+            + (f" | 历史未定级={vc.get('unrated', 0)}" if vc.get("unrated", 0) else ""),
+        ]
+        if backfilled_ids:
+            summary_lines.append(f"- 已补导缺失单因子报告：{len(backfilled_ids)} 份")
+        summary_lines.append(f"- 离线总索引页：data/research/reports/{idx.html_filename}")
+        return {
+            "mode": "index_only",
+            "index_html_filename": idx.html_filename,
+            "index_html_path": str(idx.html_path),
+            "index_rel_path": f"data/research/reports/{idx.html_filename}",
+            "total_factors": idx.total_factors,
+            "public_count": idx.public_count,
+            "private_count": idx.private_count,
+            "archived_count": idx.archived_count,
+            "tested_count": idx.tested_count,
+            "untested_count": idx.untested_count,
+            "with_report_count": idx.with_report_count,
+            "total_studies_count": idx.total_studies_count,
+            "verdict_counts": dict(idx.verdict_counts),
+            "backfilled_count": len(backfilled_ids),
+            "backfilled_study_ids": backfilled_ids,
+            "chat_summary": "\n".join(summary_lines),
+        }
 
     source_kind: str
     payload: dict[str, Any]
@@ -2283,7 +2381,8 @@ def execute_research_factor_report(
         source_kind = "experiment"
         payload = load_experiment(settings, eid).to_dict()
         report_id = eid
-    elif fid is not None:
+    else:
+        assert fid is not None
         studies = list_factor_studies(settings, factor_id=fid, limit=1)
         if studies:
             target_sid = str(studies[0]["study_id"])
@@ -2298,8 +2397,6 @@ def execute_research_factor_report(
             source_kind = "experiment"
             payload = load_experiment(settings, target_eid).to_dict()
             report_id = target_eid
-    else:
-        raise EntryError("必须提供 study_id、experiment_id 或 factor_id 之一")
 
     compare_payloads: list[dict[str, Any]] = []
     if compare_study_ids:
@@ -2323,8 +2420,27 @@ def execute_research_factor_report(
         output_path=dest,
         overwrite=overwrite,
         now=now,
+        refresh_index=not backfill_missing,
     )
-    return {
+    backfilled_ids = []
+    index_path = exported.index_html_path
+    index_filename = exported.index_html_filename
+    if backfill_missing:
+        backfilled_ids = _backfill_missing_factor_reports(
+            settings,
+            overwrite=overwrite,
+            now=now,
+            skip_study_ids=(report_id,),
+        )
+        idx_after = export_factor_index(settings, now=now)
+        index_path = idx_after.html_path
+        index_filename = idx_after.html_filename
+    elif rebuild_index and index_path is None:
+        idx_after = export_factor_index(settings, now=now)
+        index_path = idx_after.html_path
+        index_filename = idx_after.html_filename
+
+    out: dict[str, Any] = {
         "report_id": exported.report_id,
         "source_kind": exported.source_kind,
         "factor_id": exported.factor_id,
@@ -2334,9 +2450,16 @@ def execute_research_factor_report(
         "html_filename": exported.html_filename,
         "html_path": str(exported.html_path),
         "report_rel_path": f"data/research/reports/{exported.html_filename}",
+        "index_html_filename": index_filename,
+        "index_html_path": str(index_path) if index_path is not None else None,
+        "index_rel_path": f"data/research/reports/{index_filename}" if index_filename else None,
         "compare_count": len(compare_payloads),
         "chat_summary": exported.chat_summary,
     }
+    if backfill_missing:
+        out["backfilled_count"] = len(backfilled_ids)
+        out["backfilled_study_ids"] = backfilled_ids
+    return out
 
 
 def execute_research_factor_study(

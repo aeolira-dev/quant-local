@@ -19,7 +19,7 @@ import os
 from pathlib import Path
 import re
 import time as time_mod
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from core.config import SOURCE_ROOT, Settings
 from core.market import SHANGHAI, now_shanghai
@@ -37,7 +37,9 @@ from report.sanitize import (
     sanitize_text,
 )
 
+DEFAULT_FACTOR_INDEX_FILENAME = "index.html"
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
+_FACTOR_REPORT_REV_RE = re.compile(r"^(?P<report_id>.+?)(?:_r(?P<rev>\d+))?\.html$")
 
 _AMOUNT_KEYS_TO_STRIP = frozenset(
     {
@@ -61,6 +63,39 @@ VERDICT_META: dict[str, tuple[str, str, str]] = {
     "reject": ("淘汰（未达样本外显著或实战门槛）", "v-reject", "b-no"),
     "unrated": ("历史档案（未附带自动定级）", "v-watch", "b-watch"),
 }
+
+_INDEX_VERDICT_BADGE: dict[str, tuple[str, str, int]] = {
+    "pass": ("合格留存", "b-pass", 0),
+    "watch": ("观察待定", "b-watch", 1),
+    "filter_only": ("仅作排雷", "b-gold", 2),
+    "unrated": ("历史未定级", "b-watch", 3),
+    "reject": ("淘汰", "b-no", 4),
+    "untested": ("未测试", "b-muted", 5),
+}
+
+_INDEX_VERDICT_LABELS: dict[str, str] = {
+    **{k: v[0] for k, v in VERDICT_META.items()},
+    "untested": "未测试（尚未运行单因子七步研究）",
+}
+
+_SOURCE_META: dict[str, tuple[str, str]] = {
+    "private": ("私有", "b-priv"),
+    "public": ("公开", "b-pub"),
+    "archived": ("已归档/未注册", "b-arch"),
+}
+
+FactorIndexDataProvider = Callable[
+    [Settings],
+    tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]]],
+]
+
+_FACTOR_INDEX_DATA_PROVIDER: FactorIndexDataProvider | None = None
+
+
+def register_factor_index_provider(provider: FactorIndexDataProvider) -> None:
+    """由上层只读数据模块（如 research）注册标准因子与研究列表提供者，严格维持 report/ 单向依赖红线。"""
+    global _FACTOR_INDEX_DATA_PROVIDER
+    _FACTOR_INDEX_DATA_PROVIDER = provider
 
 REJECT_REASON_LABELS: dict[str, str] = {
     "LIMIT_UP_BLOCKED": "一字涨停无法买入",
@@ -292,6 +327,94 @@ class ExportedFactorReport:
     chat_summary: str
     view: FactorReportView
     leaks: tuple[str, ...] = ()
+    index_html_path: Path | None = None
+    index_html_filename: str | None = None
+
+
+@dataclass(frozen=True)
+class FactorIndexRow:
+    """单因子总索引表中的单行聚合视图。"""
+
+    factor_id: str
+    factor_name: str
+    version: str
+    visibility: str  # private | public | archived
+    source_label: str
+    is_registered: bool
+    unit: str
+    warmup_days: int | None
+    description: str
+    tested: bool
+    study_count: int
+    latest_study_id: str | None
+    latest_created_at: str
+    direction: int | None
+    test_rank_ic: float | None
+    test_icir: float | None
+    test_t_nw: float | None
+    test_monotonicity_5: float | None
+    oos_1x_excess_ann_pct: float | None
+    oos_1x_ir: float | None
+    oos_2x_excess_ann_pct: float | None
+    oos_1x_turnover_pct: float | None
+    verdict: str  # pass | watch | filter_only | reject | unrated | untested
+    verdict_short_label: str
+    verdict_label: str
+    report_filename: str | None
+
+
+@dataclass(frozen=True)
+class FactorIndexView:
+    """单因子研究总索引页只读汇总视图。"""
+
+    generated_at: datetime
+    rows: tuple[FactorIndexRow, ...]
+    total_factors: int
+    public_count: int
+    private_count: int
+    archived_count: int
+    tested_count: int
+    untested_count: int
+    with_report_count: int
+    total_studies_count: int
+    verdict_counts: dict[str, int]
+
+
+@dataclass(frozen=True)
+class ExportedFactorIndex:
+    """一次单因子总索引页离线导出结果。"""
+
+    html_path: Path
+    html_filename: str
+    generated_at: datetime
+    total_factors: int
+    public_count: int
+    private_count: int
+    archived_count: int
+    tested_count: int
+    untested_count: int
+    with_report_count: int
+    total_studies_count: int
+    verdict_counts: dict[str, int]
+    view: FactorIndexView
+    leaks: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为摘要字典（供工作区与 CLI 消费）。"""
+        return {
+            "html_path": str(self.html_path),
+            "html_filename": self.html_filename,
+            "generated_at": self.generated_at.isoformat(),
+            "total_factors": self.total_factors,
+            "public_count": self.public_count,
+            "private_count": self.private_count,
+            "archived_count": self.archived_count,
+            "tested_count": self.tested_count,
+            "untested_count": self.untested_count,
+            "with_report_count": self.with_report_count,
+            "total_studies_count": self.total_studies_count,
+            "verdict_counts": dict(self.verdict_counts),
+        }
 
 
 def build_factor_report_view_from_study(
@@ -1633,6 +1756,26 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:now
 .b-gold{background:#fef3c7;color:#92400e}
 .b-watch{background:#dbeafe;color:#1e40af}
 .b-no{background:#fee2e2;color:#b91c1c}
+.b-muted{background:#f1f5f9;color:#64748b}
+.b-priv{background:#ede9fe;color:#5b21b6}
+.b-pub{background:#e0f2fe;color:#075985}
+.b-arch{background:#f3f4f6;color:#4b5563;border:1px dashed #9ca3af}
+.top-nav{margin:0 0 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.top-nav a{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--ink2);font-size:12.8px;font-weight:700;text-decoration:none;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+.top-nav a:hover{border-color:#94a3b8;color:var(--ink);background:#f8fafc}
+.env.pass{background:#f0fdf4;border-color:#86efac}
+.env.watch{background:#eff6ff;border-color:#93c5fd}
+.env.reject{background:#fef2f2;border-color:#fca5a5}
+.env.muted-card{background:#f8fafc;border-color:#cbd5e1}
+.env[data-verdict-card]{cursor:pointer;transition:border-color .15s,box-shadow .15s}
+.env[data-verdict-card]:hover{border-color:#64748b;box-shadow:0 2px 8px rgba(15,23,42,.08)}
+.env[data-verdict-card].active-card{outline:2px solid var(--ink);outline-offset:1px}
+th.sortable{cursor:pointer;user-select:none}
+th.sortable:hover{background:#e2e8f0;color:var(--ink)}
+.sort-ind{display:inline-block;margin-left:4px;font-size:11px;color:var(--ink3)}
+th[aria-sort="ascending"] .sort-ind,th[aria-sort="descending"] .sort-ind{color:var(--ink);font-weight:800}
+.report-link{display:inline-block;padding:3px 9px;border-radius:6px;border:1px solid #bfdbfe;background:#eff6ff;color:#1d4ed8;font-weight:700;font-size:12px;text-decoration:none;white-space:nowrap}
+.report-link:hover{background:#dbeafe;border-color:#93c5fd}
 .svg-box{border:1px solid var(--line);border-radius:10px;background:#fff;padding:12px 14px;margin:14px 0}
 .svg-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
 .svg-title{font-weight:700;font-size:13.5px;color:var(--ink)}
@@ -1646,6 +1789,7 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:now
 .toolbar input,.toolbar select{font:inherit;padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:var(--ink)}
 .toolbar input{min-width:220px}
 .btn-reset{font:inherit;padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#f8fafc;color:var(--ink2);cursor:pointer}
+.btn-reset:hover{background:#e2e8f0}
 .count-pill{color:var(--ink3);margin-left:auto}
 [hidden]{display:none!important}
 .archive{border:1px solid var(--line);border-radius:9px;margin:18px 0 0;background:#fff}
@@ -1654,7 +1798,7 @@ summary{cursor:pointer;padding:12px 16px;font-size:13.5px;font-weight:700;color:
 pre{white-space:pre-wrap;overflow-wrap:anywhere;font:11.8px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#f8fafc;padding:12px;border-radius:6px;border:1px solid var(--line);margin-top:6px;max-height:460px;overflow:auto}
 footer{text-align:center;font-size:12px;color:var(--ink3);padding:20px 14px 0;border-top:1px solid var(--line);margin-top:14px;line-height:1.8}
 @media(max-width:640px){.wrap{padding:14px 10px 0}header.hero{padding:20px 16px}section{padding:16px 12px}.toolbar input{min-width:0;width:100%}.count-pill{margin-left:0}}
-@media print{body{background:#fff;padding:0}.wrap{max-width:none;padding:0}header.hero{box-shadow:none;print-color-adjust:exact;-webkit-print-color-adjust:exact}.toolbar,.jump-links{display:none!important}.table-wrap{overflow:visible}thead{display:table-header-group}tr{break-inside:avoid}pre{max-height:none;overflow:visible}[hidden]{display:revert!important}}
+@media print{body{background:#fff;padding:0}.wrap{max-width:none;padding:0}header.hero{box-shadow:none;print-color-adjust:exact;-webkit-print-color-adjust:exact}.top-nav,.toolbar,.jump-links{display:none!important}.table-wrap{overflow:visible}thead{display:table-header-group}tr{break-inside:avoid}pre{max-height:none;overflow:visible}[hidden]{display:revert!important}}
 """.strip()
 
 _SCRIPT = """
@@ -1795,6 +1939,7 @@ def render_factor_report_html(view: FactorReportView) -> str:
         "</head>\n"
         "<body>\n"
         '<main class="wrap">\n'
+        '<nav class="top-nav" aria-label="返回总索引"><a href="index.html">← 返回因子总索引</a></nav>\n'
         f'<header class="hero {hero_cls}">\n'
         '  <div class="brand">单因子研究复盘报告 '
         f'<span class="pill pill-verdict">{_esc(view.verdict_label)}</span> '
@@ -1833,6 +1978,7 @@ def render_factor_chat_summary(
     view: FactorReportView,
     *,
     report_filename: str | None = None,
+    index_filename: str | None = None,
 ) -> str:
     """渲染对话框中文复盘结论（首句定性 + 置顶硬伤 + 核心指标速览 + 文件名）。"""
     te_pt = _pick_split_pt(view, "test")
@@ -1872,6 +2018,8 @@ def render_factor_chat_summary(
         lines.append(f"- 参数邻域横向对比：已纳入 {len(view.compare_rows)} 份档案对照")
     if report_filename:
         lines.append(f"- 离线脱敏报告：data/research/reports/{report_filename}")
+    if index_filename:
+        lines.append(f"- 因子总索引：data/research/reports/{index_filename}")
     return "\n".join(lines)
 
 
@@ -1879,6 +2027,13 @@ def _paths_overlap(path_a: Path, path_b: Path) -> bool:
     a = path_a.expanduser().resolve()
     b = path_b.expanduser().resolve()
     return a == b or a in b.parents or b in a.parents
+
+
+def _default_factor_reports_dir(settings: Settings) -> Path:
+    rep_dir = (settings.path("data") / "research" / "reports").expanduser().resolve()
+    if _paths_overlap(rep_dir, SOURCE_ROOT):
+        raise ReportError("隔离红线拦截：研究报告目录不能与源码仓库重叠")
+    return rep_dir
 
 
 def _allocate_factor_report_path(
@@ -1897,9 +2052,7 @@ def _allocate_factor_report_path(
         return dest
 
     safe_id = _SAFE_ID_RE.sub("_", str(report_id or "factor_report"))[:80]
-    rep_dir = (settings.path("data") / "research" / "reports").expanduser().resolve()
-    if _paths_overlap(rep_dir, SOURCE_ROOT):
-        raise ReportError("隔离红线拦截：研究报告目录不能与源码仓库重叠")
+    rep_dir = _default_factor_reports_dir(settings)
     rep_dir.mkdir(parents=True, exist_ok=True)
     base = rep_dir / f"{safe_id}.html"
     if overwrite or not base.exists():
@@ -1926,6 +2079,708 @@ def _atomic_write_text(path: Path, content: str) -> None:
                 pass
 
 
+def _scan_report_html_entries(reports_dir: Path) -> tuple[dict[str, str], list[str]]:
+    """扫描单因子研究报告目录，返回 `{base_id: 最新修订版相对文件名}` 与全部候选 `.html` 文件名。"""
+    if not reports_dir.is_dir():
+        return {}, []
+    best: dict[str, tuple[int, str]] = {}
+    all_html_names: list[str] = []
+    for entry in sorted(reports_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_file() or entry.name.startswith("."):
+            continue
+        if entry.suffix.lower() != ".html":
+            continue
+        if entry.name == DEFAULT_FACTOR_INDEX_FILENAME:
+            continue
+        all_html_names.append(entry.name)
+        m = _FACTOR_REPORT_REV_RE.match(entry.name)
+        if not m:
+            continue
+        rep_id = m.group("report_id")
+        rev = int(m.group("rev")) if m.group("rev") else 1
+        prev = best.get(rep_id)
+        if prev is None or rev > prev[0] or (rev == prev[0] and entry.name > prev[1]):
+            best[rep_id] = (rev, entry.name)
+    return {k: fname for k, (_, fname) in best.items()}, all_html_names
+
+
+def scan_factor_report_files(reports_dir: Path) -> dict[str, str]:
+    """扫描 `<private>/data/research/reports/`，返回 `study_id -> 最新修订版相对文件名` 映射。"""
+    exact_map, _ = _scan_report_html_entries(reports_dir)
+    return exact_map
+
+
+def _match_study_report_filename(
+    study_id: str,
+    exact_map: Mapping[str, str],
+    all_html_names: Sequence[str],
+) -> str | None:
+    """按 `{study_id}*.html` 规则匹配单条研究的最新修订版相对文件名（优先 `_rN.html` 最高修订号）。"""
+    sid = str(study_id or "").strip()
+    if not sid:
+        return None
+    if sid in exact_map:
+        return exact_map[sid]
+    safe_sid = _SAFE_ID_RE.sub("_", sid)[:80]
+    if safe_sid in exact_map:
+        return exact_map[safe_sid]
+
+    prefixes = tuple(dict.fromkeys((f"{sid}_", f"{safe_sid}_")))
+    best: tuple[int, str] | None = None
+    for fname in all_html_names:
+        if not any(fname.startswith(pref) for pref in prefixes):
+            continue
+        m = _FACTOR_REPORT_REV_RE.match(fname)
+        rev = int(m.group("rev")) if (m and m.group("rev")) else 1
+        if best is None or rev > best[0] or (rev == best[0] and fname > best[1]):
+            best = (rev, fname)
+    return best[1] if best is not None else None
+
+
+def _strip_index_record(raw: Mapping[str, Any], ctx: SanitizeContext) -> dict[str, Any]:
+    cleaned = _strip_sensitive_keys(dict(raw))
+    cleaned.pop("source_path", None)
+    return dict(sanitize_data(cleaned, ctx))
+
+
+def build_factor_index_view(
+    registered_factors: Sequence[Mapping[str, Any]],
+    studies: Sequence[Mapping[str, Any]],
+    reports_dir: Path,
+    *,
+    ctx: SanitizeContext | None = None,
+    now: datetime | None = None,
+) -> FactorIndexView:
+    """只读聚合标准因子注册表、全部已落盘单因子研究记录与本地 HTML 报告链接，组装脱敏总索引视图。"""
+    eff_ctx = ctx or build_sanitize_context(None, include_account_amounts=False)
+    gen_at = now or now_shanghai()
+    if gen_at.tzinfo is None:
+        gen_at = gen_at.replace(tzinfo=SHANGHAI)
+
+    reg_by_id: dict[str, dict[str, Any]] = {}
+    for item in registered_factors:
+        if not isinstance(item, Mapping):
+            continue
+        rec = _strip_index_record(item, eff_ctx)
+        fid = str(rec.get("id") or rec.get("factor_id") or "").strip()
+        if not fid:
+            continue
+        reg_by_id[fid] = rec
+
+    studies_by_factor: dict[str, list[dict[str, Any]]] = {}
+    seen_study_ids: set[str] = set()
+    for item in studies:
+        if not isinstance(item, Mapping):
+            continue
+        rec = _strip_index_record(item, eff_ctx)
+        fid = str(rec.get("factor_id") or "").strip()
+        sid = str(rec.get("study_id") or "").strip()
+        if not fid:
+            continue
+        if sid:
+            if sid in seen_study_ids:
+                continue
+            seen_study_ids.add(sid)
+        studies_by_factor.setdefault(fid, []).append(rec)
+
+    for grp in studies_by_factor.values():
+        grp.sort(
+            key=lambda x: (str(x.get("created_at") or ""), str(x.get("study_id") or "")),
+            reverse=True,
+        )
+
+    exact_map, all_html_names = _scan_report_html_entries(reports_dir)
+    all_factor_ids = sorted(set(reg_by_id.keys()) | set(studies_by_factor.keys()))
+
+    rows: list[FactorIndexRow] = []
+    verdict_counts: dict[str, int] = {
+        "pass": 0,
+        "watch": 0,
+        "filter_only": 0,
+        "reject": 0,
+        "unrated": 0,
+        "untested": 0,
+    }
+    public_count = 0
+    private_count = 0
+    archived_count = 0
+    tested_count = 0
+    untested_count = 0
+    with_report_count = 0
+    total_studies_count = 0
+
+    for fid in all_factor_ids:
+        reg = reg_by_id.get(fid)
+        grp = studies_by_factor.get(fid) or []
+        study_cnt = len(grp)
+        total_studies_count += study_cnt
+        latest = grp[0] if grp else None
+
+        if reg is not None:
+            raw_vis = str(reg.get("visibility") or "public").strip().lower()
+            visibility = "private" if raw_vis == "private" else "public"
+            is_registered = True
+            if visibility == "private":
+                private_count += 1
+            else:
+                public_count += 1
+            factor_name = str(reg.get("name") or (latest.get("factor_name") if latest else "") or fid)
+            version = str(reg.get("version") or "")
+            unit = str(reg.get("unit") or "")
+            warmup_raw = reg.get("warmup_days")
+            warmup_days = int(warmup_raw) if isinstance(warmup_raw, int) and not isinstance(warmup_raw, bool) else None
+            description = str(reg.get("description") or "")
+        else:
+            visibility = "archived"
+            is_registered = False
+            archived_count += 1
+            factor_name = str((latest.get("factor_name") if latest else "") or fid)
+            version = ""
+            unit = ""
+            warmup_days = None
+            description = ""
+
+        source_label = _SOURCE_META[visibility][0]
+
+        if latest is not None:
+            tested = True
+            tested_count += 1
+            raw_verdict = str(latest.get("verdict") or "unrated").strip().lower()
+            verdict = raw_verdict if raw_verdict in _INDEX_VERDICT_BADGE and raw_verdict != "untested" else "unrated"
+            latest_sid = str(latest.get("study_id") or "") or None
+            latest_created_at = str(latest.get("created_at") or "")
+            dir_raw = latest.get("direction")
+            direction = int(dir_raw) if isinstance(dir_raw, (int, float)) and not isinstance(dir_raw, bool) else None
+            test_rank_ic = _opt_float(latest.get("test_rank_ic"))
+            test_icir = _opt_float(latest.get("test_icir"))
+            test_t_nw = _opt_float(latest.get("test_t_nw"))
+            test_mono_5 = _opt_float(latest.get("test_monotonicity_5"))
+            oos_1x_ex = _opt_float(latest.get("oos_1x_excess_ann_pct"))
+            oos_1x_ir = _opt_float(latest.get("oos_1x_ir"))
+            oos_2x_ex = _opt_float(latest.get("oos_2x_excess_ann_pct"))
+            oos_1x_to = _opt_float(latest.get("oos_1x_turnover_pct"))
+            report_filename = (
+                _match_study_report_filename(latest_sid, exact_map, all_html_names)
+                if latest_sid
+                else None
+            )
+            if report_filename is not None:
+                with_report_count += 1
+        else:
+            tested = False
+            untested_count += 1
+            verdict = "untested"
+            latest_sid = None
+            latest_created_at = ""
+            direction = None
+            test_rank_ic = None
+            test_icir = None
+            test_t_nw = None
+            test_mono_5 = None
+            oos_1x_ex = None
+            oos_1x_ir = None
+            oos_2x_ex = None
+            oos_1x_to = None
+            report_filename = None
+
+        verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
+        verdict_short_label = _INDEX_VERDICT_BADGE[verdict][0]
+        verdict_label = _INDEX_VERDICT_LABELS.get(verdict, verdict_short_label)
+
+        rows.append(
+            FactorIndexRow(
+                factor_id=fid,
+                factor_name=factor_name,
+                version=version,
+                visibility=visibility,
+                source_label=source_label,
+                is_registered=is_registered,
+                unit=unit,
+                warmup_days=warmup_days,
+                description=description,
+                tested=tested,
+                study_count=study_cnt,
+                latest_study_id=latest_sid,
+                latest_created_at=latest_created_at,
+                direction=direction,
+                test_rank_ic=test_rank_ic,
+                test_icir=test_icir,
+                test_t_nw=test_t_nw,
+                test_monotonicity_5=test_mono_5,
+                oos_1x_excess_ann_pct=oos_1x_ex,
+                oos_1x_ir=oos_1x_ir,
+                oos_2x_excess_ann_pct=oos_2x_ex,
+                oos_1x_turnover_pct=oos_1x_to,
+                verdict=verdict,
+                verdict_short_label=verdict_short_label,
+                verdict_label=verdict_label,
+                report_filename=report_filename,
+            )
+        )
+
+    def _row_sort_key(row: FactorIndexRow) -> tuple[Any, ...]:
+        v_rank = _INDEX_VERDICT_BADGE.get(row.verdict, ("", "", 4))[2]
+        if row.tested:
+            abs_ic = abs(row.test_rank_ic) if row.test_rank_ic is not None else -1.0
+            return (v_rank, 0, -abs_ic, row.factor_id)
+        src_rank = 0 if row.visibility == "private" else (1 if row.visibility == "public" else 2)
+        return (v_rank, src_rank, 0.0, row.factor_id)
+
+    rows.sort(key=_row_sort_key)
+
+    return FactorIndexView(
+        generated_at=gen_at,
+        rows=tuple(rows),
+        total_factors=len(rows),
+        public_count=public_count,
+        private_count=private_count,
+        archived_count=archived_count,
+        tested_count=tested_count,
+        untested_count=untested_count,
+        with_report_count=with_report_count,
+        total_studies_count=total_studies_count,
+        verdict_counts=verdict_counts,
+    )
+
+
+_INDEX_SCRIPT = """
+(() => {
+  document.documentElement.classList.add('js');
+  const tbl = document.getElementById('factor-index-table');
+  if (!tbl || !tbl.tBodies.length) return;
+  const tbody = tbl.tBodies[0];
+  const rows = Array.from(tbody.querySelectorAll('tr[data-factor-row]'));
+  const emptyRow = document.getElementById('index-empty-row');
+  const qInput = document.getElementById('index-search');
+  const srcSel = document.getElementById('index-source');
+  const verdSel = document.getElementById('index-verdict');
+  const testedSel = document.getElementById('index-tested');
+  const resetBtn = document.getElementById('index-reset');
+  const counter = document.getElementById('index-count');
+  const cards = Array.from(document.querySelectorAll('[data-verdict-card]'));
+
+  const syncCards = () => {
+    const active = verdSel ? verdSel.value : '';
+    for (const c of cards) {
+      c.classList.toggle('active-card', active !== '' && c.dataset.verdictCard === active);
+    }
+  };
+
+  const applyFilter = () => {
+    const q = qInput ? qInput.value.trim().toLocaleLowerCase() : '';
+    const src = srcSel ? srcSel.value : '';
+    const verd = verdSel ? verdSel.value : '';
+    const tst = testedSel ? testedSel.value : '';
+    let shown = 0;
+    for (const tr of rows) {
+      const text = (tr.dataset.search || '').toLocaleLowerCase();
+      const okQ = q === '' || text.includes(q);
+      const okS = src === '' || tr.dataset.source === src;
+      const okV = verd === '' || tr.dataset.verdict === verd;
+      const okT = tst === '' || tr.dataset.tested === tst;
+      const vis = okQ && okS && okV && okT;
+      tr.hidden = !vis;
+      if (vis) shown += 1;
+    }
+    if (emptyRow) emptyRow.hidden = shown > 0;
+    if (counter) counter.textContent = '显示 ' + shown + ' / ' + rows.length + ' 个因子';
+    syncCards();
+  };
+
+  if (qInput) qInput.addEventListener('input', applyFilter);
+  if (srcSel) srcSel.addEventListener('change', applyFilter);
+  if (verdSel) verdSel.addEventListener('change', applyFilter);
+  if (testedSel) testedSel.addEventListener('change', applyFilter);
+  if (resetBtn) {
+    resetBtn.addEventListener('click', () => {
+      if (qInput) qInput.value = '';
+      if (srcSel) srcSel.value = '';
+      if (verdSel) verdSel.value = '';
+      if (testedSel) testedSel.value = '';
+      applyFilter();
+    });
+  }
+  for (const card of cards) {
+    card.addEventListener('click', () => {
+      if (!verdSel) return;
+      const v = card.dataset.verdictCard || '';
+      verdSel.value = verdSel.value === v ? '' : v;
+      applyFilter();
+    });
+  }
+
+  let curKey = '';
+  let curDir = 'desc';
+  const headers = Array.from(tbl.querySelectorAll('th.sortable'));
+  const sortByHeader = (th) => {
+    const key = th.dataset.sortKey || '';
+    const typ = th.dataset.sortType || 'num';
+    const defDir = th.dataset.defaultDir || 'desc';
+    if (!key) return;
+    if (curKey === key) {
+      curDir = curDir === 'desc' ? 'asc' : 'desc';
+    } else {
+      curKey = key;
+      curDir = defDir;
+    }
+    const attr = 'data-sort-' + key;
+    const mult = curDir === 'asc' ? 1 : -1;
+    rows.sort((a, b) => {
+      const va = a.getAttribute(attr) || '';
+      const vb = b.getAttribute(attr) || '';
+      const ea = va === '';
+      const eb = vb === '';
+      if (ea && eb) {
+        return (a.getAttribute('data-sort-factor_id') || '').localeCompare(b.getAttribute('data-sort-factor_id') || '');
+      }
+      if (ea) return 1;
+      if (eb) return -1;
+      let cmp = 0;
+      if (typ === 'num') {
+        const na = Number(va);
+        const nb = Number(vb);
+        if (Number.isNaN(na) && Number.isNaN(nb)) cmp = 0;
+        else if (Number.isNaN(na)) return 1;
+        else if (Number.isNaN(nb)) return -1;
+        else cmp = (na - nb) * mult;
+      } else {
+        cmp = va.localeCompare(vb) * mult;
+      }
+      if (cmp !== 0) return cmp;
+      return (a.getAttribute('data-sort-factor_id') || '').localeCompare(b.getAttribute('data-sort-factor_id') || '');
+    });
+    for (const tr of rows) tbody.appendChild(tr);
+    if (emptyRow) tbody.appendChild(emptyRow);
+    for (const h of headers) {
+      const ind = h.querySelector('.sort-ind');
+      if (h === th) {
+        h.setAttribute('aria-sort', curDir === 'asc' ? 'ascending' : 'descending');
+        if (ind) ind.textContent = curDir === 'asc' ? '↑' : '↓';
+      } else {
+        h.setAttribute('aria-sort', 'none');
+        if (ind) ind.textContent = '↕';
+      }
+    }
+  };
+
+  for (const th of headers) {
+    th.addEventListener('click', () => sortByHeader(th));
+    th.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        sortByHeader(th);
+      }
+    });
+  }
+
+  applyFilter();
+})();
+""".strip()
+
+
+def _fmt_short_dt(raw: str) -> str:
+    if not raw:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(raw)
+        aware = dt.astimezone(SHANGHAI) if dt.tzinfo is not None else dt.replace(tzinfo=SHANGHAI)
+        return aware.strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return raw[:16]
+
+
+def render_factor_index_html(view: FactorIndexView) -> str:
+    """将单因子研究总索引只读视图渲染为离线单文件脱敏 HTML（零外链，内联筛选与表头排序）。"""
+    vc = view.verdict_counts
+    src_breakdown = f"私有 {view.private_count} · 公开 {view.public_count}"
+    if view.archived_count > 0:
+        src_breakdown += f" · 已归档 {view.archived_count}"
+
+    untested_sub = "已注册待研究"
+    if vc.get("unrated", 0) > 0:
+        untested_sub += f"（另含历史未定级 {vc['unrated']}）"
+
+    summary_cards_html = (
+        '<div class="env-grid">'
+        f'<div class="env"><div class="v">{view.total_factors}</div>'
+        f'<div class="k">总因子数（{_esc(src_breakdown)}）</div></div>'
+        f'<div class="env gold"><div class="v">{view.tested_count} <small>/ {view.total_factors}</small></div>'
+        f'<div class="k">已完成单因子回测（共 {view.total_studies_count} 次记录 · 已导报告 {view.with_report_count} 份）</div></div>'
+        f'<div class="env pass" data-verdict-card="pass" title="点击按 pass 筛选"><div class="v">{vc.get("pass", 0)}</div>'
+        '<div class="k">合格留存（pass）</div></div>'
+        f'<div class="env watch" data-verdict-card="watch" title="点击按 watch 筛选"><div class="v">{vc.get("watch", 0)}</div>'
+        '<div class="k">观察待定（watch）</div></div>'
+        f'<div class="env gold" data-verdict-card="filter_only" title="点击按 filter_only 筛选"><div class="v">{vc.get("filter_only", 0)}</div>'
+        '<div class="k">仅作排雷（filter_only）</div></div>'
+        f'<div class="env reject" data-verdict-card="reject" title="点击按 reject 筛选"><div class="v">{vc.get("reject", 0)}</div>'
+        '<div class="k">淘汰（reject）</div></div>'
+        f'<div class="env muted-card" data-verdict-card="untested" title="点击按未测试筛选"><div class="v">{vc.get("untested", 0)}</div>'
+        f'<div class="k">未测试（{_esc(untested_sub)}）</div></div>'
+        '</div>'
+    )
+
+    tr_list: list[str] = []
+    for row in view.rows:
+        src_lbl, src_cls = _SOURCE_META[row.visibility]
+        v_short, v_cls, v_rank = _INDEX_VERDICT_BADGE[row.verdict]
+        ver_unit = " · ".join(
+            part
+            for part in (
+                f"v{row.version}" if row.version else "",
+                row.unit,
+                f"预热{row.warmup_days}日" if row.warmup_days is not None else "",
+            )
+            if part
+        )
+        factor_cell = (
+            f'<td><code>{_esc(row.factor_id)}</code>'
+            f'<div class="sub-note"><b>{_esc(row.factor_name)}</b>'
+            f'{(" · " + _esc(ver_unit)) if ver_unit else ""}</div></td>'
+        )
+        source_cell = f'<td><span class="badge {src_cls}">{_esc(src_lbl)}</span></td>'
+        verdict_cell = (
+            f'<td><span class="badge {v_cls}" title="{_esc(row.verdict_label)}">{_esc(v_short)}</span>'
+            f'<div class="sub-note">{_esc(row.verdict)}</div></td>'
+        )
+        dir_cell = (
+            f'<td class="num"><b>{row.direction:+d}</b></td>'
+            if row.direction is not None
+            else '<td class="num muted">—</td>'
+        )
+        ic_sub = (
+            f'<div class="sub-note">ICIR {_esc(_fmt_num(row.test_icir, 3, signed=True))}</div>'
+            if row.test_icir is not None
+            else ""
+        )
+        ic_cell = f'<td class="num"><b>{_esc(_fmt_num(row.test_rank_ic, 4, signed=True))}</b>{ic_sub}</td>'
+        t_cell = f'<td class="num"><b>{_esc(_fmt_num(row.test_t_nw, 2, signed=True))}</b></td>'
+
+        ex_sub_parts: list[str] = []
+        if row.oos_1x_ir is not None:
+            ex_sub_parts.append(f"IR {_fmt_num(row.oos_1x_ir, 2, signed=True)}")
+        if row.oos_2x_excess_ann_pct is not None:
+            ex_sub_parts.append(f"2x {_fmt_num(row.oos_2x_excess_ann_pct, 1, signed=True, suffix='%')}")
+        ex_sub = f'<div class="sub-note">{_esc(" · ".join(ex_sub_parts))}</div>' if ex_sub_parts else ""
+        ex_cell = f'<td class="num">{_fmt_pct_span(row.oos_1x_excess_ann_pct)}{ex_sub}</td>'
+
+        if row.tested:
+            sid_short = row.latest_study_id or "—"
+            time_cell = (
+                f'<td><span class="small">{_esc(_fmt_short_dt(row.latest_created_at))}</span>'
+                f'<div class="sub-note"><code>{_esc(sid_short)}</code> · 共 {row.study_count} 次</div></td>'
+            )
+        else:
+            time_cell = '<td class="muted">—<div class="sub-note">尚无研究记录</div></td>'
+
+        if row.report_filename is not None:
+            rep_cell = (
+                f'<td><a class="report-link" href="{_esc(row.report_filename)}">查看报告</a>'
+                f'<div class="sub-note"><code>{_esc(row.report_filename)}</code></div></td>'
+            )
+        elif row.tested:
+            rep_cell = '<td><span class="badge b-muted">未导出报告</span></td>'
+        else:
+            rep_cell = '<td class="muted">—</td>'
+
+        search_blob = " ".join(
+            part
+            for part in (
+                row.factor_id,
+                row.factor_name,
+                row.latest_study_id or "",
+                row.verdict,
+                row.verdict_short_label,
+                row.verdict_label,
+                row.source_label,
+                row.visibility,
+                row.description,
+            )
+            if part
+        )
+        sort_abs_ic = f"{abs(row.test_rank_ic):.8f}" if row.test_rank_ic is not None else ""
+        sort_abs_t = f"{abs(row.test_t_nw):.8f}" if row.test_t_nw is not None else ""
+        sort_oos_ex = f"{row.oos_1x_excess_ann_pct:.8f}" if row.oos_1x_excess_ann_pct is not None else ""
+
+        tr_list.append(
+            f'<tr data-factor-row="1" '
+            f'data-search="{_esc(search_blob)}" '
+            f'data-source="{_esc(row.visibility)}" '
+            f'data-verdict="{_esc(row.verdict)}" '
+            f'data-tested="{"tested" if row.tested else "untested"}" '
+            f'data-sort-factor_id="{_esc(row.factor_id)}" '
+            f'data-sort-verdict_rank="{v_rank}" '
+            f'data-sort-abs_ic="{sort_abs_ic}" '
+            f'data-sort-abs_t_nw="{sort_abs_t}" '
+            f'data-sort-oos_excess="{sort_oos_ex}" '
+            f'data-sort-tested_at="{_esc(row.latest_created_at)}" '
+            f'data-sort-study_count="{row.study_count}">'
+            f'{factor_cell}{source_cell}{verdict_cell}{dir_cell}{ic_cell}{t_cell}{ex_cell}{time_cell}{rep_cell}'
+            "</tr>"
+        )
+
+    tr_list.append(
+        '<tr id="index-empty-row" hidden>'
+        '<td colspan="9"><div class="empty">当前筛选条件下无匹配因子，可点击“清空筛选”恢复全部列表。</div></td>'
+        "</tr>"
+    )
+
+    unrated_opt = (
+        '<option value="unrated">历史未定级 (unrated)</option>'
+        if vc.get("unrated", 0) > 0
+        else ""
+    )
+    archived_opt = (
+        '<option value="archived">已归档/未注册</option>'
+        if view.archived_count > 0
+        else ""
+    )
+
+    return (
+        "<!doctype html>\n"
+        '<html lang="zh-CN">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
+        '<meta name="color-scheme" content="light">\n'
+        "<title>单因子研究总索引 · 离线脱敏版</title>\n"
+        f"<style>\n{_CSS}\n</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '<main class="wrap">\n'
+        '<header class="hero v-watch">\n'
+        '  <div class="brand">单因子研究报告体系 '
+        '<span class="pill pill-verdict">总索引 · 自动同步</span> '
+        '<span class="pill pill-safe">离线零外链 · 已脱敏 · 隔离研究区</span></div>\n'
+        "  <h1>单因子研究总索引</h1>\n"
+        f'  <div class="meta">'
+        f'数据来源：标准因子注册表（{_esc(src_breakdown)}） + 标准研究库 <code>factor_studies</code>（共 <b>{view.total_studies_count}</b> 条记录）<br>'
+        f'索引刷新时间：<b>{_esc(_fmt_dt_str(view.generated_at))}</b>　|　'
+        f'已完成研究：<b>{view.tested_count} / {view.total_factors}</b>　|　'
+        f'已关联复盘报告：<b>{view.with_report_count}</b> 份'
+        "</div>\n"
+        "</header>\n"
+        f"{summary_cards_html}\n"
+        '<section id="sec-factor-index">\n'
+        '  <h2><span class="num">1</span>全部因子研究状态与复盘报告总表</h2>\n'
+        '  <p class="lead">按因子聚合展示最新一次七步单因子研究的核心样本外（Test）指标与定性评级；'
+        '已注册但尚未回测的因子明确标注为“未测试”，已从注册表移除的历史研究保留标注为“已归档/未注册”。点击表头可按指标排序。</p>\n'
+        '  <div class="toolbar">\n'
+        '    <label class="filter-lbl" for="index-search">检索</label>\n'
+        '    <input id="index-search" type="search" placeholder="输入 factor_id / 中文名 / study_id">\n'
+        '    <select id="index-source" aria-label="来源筛选">\n'
+        '      <option value="">全部来源</option>\n'
+        '      <option value="private">私有因子</option>\n'
+        '      <option value="public">公开因子</option>\n'
+        f'      {archived_opt}\n'
+        '    </select>\n'
+        '    <select id="index-verdict" aria-label="评级筛选">\n'
+        '      <option value="">全部评级</option>\n'
+        '      <option value="pass">合格留存 (pass)</option>\n'
+        '      <option value="watch">观察待定 (watch)</option>\n'
+        '      <option value="filter_only">仅作排雷 (filter_only)</option>\n'
+        '      <option value="reject">淘汰 (reject)</option>\n'
+        f'      {unrated_opt}\n'
+        '      <option value="untested">未测试 (untested)</option>\n'
+        '    </select>\n'
+        '    <select id="index-tested" aria-label="回测状态筛选">\n'
+        '      <option value="">全部回测状态</option>\n'
+        '      <option value="tested">已回测</option>\n'
+        '      <option value="untested">未测试</option>\n'
+        '    </select>\n'
+        '    <button type="button" class="btn-reset" id="index-reset">清空筛选</button>\n'
+        f'    <span class="count-pill" id="index-count">显示 {view.total_factors} / {view.total_factors} 个因子</span>\n'
+        '  </div>\n'
+        '  <div class="table-wrap">\n'
+        '    <table id="factor-index-table">\n'
+        '      <thead><tr>\n'
+        '        <th class="sortable" tabindex="0" aria-sort="none" data-sort-key="factor_id" data-sort-type="str" data-default-dir="asc">因子 <span class="sort-ind">↕</span></th>\n'
+        '        <th>来源</th>\n'
+        '        <th class="sortable" tabindex="0" aria-sort="none" data-sort-key="verdict_rank" data-sort-type="num" data-default-dir="asc">定性评级 <span class="sort-ind">↕</span></th>\n'
+        '        <th class="num">方向</th>\n'
+        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="abs_ic" data-sort-type="num" data-default-dir="desc" title="点击按 |OOS RankIC| 排序">OOS RankIC (H20) <span class="sort-ind">↕</span></th>\n'
+        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="abs_t_nw" data-sort-type="num" data-default-dir="desc" title="点击按 |Newey-West t_nw| 排序">OOS t_nw <span class="sort-ind">↕</span></th>\n'
+        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="oos_excess" data-sort-type="num" data-default-dir="desc" title="点击按 OOS 1x 年化超额排序">OOS 1x 年化超额 <span class="sort-ind">↕</span></th>\n'
+        '        <th class="sortable" tabindex="0" aria-sort="none" data-sort-key="tested_at" data-sort-type="str" data-default-dir="desc" title="点击按最新研究时间排序">最新研究 / 次数 <span class="sort-ind">↕</span></th>\n'
+        '        <th>复盘报告</th>\n'
+        '      </tr></thead>\n'
+        f'      <tbody>{"".join(tr_list)}</tbody>\n'
+        '    </table>\n'
+        '  </div>\n'
+        "</section>\n"
+        "<footer>"
+        "本索引页为纯单文件离线 HTML（零外链），严格只读标准因子注册表与隔离研究库自动生成；"
+        "不联网拉取行情、不重算因子、不包含本机绝对路径/凭据密钥与账本绝对金额。<br>"
+        f"索引文件 <code>{DEFAULT_FACTOR_INDEX_FILENAME}</code> · 刷新时间 {_esc(_fmt_dt_str(view.generated_at))}"
+        "</footer>\n"
+        "</main>\n"
+        f"<script>\n{_INDEX_SCRIPT}\n</script>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+
+def export_factor_index(
+    settings: Settings,
+    *,
+    registered_factors: Sequence[Mapping[str, Any]] | None = None,
+    studies: Sequence[Mapping[str, Any]] | None = None,
+    output_path: str | Path | None = None,
+    now: datetime | None = None,
+) -> ExportedFactorIndex:
+    """聚合标准因子注册表与已落盘研究库，脱敏自检并原子重写 `data/research/reports/index.html`。"""
+    default_rep_dir = _default_factor_reports_dir(settings)
+    if output_path is not None:
+        dest = Path(output_path).expanduser().resolve()
+        if _paths_overlap(dest, SOURCE_ROOT):
+            raise ReportError(f"隔离红线拦截：严禁将因子总索引写入源码仓库: {dest.name}")
+    else:
+        dest = default_rep_dir / DEFAULT_FACTOR_INDEX_FILENAME
+
+    eff_factors = registered_factors
+    eff_studies = studies
+    if eff_factors is None or eff_studies is None:
+        if _FACTOR_INDEX_DATA_PROVIDER is None:
+            raise ReportError(
+                "未提供因子或研究列表且未注册索引数据提供者，请传入 registered_factors/studies 或先导入 research 模块"
+            )
+        prov_factors, prov_studies = _FACTOR_INDEX_DATA_PROVIDER(settings)
+        if eff_factors is None:
+            eff_factors = prov_factors
+        if eff_studies is None:
+            eff_studies = prov_studies
+
+    ctx = build_sanitize_context(settings, include_account_amounts=False)
+    view = build_factor_index_view(
+        eff_factors,
+        eff_studies,
+        default_rep_dir,
+        ctx=ctx,
+        now=now,
+    )
+    html_text = render_factor_index_html(view)
+    html_leaks = find_leaks(html_text, ctx)
+    if html_leaks:
+        raise ReportError("因子总索引脱敏自检未通过，已中止导出: " + "；".join(html_leaks))
+
+    _atomic_write_text(dest, html_text)
+    return ExportedFactorIndex(
+        html_path=dest,
+        html_filename=dest.name,
+        generated_at=view.generated_at,
+        total_factors=view.total_factors,
+        public_count=view.public_count,
+        private_count=view.private_count,
+        archived_count=view.archived_count,
+        tested_count=view.tested_count,
+        untested_count=view.untested_count,
+        with_report_count=view.with_report_count,
+        total_studies_count=view.total_studies_count,
+        verdict_counts=dict(view.verdict_counts),
+        view=view,
+        leaks=(),
+    )
+
+
 def export_factor_report(
     settings: Settings,
     payload: Mapping[str, Any],
@@ -1935,8 +2790,11 @@ def export_factor_report(
     output_path: str | Path | None = None,
     overwrite: bool = False,
     now: datetime | None = None,
+    refresh_index: bool = True,
+    index_registered_factors: Sequence[Mapping[str, Any]] | None = None,
+    index_studies: Sequence[Mapping[str, Any]] | None = None,
 ) -> ExportedFactorReport:
-    """渲染、执行强制零泄漏自检并原子落盘单因子研究复盘 HTML 报告。"""
+    """渲染、执行强制零泄漏自检并原子落盘单因子研究复盘 HTML 报告，默认自动刷新总索引 `index.html`。"""
     if source_kind not in ("study", "experiment"):
         raise ReportError(f"source_kind 必须为 'study' 或 'experiment': {source_kind!r}")
 
@@ -1962,8 +2820,20 @@ def export_factor_report(
         output_path=output_path,
         overwrite=overwrite,
     )
+    will_refresh_index = bool(
+        refresh_index
+        and (
+            index_registered_factors is not None
+            or index_studies is not None
+            or _FACTOR_INDEX_DATA_PROVIDER is not None
+        )
+    )
     html_text = render_factor_report_html(view)
-    chat_summary = render_factor_chat_summary(view, report_filename=dest.name)
+    chat_summary = render_factor_chat_summary(
+        view,
+        report_filename=dest.name,
+        index_filename=DEFAULT_FACTOR_INDEX_FILENAME if will_refresh_index else None,
+    )
 
     html_leaks = find_leaks(html_text, ctx)
     summary_leaks = find_leaks(chat_summary, ctx)
@@ -1972,6 +2842,17 @@ def export_factor_report(
         raise ReportError("单因子复盘报告脱敏自检未通过，已中止导出: " + "；".join(all_leaks))
 
     _atomic_write_text(dest, html_text)
+
+    index_exported: ExportedFactorIndex | None = None
+    if will_refresh_index:
+        # 无论 output_path 是否在外部路径，总索引始终只刷新默认 data/research/reports/index.html，不污染外部目录
+        index_exported = export_factor_index(
+            settings,
+            registered_factors=index_registered_factors,
+            studies=index_studies,
+            now=now,
+        )
+
     return ExportedFactorReport(
         report_id=view.report_id,
         source_kind=view.source_kind,
@@ -1983,4 +2864,6 @@ def export_factor_report(
         chat_summary=chat_summary,
         view=view,
         leaks=(),
+        index_html_path=index_exported.html_path if index_exported is not None else None,
+        index_html_filename=index_exported.html_filename if index_exported is not None else None,
     )
