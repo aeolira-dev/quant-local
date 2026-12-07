@@ -1246,5 +1246,415 @@ class TestFactorIndexPage(unittest.TestCase):
             self.assertEqual(rc, 0)
 
 
+class _VisibleTextExtractor(HTMLParser):
+    """提取正文可见文本（排除 style/script 与默认折叠的原始档案附录 sec-appendix）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_stack: list[str] = []
+        self._appendix_depth = 0
+        self.chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        if tag in ("style", "script"):
+            self._skip_stack.append(tag)
+        if tag == "details" and attr_map.get("id") == "sec-appendix":
+            self._appendix_depth = 1
+        elif self._appendix_depth > 0:
+            self._appendix_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._skip_stack and self._skip_stack[-1] == tag:
+            self._skip_stack.pop()
+        if self._appendix_depth > 0:
+            self._appendix_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_stack and self._appendix_depth == 0:
+            s = " ".join(data.split())
+            if s:
+                self.chunks.append(s)
+
+
+def _extract_visible_text(html_text: str) -> str:
+    parser = _VisibleTextExtractor()
+    parser.feed(html_text)
+    return "\n".join(parser.chunks)
+
+
+class TestFactorReportReadabilityUpgrade(unittest.TestCase):
+    """核验单因子复盘报告与总索引页可读性改造的全部 P0/P1 验收点与存量重导兼容性。"""
+
+    def test_reject_reason_labels_cover_rust_bridge_and_render_chinese_only(self) -> None:
+        from backtest.rust_bridge import REJECT_REASON_MAP
+        from report.factor_report import REJECT_REASON_LABELS
+
+        missing = set(REJECT_REASON_MAP.keys()) - set(REJECT_REASON_LABELS.keys())
+        self.assertEqual(missing, set(), msg=f"REJECT_REASON_LABELS 缺少 rust_bridge 键: {missing}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_rej_ws"
+            init_workspace(root)
+            settings = load_settings(root)
+            payload = TestFactorIndexPage._make_study_payload(
+                "study_20261207_150000_000001",
+                "turnover_mean_20d",
+                "20日平均换手率",
+                verdict="pass",
+                direction=-1,
+            )
+            payload["backtests"][0]["rejected_by_reason"] = {
+                "SUSPENDED_OR_NO_PRICE": 18,
+                "LIMIT_UP_NO_BUY": 9,
+                "LIMIT_DOWN_NO_SELL": 4,
+                "ABOVE_MAX_PRICE": 2,
+                "NO_POSITION": 1,
+            }
+            exp = export_factor_report(settings, payload, refresh_index=False)
+            vis = _extract_visible_text(exp.html_path.read_text(encoding="utf-8"))
+            self.assertIn("标的停牌、零成交量或缺少有效价格，不可成交", vis)
+            self.assertIn("触及涨停价，涨停无法买入", vis)
+            self.assertIn("触及跌停价，跌停无法卖出", vis)
+            self.assertIn("成交参考价高于最高可接受限价", vis)
+            self.assertIn("无该标的持仓", vis)
+            for raw_code in ("SUSPENDED_OR_NO_PRICE", "LIMIT_UP_NO_BUY", "LIMIT_DOWN_NO_SELL", "ABOVE_MAX_PRICE", "NO_POSITION"):
+                self.assertNotIn(raw_code, vis, msg=f"正文可见区不应裸露拒单英文码: {raw_code}")
+
+    def test_chart_y_floor_prevents_negative_nav_ticks_and_custom_bar_legend(self) -> None:
+        import re
+
+        tick_pat = r'text-anchor="end"[^>]*>([+-]?\d+\.\d+)</text>'
+        svg_unbounded = render_line_chart_svg(
+            [{"label": "Q1（做多顶组）", "points": [("2020-01-02", 1.0), ("2026-11-27", 14.8)]}],
+            y_format="{:.2f}",
+            ref_line=1.0,
+        )
+        unbounded_ticks = [float(m) for m in re.findall(tick_pat, svg_unbounded)]
+        self.assertTrue(unbounded_ticks)
+        self.assertLess(min(unbounded_ticks), 0.0)
+
+        svg_nav = render_line_chart_svg(
+            [{"label": "Q1（做多顶组）", "points": [("2020-01-02", 1.0), ("2026-11-27", 14.8)]}],
+            y_format="{:.2f}",
+            ref_line=1.0,
+            y_floor=0.0,
+        )
+        ticks = [float(m) for m in re.findall(tick_pat, svg_nav)]
+        self.assertTrue(ticks)
+        self.assertGreaterEqual(min(ticks), 0.0, msg=f"净值图 Y 轴出现负数刻度: {ticks}")
+
+        svg_bar = render_bar_chart_svg(
+            ["2021", "2022", "2023"],
+            [{"label": "分年同向 RankIC", "values": [0.09, -0.02, 0.11], "pos_color": "#e11d48", "neg_color": "#16a34a"}],
+            pos_label="同向有效",
+            neg_label="当年反转",
+        )
+        self.assertIn("同向有效", svg_bar)
+        self.assertIn("当年反转", svg_bar)
+        self.assertNotIn(">正向<", svg_bar)
+        self.assertNotIn(">负向<", svg_bar)
+
+    def test_p0_p1_readability_kpi_gates_legacy_normalization_and_chinese_names(self) -> None:
+        import re
+
+        # 1) 直接核验 _evaluate_study_gates 失败分支无 16 位浮点尾数且 p<0.0001 不显示为 0
+        q5 = QuantileGroupResult(
+            split_name="test",
+            horizon=20,
+            n_groups=5,
+            days=600,
+            direction=-1,
+            group_mean_returns_pct=(0.2, 0.1, 0.0, -0.1, -0.2),
+            group_excess_ew_pct=(0.1, 0.0, -0.1, -0.2, -0.3),
+            group_beat_ew_rates=(0.55, 0.5, 0.45, 0.4, 0.35),
+            monotonicity=-0.4,
+            directional_monotonicity=0.4,
+            long_short_spread_pct=-0.4,
+            directional_spread_pct=0.4,
+        )
+        bt_helper = TestVerdictGateBranches()
+        dec_fail = {
+            "train": bt_helper._make_decay(-0.05, -0.45, -5.0, 0.0),
+            "test": bt_helper._make_decay(-0.018112, -0.151234, -1.12345, 0.17280405000000003),
+        }
+        checks_fail, _, _, summary_fail, _, _, _ = _evaluate_study_gates(
+            factor_id="fail_demo",
+            dir_h=20,
+            direction=-1,
+            clean_cov={"train": 0.95, "valid": 0.94, "test": 0.93},
+            ic_decay_map=dec_fail,
+            yearly_ic_map={20: [{"year": "2024", "days": 240, "rank_ic_mean": -0.018, "icir": -0.15, "win_rate": 0.52}]},
+            quantiles_5={"test": {20: q5}},
+            long_short_attr={"test": {"q5": {"long_group": "Q1", "short_group": "Q5", "long_excess_ew_pct": -0.12345, "short_excess_ew_pct": -0.2, "long_contribution_share": 0.2}}},
+            correlations={"max_abs_corr_with_anchors": 0.42, "most_correlated_anchor": "amount_mean_20d", "factor_names": {"amount_mean_20d": "20日均成交额"}},
+            backtests=(bt_helper._make_bt(1.0, -3.1444, -0.2512), bt_helper._make_bt(2.0, -5.2345, -0.4123)),
+            gate=StudyGateConfig(),
+            n_trials=4,
+            has_delisted_stocks=True,
+            warnings=(),
+            run_backtest=True,
+            ran_neighbor_backtest=False,
+            ran_random_baseline=False,
+            ran_orth=False,
+        )
+        all_reasons = "\n".join(str(c["reason"]) for c in checks_fail) + "\n" + summary_fail
+        self.assertNotIn("0.6912162", all_reasons)
+        self.assertNotIn("0.018112", all_reasons)
+        self.assertNotIn("-3.1444%", all_reasons)
+        self.assertIn("0.6912", all_reasons)
+        self.assertIn("0.0181", all_reasons)
+        self.assertIn("-3.14%", all_reasons)
+        self.assertIn("核心必过项", summary_fail)
+
+        # 2) 完整负向 pass 报告 + 历史旧字段重导规范化
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_read_ws"
+            init_workspace(root)
+            settings = load_settings(root)
+            TestFactorIndexPage._write_private_factor(
+                root / "factors",
+                "priv_corr_alpha",
+                "私有量价动能因子",
+                "用于核验图 7 与文字自动映射私有因子中文名",
+            )
+
+            p_pass = TestFactorIndexPage._make_study_payload(
+                "study_20261207_134559_704200",
+                "turnover_mean_20d",
+                "20日平均换手率",
+                verdict="pass",
+                direction=-1,
+                test_ic=-0.1119,
+                test_icir=-0.890,
+                test_t_nw=-6.71,
+                oos_1x_excess=9.1636,
+                oos_1x_ir=0.661,
+                oos_2x_excess=6.68,
+            )
+            p_pass["split"]["test"]["start_date"] = "2024-01-30"
+            p_pass["backtests"][0]["start_date"] = "2024-01-02"
+            p_pass["backtests"][0]["mean_max_industry_count"] = 16.95
+            p_pass["backtests"][0]["max_industry_count"] = 37
+            p_pass["backtests"][0]["mean_top1_industry_pct"] = 33.9
+            p_pass["backtests"][0]["nav_curve"] = [
+                {"d": "2024-01-02", "nav": 1.0, "bench": 1.0, "excess": 1.0},
+                {"d": "2026-11-27", "nav": 12.5, "bench": 2.2, "excess": 5.6},
+            ]
+            p_pass["backtests"][1]["start_date"] = "2024-01-02"
+            p_pass["backtests"][1]["information_ratio"] = 0.496
+            p_pass["adjusted_p_value"] = 0.0
+            p_pass["long_short_attribution"] = {
+                "test": {"q5": {"long_group": "Q1", "short_group": "Q5", "long_excess_ew_pct": 1.52, "short_excess_ew_pct": -1.28, "long_contribution_share": 0.54}}
+            }
+            p_pass["quantile_nav_series"] = {
+                "method": "daily_h1_next_open_compounded",
+                "points": [
+                    {"d": "2020-01-02", "Q1": 1.0, "Q2": 1.0, "Q3": 1.0, "Q4": 1.0, "Q5": 1.0, "ew": 1.0},
+                    {"d": "2026-11-27", "Q1": 15.2, "Q2": 7.0, "Q3": 3.5, "Q4": 1.5, "Q5": 0.4, "ew": 3.8},
+                ],
+            }
+            p_pass["quantiles_10"] = {
+                "test": {
+                    "20": {
+                        "split_name": "test",
+                        "horizon": 20,
+                        "n_groups": 10,
+                        "days": 650,
+                        "direction": -1,
+                        "group_mean_returns_pct": [2.0, 1.5, 1.0, 0.6, 0.2, -0.1, -0.4, -0.7, -1.0, -1.4],
+                        "group_excess_ew_pct": [1.8, 1.2, 0.7, 0.3, 0.0, -0.2, -0.5, -0.8, -1.1, -1.5],
+                        "directional_monotonicity": 1.0,
+                    }
+                }
+            }
+            p_pass["correlations"] = {
+                "anchor_corrs": {"amount_mean_20d": 0.42, "priv_corr_alpha": -0.18},
+                "style_corrs": {"ret_20d": 0.31},
+                "max_abs_corr_with_anchors": 0.42,
+                "most_correlated_anchor": "amount_mean_20d",
+                "max_abs_corr_with_styles": 0.31,
+                "most_correlated_style": "ret_20d",
+            }
+            p_pass["gate_checks"] = [
+                {"name": "coverage_train", "passed": True, "required": True, "actual": 0.9513, "threshold": 0.6, "reason": "Train 覆盖率 95.1% >= 60.0%"},
+                {"name": "train_test_sign_match", "passed": True, "required": True, "actual": "train=-0.1180, test=-0.1119", "threshold": "same_sign", "reason": "Test H20 RankIC=-0.1119 与 Train 一致"},
+                {"name": "multiple_testing_t_nw", "passed": True, "required": True, "actual": 6.71, "threshold": 2.5, "reason": "Test |t_nw|=6.71 >= 2.50（n_trials=4, p_adj=0.0000）"},
+                {"name": "yearly_direction_consistency", "passed": True, "required": True, "actual": 0.75, "threshold": 0.5, "reason": "Full 4 个自然年方向一致率 75.0% >= 50.0%"},
+                {"name": "anchor_correlation_cap", "passed": True, "required": True, "actual": 0.42, "threshold": 0.7, "reason": "样本内与主因子池最大 |相关|=0.420 (amount_mean_20d) <= 0.700"},
+                {"name": "oos_1x_excess_ann", "passed": True, "required": True, "actual": 9.1636, "threshold": "> +0.0%", "reason": "OOS 1x 年化超额 +9.16% > 0%"},
+                {"name": "oos_1x_ir", "passed": True, "required": False, "actual": 0.661, "threshold": 0.3, "reason": "OOS 1x IR=+0.661（参考项）"},
+            ]
+            p_pass["verdict_summary"] = "旧模板文案：通过全部 6 项"
+            p_pass["limitations"] = [
+                "未附跑多档组合参数邻域回测（compare_backtest_specs 未启用），可通过 compare_study_ids 做同族横向对比。",
+                "未开启随机选股对照基线（run_random_baseline=True 可开启）。",
+                "未开启相对主因子池的顺序正交化检验（orth_against_anchors=True 可开启）。",
+            ]
+
+            exp_pass = export_factor_report(settings, p_pass, refresh_index=False)
+            html_pass = exp_pass.html_path.read_text(encoding="utf-8")
+            vis_pass = _extract_visible_text(html_pass)
+
+            # 闸门计数前后统一
+            self.assertGreaterEqual(vis_pass.count("核心必过项"), 2)
+            self.assertIn("6/6", vis_pass)
+            self.assertIn("另含", vis_pass)
+            self.assertIn("参考项", vis_pass)
+            # KPI 对称与清晰口径
+            self.assertNotIn("/ IR", vis_pass)
+            self.assertIn("超额信息比率 +0.661", vis_pass)
+            self.assertIn("超额信息比率 +0.496", vis_pass)
+            self.assertIn("t = -6.71", vis_pass)
+            self.assertIn("|t| ≥ 2.50 通过", vis_pass)
+            self.assertIn("< 0.0001", vis_pass)
+            self.assertIn("样本内与主因子池最大 |相关|", vis_pass)
+            # 行业集中度清晰排版
+            self.assertIn("日均 16.95 只（占 33.9%）｜峰值 37 只", vis_pass)
+            # 第 5 章分组表头与口径区别 + 第 6 章隔离带说明
+            self.assertIn("Q1 最低（做多顶组）", vis_pass)
+            self.assertIn("Q5 最高（做空底组）", vis_pass)
+            self.assertIn("相对初池等权的超额收益", vis_pass)
+            self.assertIn("隔离带缓冲期", vis_pass)
+            # 图 3 / 图 5 图例与图 7 公开+私有因子中文名
+            self.assertIn("同向有效", html_pass)
+            self.assertIn("当年反转", html_pass)
+            self.assertIn("跑赢初池", html_pass)
+            self.assertIn("跑输初池", html_pass)
+            self.assertIn("20日均成交额（amount_mean_20d）", vis_pass)
+            self.assertIn("私有量价动能因子（priv_corr_alpha）", vis_pass)
+            # 第 8 章全中文、去代码参数名、去 same_sign、术语悬浮提示与速查表
+            self.assertIn("方向一致", vis_pass)
+            self.assertIn("95.1%", vis_pass)
+            self.assertIn("≥ 60.0%", vis_pass)
+            self.assertIn('<abbr class="term"', html_pass)
+            self.assertIn("指标口径速查", vis_pass)
+            for forbidden in ("same_sign", "(Limitations)", "compare_backtest_specs", "run_random_baseline", "orth_against_anchors", "Test(OOS)", "n_trials="):
+                self.assertNotIn(forbidden, vis_pass, msg=f"正文可见区残留代码黑话: {forbidden}")
+            # 图 4 / 6A / 6B 净值图 Y 轴零负刻度
+            nav_svg_checked = 0
+            for svg in re.findall(r"<svg.*?</svg>", html_pass, flags=re.S):
+                if "净值" in svg:
+                    nav_svg_checked += 1
+                    ticks_nav = [float(m) for m in re.findall(r'text-anchor="end"[^>]*>([+-]?\d+\.\d+)</text>', svg)]
+                    self.assertTrue(ticks_nav)
+                    self.assertGreaterEqual(min(ticks_nav), 0.0, msg=f"净值 SVG 出现负刻度: {ticks_nav}")
+            self.assertGreaterEqual(nav_svg_checked, 3)
+
+            # 3) 无主因子池（仅基础风格池）+ 历史未格式化失败文案重导验证
+            p_style_only = TestFactorIndexPage._make_study_payload(
+                "study_20261207_142405_148600",
+                "ret_20d",
+                "20日收益率",
+                verdict="reject",
+                direction=-1,
+                test_ic=-0.018112,
+                test_t_nw=-1.12,
+                oos_1x_excess=-3.1444,
+            )
+            p_style_only["correlations"] = {
+                "anchor_corrs": {},
+                "style_corrs": {"volatility_20d": 0.48},
+                "max_abs_corr_with_styles": 0.48,
+                "most_correlated_style": "volatility_20d",
+            }
+            p_style_only["gate_checks"] = [
+                {"name": "multiple_testing_t_nw", "passed": False, "required": True, "actual": 1.12, "threshold": 2.5, "reason": "Test |t_nw|=1.12 < 2.50（n_trials=4, p_adj=0.6912162000000001）"},
+                {"name": "oos_1x_excess_ann", "passed": False, "required": True, "actual": -3.1444, "threshold": "> +0.0%", "reason": "OOS 1x 年化超额 -3.1444% <= 0"},
+            ]
+            exp_style = export_factor_report(settings, p_style_only, refresh_index=False)
+            vis_style = _extract_visible_text(exp_style.html_path.read_text(encoding="utf-8"))
+            self.assertIn("样本内与基础风格池最大 |相关|", vis_style)
+            self.assertIn("20日收益波动率（volatility_20d）", vis_style)
+            self.assertNotIn("0.6912162", vis_style)
+            self.assertIn("0.6912", vis_style)
+            self.assertNotIn("-3.1444%", vis_style)
+            self.assertIn("-3.14%", vis_style)
+
+    def test_index_symmetric_1x_2x_sqlite_migration_and_batch_overwrite_reexport(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_mig_ws"
+            init_workspace(root)
+            settings = load_settings(root)
+
+            payload = TestFactorIndexPage._make_study_payload(
+                "study_20261207_134559_704200",
+                "turnover_mean_20d",
+                "20日平均换手率",
+                verdict="pass",
+                direction=-1,
+                test_ic=-0.1119,
+                test_icir=-0.890,
+                test_t_nw=-6.71,
+                oos_1x_excess=9.16,
+                oos_1x_ir=0.661,
+                oos_2x_excess=6.68,
+            )
+            payload["backtests"][1]["information_ratio"] = 0.496
+            save_factor_study_record(settings, payload)
+
+            # 模拟历史旧表结构（移除 oos_2x_ir 列，验证无损 ALTER TABLE 迁移 + 只读回读 JSON 补全）
+            db_path = root / "data" / "research" / "experiments.sqlite"
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("ALTER TABLE factor_studies DROP COLUMN oos_2x_ir")
+                conn.commit()
+            rows = list_factor_studies(settings)
+            self.assertEqual(len(rows), 1)
+            self.assertAlmostEqual(float(rows[0]["oos_2x_ir"]), 0.496, places=4)
+            with sqlite3.connect(db_path) as conn:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(factor_studies)").fetchall()}
+            self.assertIn("oos_2x_ir", cols)
+
+            # 模拟历史旧版 _r2.html（无返回索引导航条），验证 backfill_missing + overwrite 原位刷新且不递增 _r3.html
+            rep_dir = root / "data" / "research" / "reports"
+            rep_dir.mkdir(parents=True, exist_ok=True)
+            r2_file = rep_dir / "study_20261207_134559_704200_r2.html"
+            r2_file.write_text("<html><body>OLD_TEMPLATE_NO_NAV</body></html>", encoding="utf-8")
+
+            res = execute_research_factor_report(
+                settings,
+                rebuild_index=True,
+                backfill_missing=True,
+                overwrite=True,
+            )
+            self.assertEqual(res["backfilled_count"], 1)
+            self.assertFalse((rep_dir / "study_20261207_134559_704200_r3.html").exists())
+            refreshed_r2 = r2_file.read_text(encoding="utf-8")
+            self.assertNotIn("OLD_TEMPLATE_NO_NAV", refreshed_r2)
+            self.assertIn('<a href="index.html">← 返回因子总索引</a>', refreshed_r2)
+
+            # 核验总索引页 1x/2x 双列对称、零英文评级后缀与新检索占位文案
+            idx_html = (rep_dir / "index.html").read_text(encoding="utf-8")
+            idx_vis = _extract_visible_text(idx_html)
+            self.assertIn('href="study_20261207_134559_704200_r2.html"', idx_html)
+            self.assertIn('data-sort-key="oos_excess"', idx_html)
+            self.assertIn('data-sort-key="oos_2x_excess"', idx_html)
+            self.assertIn("超额信息比率 +0.661", idx_vis)
+            self.assertIn("超额信息比率 +0.496", idx_vis)
+            self.assertIn("+9.16%", idx_vis)
+            self.assertIn("+6.68%", idx_vis)
+            self.assertIn('placeholder="输入因子代码、中文名或档案号"', idx_html)
+            for eng_suffix in ("(pass)", "(watch)", "(filter_only)", "(reject)", "(untested)", "(unrated)"):
+                self.assertNotIn(eng_suffix, idx_vis, msg=f"总索引页不应保留冗余英文后缀: {eng_suffix}")
+
+            # 核验 CLI 批量原位重导入口
+            rc = cli_main(
+                [
+                    "--root",
+                    str(root),
+                    "research",
+                    "factor-report",
+                    "--rebuild-index",
+                    "--backfill-missing",
+                    "--overwrite",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
+

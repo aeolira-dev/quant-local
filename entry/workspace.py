@@ -2265,7 +2265,7 @@ def _backfill_missing_factor_reports(
     now: datetime | None = None,
     skip_study_ids: Iterable[str] = (),
 ) -> list[str]:
-    """为研究库中已有 JSON 但尚无对应 HTML 的历史单因子研究批量零重算补导离线报告。"""
+    """为研究库中历史单因子研究批量零重算补导离线报告（overwrite=True 时原地重导存量报告）。"""
     rep_dir = research_reports_dir(settings)
     existing_map = scan_factor_report_files(rep_dir)
     all_html_names = (
@@ -2279,10 +2279,19 @@ def _backfill_missing_factor_reports(
         st_id = str(item.get("study_id") or "").strip()
         if not st_id or st_id in skip_set:
             continue
-        if st_id in existing_map or any(fn.startswith(f"{st_id}_") for fn in all_html_names):
+        matched_existing = existing_map.get(st_id)
+        if matched_existing is None:
+            for fn in sorted(all_html_names, reverse=True):
+                if fn.startswith(f"{st_id}_"):
+                    matched_existing = fn
+                    break
+        if matched_existing is not None and not overwrite:
             continue
         st_payload = load_factor_study(settings, st_id)
-        st_dest = allocate_research_report_path(settings, st_id, overwrite=overwrite)
+        if overwrite and matched_existing is not None:
+            st_dest = assert_isolated_research_path(settings, rep_dir / matched_existing)
+        else:
+            st_dest = allocate_research_report_path(settings, st_id, overwrite=overwrite)
         exported = export_factor_report(
             settings,
             st_payload,
@@ -2293,7 +2302,8 @@ def _backfill_missing_factor_reports(
             refresh_index=False,
         )
         existing_map[st_id] = exported.html_filename
-        all_html_names.append(exported.html_filename)
+        if exported.html_filename not in all_html_names:
+            all_html_names.append(exported.html_filename)
         backfilled.append(st_id)
     return backfilled
 
@@ -2319,7 +2329,7 @@ def execute_research_factor_report(
     if sum(1 for x in (sid, eid) if x is not None) > 1:
         raise EntryError("study_id 与 experiment_id 不能同时指定，请二选一")
 
-    # 无目标 ID 时：一键重刷总索引页（可选先为缺失 HTML 的历史 study_id 批量补导报告）
+    # 无目标 ID 时：一键重刷总索引页（可选先为缺失 HTML 的历史 study_id 批量补导或 overwrite=True 批量重导）
     if sid is None and eid is None and fid is None:
         if compare_study_ids:
             raise EntryError("指定 compare_study_ids 时必须提供 study_id、experiment_id 或 factor_id 之一")
@@ -2345,11 +2355,12 @@ def execute_research_factor_report(
             f"【单因子研究总索引已刷新】共 {idx.total_factors} 个因子（私有 {idx.private_count} / 公开 {idx.public_count}"
             + (f" / 已归档 {idx.archived_count}" if idx.archived_count else "")
             + f"），已完成回测 {idx.tested_count} 个，已关联报告 {idx.with_report_count} 份。",
-            f"- 评级分布：pass={vc.get('pass', 0)} | watch={vc.get('watch', 0)} | filter_only={vc.get('filter_only', 0)} | reject={vc.get('reject', 0)} | 未测试={vc.get('untested', 0)}"
-            + (f" | 历史未定级={vc.get('unrated', 0)}" if vc.get("unrated", 0) else ""),
+            f"- 评级分布：合格留存 {vc.get('pass', 0)} | 观察待定 {vc.get('watch', 0)} | 仅作排雷 {vc.get('filter_only', 0)} | 淘汰 {vc.get('reject', 0)} | 未测试 {vc.get('untested', 0)}"
+            + (f" | 历史未定级 {vc.get('unrated', 0)}" if vc.get("unrated", 0) else ""),
         ]
         if backfilled_ids:
-            summary_lines.append(f"- 已补导缺失单因子报告：{len(backfilled_ids)} 份")
+            action_lbl = "已重导/补导单因子报告" if overwrite else "已补导缺失单因子报告"
+            summary_lines.append(f"- {action_lbl}：{len(backfilled_ids)} 份")
         summary_lines.append(f"- 离线总索引页：data/research/reports/{idx.html_filename}")
         return {
             "mode": "index_only",

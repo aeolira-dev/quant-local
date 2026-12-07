@@ -44,6 +44,7 @@ def render_line_chart_svg(
     y_format: str = "{:.3f}",
     ref_line: float | None = None,
     ref_label: str | None = None,
+    y_floor: float | None = None,
     regions: Sequence[dict[str, Any]] = (),
     empty_message: str = "暂无可绘制的时序数据。",
 ) -> str:
@@ -88,7 +89,8 @@ def render_line_chart_svg(
     all_ys = [y for s in valid_series for _, y in s["points"]]
     if ref_line is not None and _is_finite(ref_line):
         all_ys.append(float(ref_line))
-    y_min = min(all_ys)
+    raw_y_min = min(all_ys)
+    y_min = raw_y_min
     y_max = max(all_ys)
     if abs(y_max - y_min) < 1e-9:
         pad = max(0.05, abs(y_max) * 0.1)
@@ -98,6 +100,12 @@ def render_line_chart_svg(
         pad = (y_max - y_min) * 0.12
         y_min -= pad
         y_max += pad
+    if y_floor is not None and _is_finite(y_floor):
+        floor_v = float(y_floor)
+        if raw_y_min >= floor_v:
+            y_min = max(floor_v, y_min)
+            if y_max <= y_min + 1e-9:
+                y_max = y_min + max(0.1, abs(y_min) * 0.1)
 
     pad_left = 68
     pad_right = 24
@@ -241,6 +249,28 @@ def render_line_chart_svg(
     return "".join(parts)
 
 
+def _estimate_text_px(text: str, *, font_size: float = 11.5) -> float:
+    total = 0.0
+    for ch in text:
+        total += font_size * (1.02 if ord(ch) > 127 else 0.58)
+    return total
+
+
+def _fit_label_px(text: str, max_px: float, *, font_size: float = 11.5) -> str:
+    if _estimate_text_px(text, font_size=font_size) <= max_px:
+        return text
+    out: list[str] = []
+    acc = 0.0
+    ell_px = font_size * 0.9
+    for ch in text:
+        w = font_size * (1.02 if ord(ch) > 127 else 0.58)
+        if acc + w + ell_px > max_px:
+            break
+        out.append(ch)
+        acc += w
+    return "".join(out) + "…"
+
+
 def render_bar_chart_svg(
     categories: Sequence[str],
     series_list: Sequence[dict[str, Any]],
@@ -250,13 +280,15 @@ def render_bar_chart_svg(
     title: str = "柱状图",
     y_format: str = "{:+.3f}",
     value_labels: bool = True,
+    pos_label: str = "正向",
+    neg_label: str = "负向",
     empty_message: str = "暂无可绘制的柱状图数据。",
 ) -> str:
     """绘制支持正负双色或分组并排的纯内联 SVG 垂直柱状图。
 
     `series_list` 每项结构：
       {"label": str, "values": [float | None, ...], "color"?: str,
-       "pos_color"?: str, "neg_color"?: str}
+       "pos_color"?: str, "neg_color"?: str, "pos_label"?: str, "neg_label"?: str}
     """
     cats = [str(c) for c in categories]
     if not cats or not series_list:
@@ -283,6 +315,8 @@ def render_bar_chart_svg(
                     "color": s.get("color") or PALETTE[idx % len(PALETTE)],
                     "pos_color": s.get("pos_color"),
                     "neg_color": s.get("neg_color"),
+                    "pos_label": s.get("pos_label"),
+                    "neg_label": s.get("neg_label"),
                 }
             )
 
@@ -323,9 +357,11 @@ def render_bar_chart_svg(
     else:
         s0 = clean_series[0]
         if s0.get("pos_color") and s0.get("neg_color"):
+            eff_pos_lbl = str(s0.get("pos_label") or pos_label or "正向")
+            eff_neg_lbl = str(s0.get("neg_label") or neg_label or "负向")
             parts.append(
-                f'<span class="lg-item"><i class="lg-swatch" style="background:{_esc(s0["pos_color"])}"></i>正向</span>'
-                f'<span class="lg-item"><i class="lg-swatch" style="background:{_esc(s0["neg_color"])}"></i>负向</span>'
+                f'<span class="lg-item"><i class="lg-swatch" style="background:{_esc(s0["pos_color"])}"></i>{_esc(eff_pos_lbl)}</span>'
+                f'<span class="lg-item"><i class="lg-swatch" style="background:{_esc(s0["neg_color"])}"></i>{_esc(eff_neg_lbl)}</span>'
             )
         else:
             parts.append(
@@ -396,7 +432,7 @@ def render_bar_chart_svg(
         # X 轴类目名
         parts.append(
             f'<text x="{cx_center:.1f}" y="{height - 14}" text-anchor="middle" '
-            f'font-size="11" fill="#475569" font-family="ui-monospace,Consolas,monospace">{_esc(cat)}</text>'
+            f'font-size="11" fill="#475569">{_esc(cat)}</text>'
         )
 
     parts.append("</svg></div>")
@@ -406,7 +442,7 @@ def render_bar_chart_svg(
 def render_corr_bar_svg(
     items: Sequence[tuple[str, float, str]],
     *,
-    width: int = 860,
+    width: int = 920,
     threshold: float = 0.70,
     title: str = "样本内截面秩相关性排重（[-1, +1]）",
     empty_message: str = "暂无可比对的因子相关性记录。",
@@ -420,10 +456,12 @@ def render_corr_bar_svg(
         return f'<div class="empty">{_esc(empty_message)}</div>'
     valid.sort(key=lambda x: abs(x[1]), reverse=True)
 
+    full_labels = [f"[{grp}] {lbl}" if grp else lbl for lbl, _, grp in valid]
+    max_lbl_px = max((_estimate_text_px(s, font_size=11.5) for s in full_labels), default=180.0)
+    pad_left = max(210, min(360, int(math.ceil(max_lbl_px)) + 20))
     row_h = 28
     pad_top = 28
     pad_bottom = 26
-    pad_left = 200
     pad_right = 68
     height = pad_top + pad_bottom + len(valid) * row_h
     plot_w = max(200, width - pad_left - pad_right)
@@ -466,6 +504,7 @@ def render_corr_bar_svg(
             f'stroke="#dc2626" stroke-width="1.1" stroke-dasharray="4 3"/>'
         )
 
+    avail_lbl_px = float(pad_left - 14)
     for idx, (label, val, grp) in enumerate(valid):
         cy = pad_top + idx * row_h + row_h * 0.5
         xv = x_pos(val)
@@ -475,14 +514,15 @@ def render_corr_bar_svg(
             fill = "#dc2626"
         else:
             fill = "#2563eb" if val >= 0 else "#0d9488"
-        tag = f"[{grp}] " if grp else ""
+        full_lbl = f"[{grp}] {label}" if grp else label
+        shown_lbl = _fit_label_px(full_lbl, avail_lbl_px, font_size=11.5)
         parts.append(
             f'<text x="{pad_left - 8}" y="{cy + 4:.1f}" text-anchor="end" font-size="11.5" '
-            f'fill="#1e293b">{_esc(tag + label)}</text>'
+            f'fill="#1e293b"><title>{_esc(full_lbl)}: {val:+.4f}</title>{_esc(shown_lbl)}</text>'
         )
         parts.append(
             f'<rect x="{bx:.1f}" y="{cy - 8:.1f}" width="{bw:.1f}" height="16" rx="3" fill="{fill}">'
-            f'<title>{_esc(tag + label)}: {val:+.4f}</title></rect>'
+            f'<title>{_esc(full_lbl)}: {val:+.4f}</title></rect>'
         )
         parts.append(
             f'<text x="{pad_left + plot_w + 8}" y="{cy + 4:.1f}" font-size="11.5" font-weight="700" '

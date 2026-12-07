@@ -245,6 +245,7 @@ def _connect(settings: Settings) -> sqlite3.Connection:
             "oos_1x_excess_ann_pct REAL, "
             "oos_1x_ir REAL, "
             "oos_2x_excess_ann_pct REAL, "
+            "oos_2x_ir REAL, "
             "oos_1x_turnover_pct REAL, "
             "max_abs_corr_with_anchors REAL, "
             "most_correlated_factor TEXT, "
@@ -252,6 +253,12 @@ def _connect(settings: Settings) -> sqlite3.Connection:
             "created_at TEXT NOT NULL, "
             "elapsed_sec REAL NOT NULL)"
         )
+        fs_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(factor_studies)").fetchall()
+        }
+        if "oos_2x_ir" not in fs_cols:
+            conn.execute("ALTER TABLE factor_studies ADD COLUMN oos_2x_ir REAL")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_factor_studies_factor_id ON factor_studies (factor_id)"
         )
@@ -734,6 +741,7 @@ def _extract_study_index_fields(payload: dict[str, Any], rel_path: str) -> dict[
         "oos_1x_excess_ann_pct": oos_1x.get("excess_annualized_return_pct") if oos_1x else None,
         "oos_1x_ir": oos_1x.get("information_ratio") if oos_1x else None,
         "oos_2x_excess_ann_pct": oos_2x.get("excess_annualized_return_pct") if oos_2x else None,
+        "oos_2x_ir": oos_2x.get("information_ratio") if oos_2x else None,
         "oos_1x_turnover_pct": oos_1x.get("annualized_turnover_pct") if oos_1x else None,
         "max_abs_corr_with_anchors": max_corr,
         "most_correlated_factor": most_corr,
@@ -799,10 +807,10 @@ def save_factor_study_record(settings: Settings, payload: dict[str, Any]) -> Pat
                     "study_id, factor_id, factor_name, evaluated_col, direction, preprocessed, "
                     "verdict, passed, n_trials, train_start, train_end, valid_start, valid_end, "
                     "test_start, test_end, test_rank_ic, test_icir, test_t_nw, test_monotonicity_5, "
-                    "oos_1x_excess_ann_pct, oos_1x_ir, oos_2x_excess_ann_pct, oos_1x_turnover_pct, "
-                    "max_abs_corr_with_anchors, most_correlated_factor, artifact_rel_path, "
-                    "created_at, elapsed_sec"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "oos_1x_excess_ann_pct, oos_1x_ir, oos_2x_excess_ann_pct, oos_2x_ir, "
+                    "oos_1x_turnover_pct, max_abs_corr_with_anchors, most_correlated_factor, "
+                    "artifact_rel_path, created_at, elapsed_sec"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         idx["study_id"],
                         idx["factor_id"],
@@ -826,6 +834,7 @@ def save_factor_study_record(settings: Settings, payload: dict[str, Any]) -> Pat
                         idx["oos_1x_excess_ann_pct"],
                         idx["oos_1x_ir"],
                         idx["oos_2x_excess_ann_pct"],
+                        idx["oos_2x_ir"],
                         idx["oos_1x_turnover_pct"],
                         idx["max_abs_corr_with_anchors"],
                         idx["most_correlated_factor"],
@@ -842,6 +851,26 @@ def save_factor_study_record(settings: Settings, payload: dict[str, Any]) -> Pat
         raise
 
     return artifact_file
+
+
+def _read_oos_2x_ir_from_artifact(settings: Settings, rel_path: str) -> float | None:
+    if not rel_path:
+        return None
+    try:
+        candidate = assert_isolated_research_path(settings, research_root(settings) / rel_path)
+        if not candidate.is_file():
+            return None
+        data = json.loads(candidate.read_text(encoding="utf-8"))
+        for bt in data.get("backtests") or ():
+            if not isinstance(bt, dict):
+                continue
+            if str(bt.get("window_name") or "") == "oos" and abs(float(bt.get("slippage_mult") or 1.0) - 2.0) < 1e-6:
+                val = bt.get("information_ratio")
+                if val is not None and not isinstance(val, bool):
+                    return float(val)
+    except (OSError, ValueError, TypeError, ResearchIsolationError):
+        return None
+    return None
 
 
 def list_factor_studies(
@@ -873,6 +902,10 @@ def list_factor_studies(
             ).fetchall()
         for r in rows:
             sid = str(r["study_id"])
+            rel_p = str(r["artifact_rel_path"])
+            oos_2x_ir_val = r["oos_2x_ir"] if "oos_2x_ir" in r.keys() else None
+            if oos_2x_ir_val is None and r["oos_2x_excess_ann_pct"] is not None:
+                oos_2x_ir_val = _read_oos_2x_ir_from_artifact(settings, rel_p)
             by_id[sid] = {
                 "study_id": sid,
                 "factor_id": str(r["factor_id"]),
@@ -896,10 +929,11 @@ def list_factor_studies(
                 "oos_1x_excess_ann_pct": r["oos_1x_excess_ann_pct"],
                 "oos_1x_ir": r["oos_1x_ir"],
                 "oos_2x_excess_ann_pct": r["oos_2x_excess_ann_pct"],
+                "oos_2x_ir": oos_2x_ir_val,
                 "oos_1x_turnover_pct": r["oos_1x_turnover_pct"],
                 "max_abs_corr_with_anchors": r["max_abs_corr_with_anchors"],
                 "most_correlated_factor": r["most_correlated_factor"],
-                "artifact_rel_path": str(r["artifact_rel_path"]),
+                "artifact_rel_path": rel_p,
                 "created_at": str(r["created_at"]),
                 "elapsed_sec": float(r["elapsed_sec"]),
             }

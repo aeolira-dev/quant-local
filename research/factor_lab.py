@@ -2496,8 +2496,9 @@ def _compute_factor_correlations(
     dir_h: int,
     direction: int,
     min_cross_section: int = 10,
+    factor_names: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """在样本内（Train+Valid）计算与已留存主因子池和公开基础风格池的截面秩相关性，可选计算正交增量 OOS IC。"""
+    """在样本内（训练集+验证集）计算与已留存主因子池和公开基础风格池的截面秩相关性，可选计算正交增量样本外 IC。"""
     import polars as pl
 
     in_sample_days = list(split.train.trading_days) + list(split.valid.trading_days)
@@ -2559,6 +2560,14 @@ def _compute_factor_correlations(
                 "oos_resid_t_nw": te_m.rank_ic_t_stat,
             }
 
+    name_lookup = dict(factor_names or {})
+    used_fids = [*avail_anchors, *avail_styles]
+    corr_factor_names = {
+        k: str(name_lookup[k])
+        for k in used_fids
+        if k in name_lookup and str(name_lookup[k]).strip()
+    }
+
     return {
         "in_sample_scope": f"{split.train.start_date}..{split.valid.end_date}",
         "anchor_factors": list(avail_anchors),
@@ -2568,6 +2577,7 @@ def _compute_factor_correlations(
         "style_corrs": dict(sty_corrs),
         "max_abs_corr_with_styles": max_sty,
         "most_correlated_style": most_sty,
+        "factor_names": corr_factor_names,
         "orthogonalize_incremental": orth_info,
     }
 
@@ -2658,6 +2668,28 @@ def _evaluate_study_gates(
     """执行单因子七步复盘定性闸门并产出四档评级与诚实验证边界。"""
     trials = max(1, int(n_trials))
     checks: list[dict[str, Any]] = []
+    corr_names = correlations.get("factor_names") if isinstance(correlations.get("factor_names"), Mapping) else {}
+
+    def _fmt_opt(val: Any, spec: str, *, suffix: str = "") -> str:
+        if not _is_finite(val):
+            return "缺失"
+        return f"{format(float(val), spec)}{suffix}"
+
+    def _fmt_p(val: Any) -> str:
+        if not _is_finite(val):
+            return "缺失"
+        p = float(val)
+        return "< 0.0001" if p < 0.0001 else f"{p:.4f}"
+
+    def _fmt_dir(d: int) -> str:
+        return "+1（高值做多）" if int(d) >= 0 else "-1（低值做多）"
+
+    def _fmt_factor_ref(fid_ref: Any) -> str:
+        raw_id = str(fid_ref or "").strip()
+        if not raw_id:
+            return "—"
+        cn = str(corr_names.get(raw_id) or "").strip()
+        return f"{cn}（{raw_id}）" if (cn and cn != raw_id) else raw_id
 
     def _add(name: str, passed: bool, actual: Any, threshold: Any, reason: str, *, required: bool = True) -> None:
         checks.append(
@@ -2672,7 +2704,7 @@ def _evaluate_study_gates(
         )
 
     # 1. 三段有效覆盖率
-    for sp_lbl, sp_key in (("Train", "train"), ("Valid", "valid"), ("Test(OOS)", "test")):
+    for sp_lbl, sp_key in (("训练集", "train"), ("验证集", "valid"), ("样本外（测试集）", "test")):
         cov = float(clean_cov.get(sp_key, 0.0))
         ok = cov >= gate.min_coverage_ratio
         _add(
@@ -2680,7 +2712,7 @@ def _evaluate_study_gates(
             ok,
             round(cov, 4),
             gate.min_coverage_ratio,
-            f"{sp_lbl} 预处理后有效覆盖率 {cov:.1%} {'达到' if ok else '低于'}门槛 {gate.min_coverage_ratio:.0%}",
+            f"{sp_lbl}中性化后有效覆盖率 {cov:.1%} {'达到' if ok else '低于'}门槛 {gate.min_coverage_ratio:.1%}",
         )
 
     def _pick_pt(sp_key: str) -> Any | None:
@@ -2701,7 +2733,7 @@ def _evaluate_study_gates(
     te_p = te_pt.rank_ic_p_value if te_pt else None
     te_days = te_pt.evaluated_days if te_pt else 0
 
-    # 2. Train / Test 方向一致
+    # 2. 训练集 / 样本外方向一致
     sign_ok = (
         tr_ic is not None
         and te_ic is not None
@@ -2712,16 +2744,16 @@ def _evaluate_study_gates(
     _add(
         "train_test_sign_match",
         sign_ok,
-        f"train={tr_ic}, test={te_ic}",
-        "same_sign",
+        f"训练集 {_fmt_opt(tr_ic, '+.4f')} / 样本外 {_fmt_opt(te_ic, '+.4f')}",
+        "方向一致",
         (
-            f"Train RankIC({tr_ic:+.4f}) 与 Test(OOS) RankIC({te_ic:+.4f}) 方向一致（方向 {direction:+d}）"
+            f"训练集 RankIC（{tr_ic:+.4f}）与样本外 RankIC（{te_ic:+.4f}）方向一致（{_fmt_dir(direction)}）"
             if sign_ok and tr_ic is not None and te_ic is not None
-            else f"Train({tr_ic}) 与 Test(OOS)({te_ic}) RankIC 符号反转或缺失，存在样本外反转风险"
+            else f"训练集 RankIC（{_fmt_opt(tr_ic, '+.4f')}）与样本外 RankIC（{_fmt_opt(te_ic, '+.4f')}）符号反转或缺失，存在样本外反转风险"
         ),
     )
 
-    # 3. OOS |RankIC| 与 |ICIR|
+    # 3. 样本外 |RankIC| 与 |ICIR|
     abs_ic = abs(te_ic) if te_ic is not None else None
     ok_ic = abs_ic is not None and abs_ic >= gate.min_oos_abs_rank_ic
     _add(
@@ -2730,9 +2762,9 @@ def _evaluate_study_gates(
         round(abs_ic, 4) if abs_ic is not None else None,
         gate.min_oos_abs_rank_ic,
         (
-            f"Test(OOS) H{dir_h} |RankIC|={abs_ic:.4f} >= {gate.min_oos_abs_rank_ic:.3f}"
+            f"样本外 {dir_h}日 |RankIC| = {abs_ic:.4f} ≥ 门槛 {gate.min_oos_abs_rank_ic:.4f}"
             if ok_ic and abs_ic is not None
-            else f"Test(OOS) H{dir_h} |RankIC|={abs_ic} 未达到 {gate.min_oos_abs_rank_ic:.3f}"
+            else f"样本外 {dir_h}日 |RankIC| = {_fmt_opt(abs_ic, '.4f')}，未达到门槛 {gate.min_oos_abs_rank_ic:.4f}"
         ),
     )
 
@@ -2744,9 +2776,9 @@ def _evaluate_study_gates(
         round(abs_icir, 4) if abs_icir is not None else None,
         gate.min_oos_abs_icir,
         (
-            f"Test(OOS) H{dir_h} |ICIR|={abs_icir:.3f} >= {gate.min_oos_abs_icir:.2f}"
+            f"样本外 {dir_h}日 |ICIR| = {abs_icir:.3f} ≥ 门槛 {gate.min_oos_abs_icir:.3f}"
             if ok_icir and abs_icir is not None
-            else f"Test(OOS) H{dir_h} |ICIR|={abs_icir} 未达到 {gate.min_oos_abs_icir:.2f}"
+            else f"样本外 {dir_h}日 |ICIR| = {_fmt_opt(abs_icir, '.3f')}，未达到门槛 {gate.min_oos_abs_icir:.3f}"
         ),
     )
 
@@ -2764,9 +2796,9 @@ def _evaluate_study_gates(
         round(abs_t, 3) if abs_t is not None else None,
         req_t,
         (
-            f"Bonferroni 校正（累计试错 n_trials={trials}）后，Test |t_nw|={abs_t:.2f} >= {req_t:.2f} 且 p_adj={adj_p:.4g}"
+            f"Bonferroni 多重检验校正（累计试错 {trials} 次）后，样本外校正 |t| = {abs_t:.2f} ≥ {req_t:.2f}，校正 p 值 {_fmt_p(adj_p)}"
             if ok_mt and abs_t is not None and adj_p is not None
-            else f"Bonferroni 校正（n_trials={trials}）后，Test |t_nw|={abs_t}、p_adj={adj_p} 未满足 |t_nw|>={req_t:.2f}（防数据窥探假阳性）"
+            else f"Bonferroni 多重检验校正（累计试错 {trials} 次）后，样本外校正 |t| = {_fmt_opt(abs_t, '.2f')}、校正 p 值 {_fmt_p(adj_p)}，未满足 |t| ≥ {req_t:.2f}（防数据窥探假阳性）"
         ),
     )
 
@@ -2783,13 +2815,13 @@ def _evaluate_study_gates(
         yr_cons,
         gate.min_yearly_consistency,
         (
-            f"全期 {len(yr_rows)} 个自然年中方向一致率 {yr_cons:.1%} >= {gate.min_yearly_consistency:.0%}"
+            f"全周期 {len(yr_rows)} 个自然年中，方向一致率 {yr_cons:.1%} ≥ 门槛 {gate.min_yearly_consistency:.1%}"
             if ok_yr and yr_cons is not None
-            else f"分年 RankIC 方向一致率 {yr_cons} 低于门槛 {gate.min_yearly_consistency:.0%}"
+            else f"分年度 RankIC 方向一致率 {(f'{yr_cons:.1%}' if yr_cons is not None else '缺失')}，低于门槛 {gate.min_yearly_consistency:.1%}"
         ),
     )
 
-    # 6. OOS 五分组单调性与做多顶组超初池
+    # 6. 样本外五分组单调性与做多顶组超初池
     q5_te = quantiles_5.get("test") or {}
     q5_obj = q5_te.get(dir_h) or (q5_te[max(q5_te.keys())] if q5_te else None)
     mono5 = q5_obj.directional_monotonicity if q5_obj else None
@@ -2797,12 +2829,12 @@ def _evaluate_study_gates(
     _add(
         "oos_monotonicity_5",
         ok_mono,
-        mono5,
+        round(mono5, 4) if mono5 is not None else None,
         gate.min_monotonicity_5,
         (
-            f"Test(OOS) 五分组同向单调性 {mono5:+.3f} >= {gate.min_monotonicity_5:.2f}"
+            f"样本外五分组同向单调性 {mono5:+.3f} ≥ 门槛 {gate.min_monotonicity_5:.3f}"
             if ok_mono and mono5 is not None
-            else f"Test(OOS) 五分组同向单调性 {mono5} 低于门槛 {gate.min_monotonicity_5:.2f}"
+            else f"样本外五分组同向单调性 {_fmt_opt(mono5, '+.3f')}，低于门槛 {gate.min_monotonicity_5:.3f}"
         ),
     )
 
@@ -2814,12 +2846,12 @@ def _evaluate_study_gates(
     _add(
         "oos_long_alpha_vs_ew",
         ok_long,
-        long_ex,
-        "> 0%",
+        round(float(long_ex), 4) if _is_finite(long_ex) else None,
+        "> +0.000%",
         (
-            f"Test(OOS) 做多顶组({te_attr_q5.get('long_group')})超初池等权 {float(long_ex):+.3f}%（多头贡献占比 {float(long_share or 0)*100:.0f}%）"
-            if ok_long and long_ex is not None
-            else f"Test(OOS) 做多顶组超初池等权 {long_ex}% <= 0%，多头端无显著正超额（警惕空头驱动假多头）"
+            f"样本外做多顶组（{te_attr_q5.get('long_group')}）相对初池等权期均超额 {float(long_ex):+.3f}%（多头贡献占比 {float(long_share or 0)*100:.0f}%）"
+            if ok_long and _is_finite(long_ex)
+            else f"样本外做多顶组相对初池等权期均超额 {_fmt_opt(long_ex, '+.3f', suffix='%')} ≤ 0%，多头端无显著正超额（警惕空头驱动假多头）"
         ),
     )
 
@@ -2828,15 +2860,16 @@ def _evaluate_study_gates(
     most_anc = correlations.get("most_correlated_anchor")
     if max_anc_corr is not None:
         ok_corr = float(max_anc_corr) <= gate.max_abs_corr_with_anchors
+        anc_ref = _fmt_factor_ref(most_anc)
         _add(
             "anchor_correlation_cap",
             ok_corr,
             round(float(max_anc_corr), 4),
             gate.max_abs_corr_with_anchors,
             (
-                f"样本内与主因子池最大 |相关|={float(max_anc_corr):.3f}（{most_anc}）<= 上限 {gate.max_abs_corr_with_anchors:.2f}"
+                f"样本内与主因子池最大 |相关| = {float(max_anc_corr):.3f}（{anc_ref}）≤ 上限 {gate.max_abs_corr_with_anchors:.3f}"
                 if ok_corr
-                else f"样本内与已留存主因子 {most_anc} 相关性达 {float(max_anc_corr):.3f} > {gate.max_abs_corr_with_anchors:.2f}（高共线重复堆料）"
+                else f"样本内与主因子池 {anc_ref} 相关性达 {float(max_anc_corr):.3f} > 上限 {gate.max_abs_corr_with_anchors:.3f}（高共线重复堆料）"
             ),
         )
     else:
@@ -2845,11 +2878,11 @@ def _evaluate_study_gates(
             True,
             None,
             gate.max_abs_corr_with_anchors,
-            "无可比对的外部主因子（自身即主因子或对照池为空），相关性门槛默认放行",
+            "无可比对的外部主因子（自身即主因子或对照池为空），本项仅作参考放行",
             required=False,
         )
 
-    # 8. OOS 纯多头扣费回测 1x / 2x 滑点压测
+    # 8. 样本外纯多头扣费回测 1 倍 / 2 倍滑点压测
     oos_1x = next((b for b in backtests if b.window_name == "oos" and abs(b.slippage_mult - 1.0) < 1e-6), None)
     oos_2x = next((b for b in backtests if b.window_name == "oos" and abs(b.slippage_mult - 2.0) < 1e-6), None)
     if oos_1x is not None:
@@ -2860,23 +2893,23 @@ def _evaluate_study_gates(
         _add(
             "oos_1x_excess_ann",
             ok_ex1,
-            ex1,
-            f"> {gate.min_oos_1x_excess_ann_pct:+.1f}%",
+            round(float(ex1), 4) if _is_finite(ex1) else None,
+            f"> {gate.min_oos_1x_excess_ann_pct:+.2f}%",
             (
-                f"OOS 1x滑点对标 {oos_1x.benchmark_code} 年化超额 {ex1:+.2f}% > {gate.min_oos_1x_excess_ann_pct:+.1f}%"
+                f"样本外 1 倍滑点对标 {oos_1x.benchmark_code} 年化超额 {ex1:+.2f}% > 门槛 {gate.min_oos_1x_excess_ann_pct:+.2f}%"
                 if ok_ex1 and ex1 is not None
-                else f"OOS 1x滑点对标 {oos_1x.benchmark_code} 年化超额 {ex1}% 未跑赢全收益基准"
+                else f"样本外 1 倍滑点对标 {oos_1x.benchmark_code} 年化超额 {_fmt_opt(ex1, '+.2f', suffix='%')}，未跑赢全收益基准"
             ),
         )
         _add(
             "oos_1x_ir",
             ok_ir1,
-            ir1,
+            round(float(ir1), 4) if _is_finite(ir1) else None,
             gate.min_oos_1x_ir,
             (
-                f"OOS 1x滑点逐日超额 IR={ir1:+.3f} >= {gate.min_oos_1x_ir:.2f}"
+                f"样本外 1 倍滑点超额信息比率 {ir1:+.3f} ≥ 门槛 {gate.min_oos_1x_ir:.3f}"
                 if ok_ir1 and ir1 is not None
-                else f"OOS 1x滑点逐日超额 IR={ir1} 低于门槛 {gate.min_oos_1x_ir:.2f}"
+                else f"样本外 1 倍滑点超额信息比率 {_fmt_opt(ir1, '+.3f')}，低于门槛 {gate.min_oos_1x_ir:.3f}"
             ),
         )
         if gate.max_oos_annualized_turnover_pct is not None:
@@ -2884,9 +2917,9 @@ def _evaluate_study_gates(
             _add(
                 "oos_turnover_cap",
                 ok_turn,
-                oos_1x.annualized_turnover_pct,
+                round(float(oos_1x.annualized_turnover_pct), 2),
                 gate.max_oos_annualized_turnover_pct,
-                f"OOS 单边年化换手 {oos_1x.annualized_turnover_pct:.1f}% {'<=' if ok_turn else '>'} 上限 {gate.max_oos_annualized_turnover_pct:.1f}%",
+                f"样本外单边年化换手 {oos_1x.annualized_turnover_pct:.1f}% {'≤' if ok_turn else '>'} 上限 {gate.max_oos_annualized_turnover_pct:.1f}%",
             )
     if oos_2x is not None:
         ex2 = oos_2x.excess_annualized_return_pct
@@ -2894,17 +2927,20 @@ def _evaluate_study_gates(
         _add(
             "oos_2x_excess_ann",
             ok_ex2,
-            ex2,
-            f"> {gate.min_oos_2x_excess_ann_pct:+.1f}%",
+            round(float(ex2), 4) if _is_finite(ex2) else None,
+            f"> {gate.min_oos_2x_excess_ann_pct:+.2f}%",
             (
-                f"OOS 2x双倍滑点压测年化超额 {ex2:+.2f}% 仍保持正超额"
+                f"样本外 2 倍滑点压测年化超额 {ex2:+.2f}%，仍保持正超额"
                 if ok_ex2 and ex2 is not None
-                else f"OOS 2x双倍滑点压测年化超额 {ex2}% 被交易摩擦吞噬"
+                else f"样本外 2 倍滑点压测年化超额 {_fmt_opt(ex2, '+.2f', suffix='%')}，已被交易摩擦吞噬"
             ),
         )
 
     # 四档定性归类
     req_checks = [c for c in checks if c["required"]]
+    opt_checks = [c for c in checks if not c["required"]]
+    req_passed = sum(1 for c in req_checks if c["passed"])
+    opt_note = f"（另含 {len(opt_checks)} 项参考项）" if opt_checks else ""
     all_passed = all(c["passed"] for c in req_checks) and (oos_1x is not None or not run_backtest)
     stat_ok = sign_ok and ok_ic and (abs_t is not None and abs_t >= gate.min_oos_t_stat_base)
     short_driven = (
@@ -2927,32 +2963,39 @@ def _evaluate_study_gates(
     verdict_label = VERDICT_LABELS[verdict]
     failed_reasons = [c["reason"] for c in checks if c["required"] and not c["passed"]]
     if verdict == "pass":
-        ex1_s = f"{oos_1x.excess_annualized_return_pct:+.2f}%" if (oos_1x and oos_1x.excess_annualized_return_pct is not None) else "N/A"
-        ir1_s = f"{oos_1x.information_ratio:+.3f}" if (oos_1x and oos_1x.information_ratio is not None) else "N/A"
+        ex1_s = f"{oos_1x.excess_annualized_return_pct:+.2f}%" if (oos_1x and oos_1x.excess_annualized_return_pct is not None) else "—"
+        ir1_s = f"{oos_1x.information_ratio:+.3f}" if (oos_1x and oos_1x.information_ratio is not None) else "—"
+        ex2_part = ""
+        if oos_2x and oos_2x.excess_annualized_return_pct is not None:
+            ir2_s = f"{oos_2x.information_ratio:+.3f}" if oos_2x.information_ratio is not None else "—"
+            ex2_part = f"、2 倍滑点年化超额 {oos_2x.excess_annualized_return_pct:+.2f}%（超额信息比率 {ir2_s}）"
         verdict_summary = (
-            f"通过全部 {len(req_checks)} 项样本外与实战闸门：Test(OOS) H{dir_h} RankIC={te_ic:+.4f}、"
-            f"t_nw={te_t:+.2f}（n_trials={trials} 校正门槛 {req_t:.2f}）、OOS 1x 年化超额 {ex1_s}（IR={ir1_s}），"
+            f"核心必过项 {req_passed}/{len(req_checks)} 通过{opt_note}："
+            f"样本外 {dir_h}日 RankIC = {_fmt_opt(te_ic, '+.4f')}、校正 t 值 = {_fmt_opt(te_t, '+.2f')}"
+            f"（累计试错 {trials} 次，要求 |t| ≥ {req_t:.2f}）、1 倍滑点年化超额 {ex1_s}（超额信息比率 {ir1_s}）{ex2_part}，"
             f"可作为合格主因子候选（须人工审阅后手动入库）。"
         )
     elif verdict == "filter_only":
         verdict_summary = (
-            f"统计预测显著（Test H{dir_h} RankIC={te_ic:+.4f}, t_nw={te_t:+.2f}），但超额主要由规避底组暴跌驱动"
-            f"（底组超初池 {short_ex}%、顶组 {long_ex}%），纯多头选股效率不足，建议降级为排雷黑名单过滤器。"
+            f"样本外统计预测显著（{dir_h}日 RankIC = {_fmt_opt(te_ic, '+.4f')}、校正 t 值 = {_fmt_opt(te_t, '+.2f')}），"
+            f"但超额主要由规避底组暴跌驱动（做空底组超初池 {_fmt_opt(short_ex, '+.3f', suffix='%')}、做多顶组 {_fmt_opt(long_ex, '+.3f', suffix='%')}），"
+            f"纯多头选股效率不足（核心必过项 {req_passed}/{len(req_checks)} 通过{opt_note}），建议降级为排雷黑名单过滤器。"
         )
     elif verdict == "watch":
         if failed_reasons:
             verdict_summary = (
-                f"样本外统计方向与多头端成立（Test H{dir_h} RankIC={te_ic:+.4f}, t_nw={te_t:+.2f}），"
-                f"但仍有 {len(failed_reasons)} 项待复核短板：" + "；".join(failed_reasons[:3])
+                f"样本外统计方向与多头端成立（{dir_h}日 RankIC = {_fmt_opt(te_ic, '+.4f')}、校正 t 值 = {_fmt_opt(te_t, '+.2f')}），"
+                f"核心必过项 {req_passed}/{len(req_checks)} 通过{opt_note}，仍有 {len(failed_reasons)} 项待复核短板："
+                + "；".join(failed_reasons[:3])
             )
         else:
             verdict_summary = (
-                f"样本外统计方向与多头端成立（Test H{dir_h} RankIC={te_ic:+.4f}, t_nw={te_t:+.2f}），"
-                "但尚未运行第 7 步纯多头扣费回测验证交易摩擦与实盘约束，暂定观察待定。"
+                f"样本外统计方向与多头端成立（{dir_h}日 RankIC = {_fmt_opt(te_ic, '+.4f')}、校正 t 值 = {_fmt_opt(te_t, '+.2f')}），"
+                f"核心必过项 {req_passed}/{len(req_checks)} 通过{opt_note}，但尚未运行第 7 步纯多头扣费回测验证交易摩擦与实盘约束，暂定观察待定。"
             )
     else:
         verdict_summary = (
-            f"未通过样本外与实战核心门槛（失败 {len(failed_reasons)}/{len(req_checks)} 项）："
+            f"核心必过项 {req_passed}/{len(req_checks)} 通过{opt_note}，未达入库门槛（{len(failed_reasons)} 项未通过）："
             + ("；".join(failed_reasons[:3]) if failed_reasons else "缺少有效样本外回测或统计证据。")
         )
 
@@ -2961,15 +3004,15 @@ def _evaluate_study_gates(
         "研究产物严格隔离于研究目录，即使定性为合格留存也严禁自动覆盖现役公开或私人因子/策略库，须经人工审阅与前向模拟验收。",
     ]
     if not has_delisted_stocks:
-        limitations.append("本次面板未检测到已退市标的，历史样本可能存在一定幸存者偏差。")
+        limitations.append("本次历史面板未检测到已退市标的，历史样本可能存在一定幸存者偏差。")
     if not run_backtest:
-        limitations.append("本次运行关闭了第 7 步扣费回测（run_backtest=False），未验证交易费用、涨跌停与 T+1 实盘撮合损耗。")
+        limitations.append("本次运行未开启第 7 步纯多头扣费回测，尚未验证交易费用、涨跌停与 T+1 实盘撮合损耗。")
     if not ran_neighbor_backtest:
-        limitations.append("未附跑多组组合档位邻域回测（可通过 compare_backtest_specs 或报告导出 compare_study_ids 补齐参数高原检验）。")
+        limitations.append("本次未附跑多档持股数与缓冲区邻域回测，如需核验参数高原建议补充同族不同窗口参数横向对比。")
     if not ran_random_baseline:
-        limitations.append("未运行固定风控随机选股对照基线（可通过 run_random_baseline=True 开启终审验证）。")
+        limitations.append("本次未运行固定风控下的随机选股对照基线，终审入库前建议补充随机对照检验。")
     if not ran_orth:
-        limitations.append("未运行对已留存主因子的顺序正交化增量 OOS 检验（可通过 orth_against_anchors=True 开启）。")
+        limitations.append("本次未运行相对已留存主因子的顺序正交化增量检验，多因子组合前建议核查残差样本外贡献。")
     for w in warnings:
         if w and w not in limitations:
             limitations.append(f"运行告警：{w}")
@@ -3401,6 +3444,8 @@ def run_single_factor_study(
         p_spec=eff_p_spec,
     )
     signal_turn = _compute_signal_turnover(u_df, eval_col, locked_dir, top_n=eff_b_spec.top_n)
+    eff_reg = factor_registry if factor_registry is not None else discover_factors(settings)
+    reg_factor_names = {spec.id: spec.name for spec in eff_reg.list_factors()}
     corr_summary = _compute_factor_correlations(
         u_df,
         fid,
@@ -3411,6 +3456,7 @@ def run_single_factor_study(
         orth_against_anchors=orth_against_anchors,
         dir_h=dir_h,
         direction=locked_dir,
+        factor_names=reg_factor_names,
     )
 
     backtest_results: tuple[BufferedBacktestSummary, ...] = ()

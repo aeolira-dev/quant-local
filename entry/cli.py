@@ -1669,9 +1669,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_res_rep.add_argument("--factor-id", default=None, help="按因子 ID 自动选取最新一条已落盘档案")
     p_res_rep.add_argument("--compare", default=None, help="可选逗号分隔参数邻域对照 study_id 列表（零重算横向对比）")
     p_res_rep.add_argument("--output", default=None, help="可选输出 HTML 文件路径（须位于研究隔离区内）")
-    p_res_rep.add_argument("--overwrite", action="store_true", help="允许覆盖同名目标文件（默认自动递增 _r2.html）")
+    p_res_rep.add_argument("--overwrite", action="store_true", help="允许覆盖同名目标文件（默认自动递增 _r2.html；配合 --backfill-missing 可用最新模板批量原位重导全部历史报告）")
     p_res_rep.add_argument("--rebuild-index", action="store_true", help="一键重刷因子总索引页 data/research/reports/index.html（无目标 ID 时默认执行）")
-    p_res_rep.add_argument("--backfill-missing", action="store_true", help="刷新总索引前为研究库中已有 JSON 但尚缺 HTML 的 study_id 批量补导报告")
+    p_res_rep.add_argument("--backfill-missing", action="store_true", help="刷新总索引前为研究库中已有 JSON 批量补导缺失报告（配合 --overwrite 时一并原位覆盖重导全部历史报告）")
     p_res_rep.set_defaults(handler=_cmd_research_factor_report)
 
     return parser

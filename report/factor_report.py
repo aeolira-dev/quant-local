@@ -98,22 +98,160 @@ def register_factor_index_provider(provider: FactorIndexDataProvider) -> None:
     _FACTOR_INDEX_DATA_PROVIDER = provider
 
 REJECT_REASON_LABELS: dict[str, str] = {
-    "LIMIT_UP_BLOCKED": "一字涨停无法买入",
-    "LIMIT_DOWN_BLOCKED": "跌停无法卖出",
-    "SUSPENDED": "停牌不可交易",
+    # 对齐 backtest/rust_bridge.py REJECT_REASON_MAP 真实枚举键
+    "UNKNOWN_SYMBOL": "证券代码不在历史标的全集中",
+    "NON_TRADING_DAY": "非交易日不可成交",
+    "SUSPENDED_OR_NO_PRICE": "标的停牌、零成交量或缺少有效价格，不可成交",
+    "INVALID_LOT_SIZE": "不满足 A 股整手要求（主板 100 股整数倍 / 科创板 200 股起步）",
+    "LIMIT_UP_NO_BUY": "触及涨停价，涨停无法买入",
+    "LIMIT_DOWN_NO_SELL": "触及跌停价，跌停无法卖出",
+    "NO_POSITION": "无该标的持仓",
+    "T1_LOCKED": "受 A 股 T+1 限卖约束，当日不可卖出",
+    "ABOVE_MAX_PRICE": "成交参考价高于最高可接受限价",
     "INSUFFICIENT_CASH": "可用资金不足",
-    "INSUFFICIENT_CASH_LOCKED_BY_SELL": "卖单被阻导致现金锁定不足",
-    "T1_LOCKED": "A股 T+1 当日锁仓限卖",
-    "INVALID_LOT_SIZE": "不足整手门槛（主板100股/科创200股）",
-    "MAX_PRICE_EXCEEDED": "超过最高可接受限价",
-    "MISSING_PRICE": "缺有效撮合价",
+    "INSUFFICIENT_CASH_LOCKED_BY_SELL": "可用资金不足（当日卖单受跌停或停牌阻断，资金未回笼）",
+    # 兼容历史旧键名
+    "LIMIT_UP_BLOCKED": "触及涨停价，涨停无法买入",
+    "LIMIT_DOWN_BLOCKED": "触及跌停价，跌停无法卖出",
+    "SUSPENDED": "标的停牌不可交易",
+    "MAX_PRICE_EXCEEDED": "成交参考价高于最高可接受限价",
+    "MISSING_PRICE": "缺少有效撮合价",
     "RESTATEMENT_COOLDOWN": "财报重述冷静期拦截",
     "UNKNOWN": "其他风控拦截",
+}
+
+# 公开因子内置中文名映射（零 factors/ 导入依赖，私人因子由注册表提供者动态补充）
+PUBLIC_FACTOR_NAMES: dict[str, str] = {
+    "amount_mean_20d": "20日均成交额",
+    "book_to_market": "账面市值比(1/PB)",
+    "debt_to_assets": "资产负债率",
+    "deducted_ep_ttm": "扣非盈利收益率(E/P)",
+    "earnings_cash_content_ttm": "盈利现金含量(TTM)",
+    "equity_pledge_ratio": "股权质押占总股本比",
+    "holder_net_trade_ratio_90d": "近90日股东净增减持占比",
+    "holder_num_change_pct": "股东户数环比变化率",
+    "log_market_cap": "对数总市值",
+    "ma10_bias": "10日复权均线乖离率",
+    "ma20_bias": "20日复权均线乖离率",
+    "ma60_bias": "60日均线乖离率",
+    "momentum_12_1": "12-1月中期动量",
+    "moneyflow_net_inflow_rate": "主力资金净流入占比",
+    "pullback_high_10d": "距10日高点回撤",
+    "ret_5d": "5日复权收益率",
+    "ret_20d": "20日复权收益率",
+    "revenue_growth_ttm": "营业收入同比增速",
+    "roe_ttm": "净资产收益率(ROE TTM)",
+    "top10_float_ratio": "前十大流通股东合计占比",
+    "turnover_mean_20d": "20日平均换手率",
+    "upcoming_float_unlock_ratio_90d": "未来90日限售解禁占总股本比",
+    "volatility_20d": "20日收益波动率",
+    "volume_ratio_5d": "5日量比",
+}
+
+_UNIT_LABELS: dict[str, str] = {
+    "ratio": "比值",
+    "CNY": "元",
+    "CNY/share": "元/股",
+    "HKD": "港元",
+    "shares": "股",
+    "count": "个",
+    "points": "点",
+    "%": "%",
+    "days": "天",
+}
+
+_ENTRY_MODE_LABELS: dict[str, str] = {
+    "next_open": "次日开盘成交",
+    "next_close": "次日收盘成交",
+    "close": "当日收盘成交",
+    "vwap": "成交量加权均价",
+}
+
+_SPLIT_LABELS: dict[str, str] = {
+    "train": "训练集",
+    "valid": "验证集",
+    "test": "样本外（测试集）",
+    "is": "样本内",
+    "oos": "样本外",
+    "full": "全周期",
+    "all": "全周期",
+}
+
+_MT_METHOD_LABELS: dict[str, str] = {
+    "bonferroni": "Bonferroni",
+    "holm": "Holm",
+}
+
+_DATASET_LABELS: dict[str, str] = {
+    "daily_bars": "日线行情",
+    "daily_metrics": "估值与换手指标",
+    "stock_list": "股票基础名录",
+    "sw_industry": "申万行业分类",
+    "stock_moneyflow": "个股主力资金流",
+    "price_limits": "涨跌停价",
+    "limit_pool": "涨跌停池",
+    "financial_ttm": "财报 TTM 数据",
+    "financial_events": "财报公告事件",
+    "shareholder_count": "股东户数",
+    "top10_holders": "前十大股东",
+    "holder_trade": "重要股东增减持",
+    "equity_pledge": "股权质押周报",
+    "share_float": "限售解禁计划",
+    "dragon_tiger": "龙虎榜",
+    "margin_trading": "融资融券",
+    "block_trades": "大宗交易",
+    "northbound_flow": "北向资金流",
+    "southbound_flow": "南向资金流",
+}
+
+_TERM_TOOLTIPS: dict[str, str] = {
+    "RankIC": "截面排序相关系数（Spearman 秩相关），衡量因子排名与未来收益排名的一致程度，范围 -1 到 +1。",
+    "ICIR": "RankIC 信息比率（RankIC 均值 ÷ RankIC 标准差），衡量因子预测力的稳定程度；与回测的超额信息比率不是同一指标。",
+    "MAD": "中位数绝对偏差（Median Absolute Deviation），用于抗异常值干扰的截面去极值缩尾处理。",
+    "OLS": "普通最小二乘法线性回归，用于剥离申万行业与总市值风格暴露，提取纯净选股残差。",
+    "PIT": "时点可见性（Point-in-Time），确保回测与研究在任意交易日仅使用当时已经公开的信息，杜绝未来函数。",
+    "bp": "基点（Basis Point），1 bp = 0.01%（万分之一），10 bp 即单边 0.10% 滑点。",
+}
+
+# 全部闸门中文名与统一格式化契约：(中文名称, 数值类型, 小数位, 比较符)
+_GATE_META: dict[str, tuple[str, str, int, str]] = {
+    "coverage_train": ("训练集有效覆盖率", "ratio_pct", 1, "≥"),
+    "coverage_valid": ("验证集有效覆盖率", "ratio_pct", 1, "≥"),
+    "coverage_test": ("样本外有效覆盖率", "ratio_pct", 1, "≥"),
+    "train_test_sign_match": ("训练集与样本外方向一致", "sign_pair", 4, ""),
+    "train_oos_sign_match": ("训练集与样本外方向一致", "sign_pair", 4, ""),
+    "valid_oos_sign_match": ("验证集与样本外方向一致", "sign_pair", 4, ""),
+    "oos_evaluated_days": ("样本外有效评估交易日", "int_days", 0, "≥"),
+    "oos_abs_rank_ic": ("样本外绝对 RankIC", "abs_float", 4, "≥"),
+    "oos_abs_icir": ("样本外绝对 ICIR", "abs_float", 3, "≥"),
+    "multiple_testing_t_nw": ("多重检验校正显著性（|t|）", "abs_float", 2, "≥"),
+    "multiple_testing_t_stat": ("多重检验显著性（|t|）", "abs_float", 2, "≥"),
+    "yearly_direction_consistency": ("分年度方向一致率", "ratio_pct", 1, "≥"),
+    "oos_subperiod_consistency": ("跨子期方向一致率", "ratio_pct", 1, "≥"),
+    "oos_monotonicity_5": ("样本外五分组同向单调性", "signed_float", 3, "≥"),
+    "oos_monotonicity": ("样本外五分组同向单调性", "signed_float", 3, "≥"),
+    "oos_long_alpha_vs_ew": ("样本外做多顶组相对初池超额", "signed_pct", 3, ">"),
+    "anchor_correlation_cap": ("主因子池最大相关性上限", "abs_float", 3, "≤"),
+    "max_existing_correlation": ("既有因子池最大相关性上限", "abs_float", 3, "≤"),
+    "oos_1x_excess_ann": ("样本外 1 倍滑点年化超额", "signed_pct", 2, ">"),
+    "oos_1x_ir": ("样本外 1 倍滑点超额信息比率", "signed_float", 3, "≥"),
+    "oos_turnover_cap": ("样本外单边年化换手上限", "plain_pct", 1, "≤"),
+    "oos_2x_excess_ann": ("样本外 2 倍滑点年化超额", "signed_pct", 2, ">"),
+    "oos_net_return": ("样本外扣费累计收益", "signed_pct", 2, "≥"),
+    "oos_excess_return": ("样本外扣费累计超额", "signed_pct", 2, "≥"),
 }
 
 
 def _esc(val: Any) -> str:
     return html.escape("" if val is None else str(val), quote=True)
+
+
+def _term(abbr: str, display: str | None = None) -> str:
+    tip = _TERM_TOOLTIPS.get(abbr)
+    shown = display if display is not None else abbr
+    if not tip:
+        return _esc(shown)
+    return f'<abbr class="term" title="{_esc(tip)}">{_esc(shown)}</abbr>'
 
 
 def _is_finite(val: Any) -> bool:
@@ -135,6 +273,330 @@ def _fmt_num(val: Any, digits: int = 3, *, signed: bool = False, suffix: str = "
     num = float(val)
     fmt = f"{{:{'+' if signed else ''}.{digits}f}}"
     return f"{fmt.format(num)}{suffix}"
+
+
+def _fmt_p_value(val: Any) -> str:
+    if not _is_finite(val):
+        return "—"
+    p = float(val)
+    if p < 0.0001:
+        return "< 0.0001"
+    return f"{p:.4f}"
+
+
+def _fmt_unit(unit: Any) -> str:
+    raw = str(unit or "").strip()
+    if not raw:
+        return "—"
+    return _UNIT_LABELS.get(raw, raw)
+
+
+def _fmt_entry_mode(mode: Any) -> str:
+    raw = str(mode or "").strip()
+    if not raw:
+        return "—"
+    return _ENTRY_MODE_LABELS.get(raw, raw)
+
+
+def _fmt_split(sp_key: Any) -> str:
+    raw = str(sp_key or "").strip()
+    low = raw.lower()
+    if low in _SPLIT_LABELS:
+        return _SPLIT_LABELS[low]
+    if low in ("test(oos)", "test_oos", "oos_test"):
+        return "样本外（测试集）"
+    return raw or "—"
+
+
+def _fmt_horizon(h: Any) -> str:
+    if _is_finite(h):
+        return f"{int(round(float(h)))}日"
+    raw = str(h or "").strip()
+    m = re.fullmatch(r"[Hh]?0*(\d+)[dD]?", raw)
+    if m:
+        return f"{int(m.group(1))}日"
+    return raw or "—"
+
+
+def _fmt_dir(direction: int | None, *, short: bool = False) -> str:
+    if direction is None:
+        return "—"
+    if int(direction) >= 0:
+        return "+1（高值做多）" if short else "+1（高值做多，因子值越高越看多）"
+    return "-1（低值做多）" if short else "-1（低值做多，因子值越低越看多）"
+
+
+def _fmt_mt_method(method: Any) -> str:
+    raw = str(method or "").strip()
+    if not raw:
+        return "Bonferroni"
+    return _MT_METHOD_LABELS.get(raw.lower(), raw)
+
+
+def _fmt_factor_ref(
+    fid: Any,
+    factor_names: Mapping[str, str],
+    *,
+    include_id: bool = True,
+) -> str:
+    raw_id = str(fid or "").strip()
+    if not raw_id:
+        return "—"
+    cn = str(factor_names.get(raw_id) or PUBLIC_FACTOR_NAMES.get(raw_id) or "").strip()
+    if cn and cn != raw_id:
+        return f"{cn}（{raw_id}）" if include_id else cn
+    return raw_id
+
+
+def _reject_reason_label(code: Any) -> str:
+    raw = str(code or "").strip()
+    if not raw:
+        return "其他风控拦截"
+    if raw in REJECT_REASON_LABELS:
+        return REJECT_REASON_LABELS[raw]
+    return f"其他风控拦截（{raw}）"
+
+
+def _count_gates(gate_checks: Sequence[Mapping[str, Any]]) -> tuple[int, int, int, int, int]:
+    """返回 `(必过通过数, 必过总数, 必过失败数, 参考项总数, 参考项通过数)`。"""
+    req = [c for c in gate_checks if c.get("required", True)]
+    opt = [c for c in gate_checks if not c.get("required", True)]
+    req_pass = sum(1 for c in req if c.get("passed"))
+    opt_pass = sum(1 for c in opt if c.get("passed"))
+    return req_pass, len(req), len(req) - req_pass, len(opt), opt_pass
+
+
+def _format_gate_count_phrase(gate_checks: Sequence[Mapping[str, Any]]) -> str:
+    req_pass, req_total, _, opt_total, _ = _count_gates(gate_checks)
+    opt_note = f"（另含 {opt_total} 项参考项）" if opt_total > 0 else ""
+    return f"核心必过项 {req_pass}/{req_total} 通过{opt_note}"
+
+
+def _parse_threshold_number(raw: Any) -> tuple[str, float | None]:
+    if _is_finite(raw):
+        return "", float(raw)
+    txt = str(raw or "").strip()
+    m = re.match(r"^(>=|<=|≥|≤|>|<)?\s*([+-]?\d+(?:\.\d+)?)\s*%?$", txt)
+    if not m:
+        return "", None
+    op_map = {">=": "≥", "<=": "≤", "≥": "≥", "≤": "≤", ">": ">", "<": "<"}
+    return op_map.get(m.group(1) or "", ""), float(m.group(2))
+
+
+def _format_sign_pair(raw: Any) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return "—"
+    m_legacy = re.search(
+        r"(train|valid)\s*=\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|None)\s*,\s*test\s*=\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|None)",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    if m_legacy:
+        left_lbl = "训练集" if m_legacy.group(1).lower() == "train" else "验证集"
+        v1 = "缺失" if m_legacy.group(2) == "None" else f"{float(m_legacy.group(2)):+.4f}"
+        v2 = "缺失" if m_legacy.group(3) == "None" else f"{float(m_legacy.group(3)):+.4f}"
+        return f"{left_lbl} {v1} / 样本外 {v2}"
+    return txt
+
+
+def _format_gate_actual_threshold(name: str, actual: Any, threshold: Any) -> tuple[str, str]:
+    """统一格式化第 8 章闸门表的“实测值”与“门槛”，保证两列单位和小数位严格一致。"""
+    spec = _GATE_META.get(name)
+    if spec is None:
+        a_str = _fmt_num(actual, 4) if _is_finite(actual) else (str(actual) if actual is not None else "—")
+        if str(threshold or "").strip() == "same_sign":
+            t_str = "方向一致"
+        else:
+            t_str = _fmt_num(threshold, 4) if _is_finite(threshold) else (str(threshold) if threshold is not None else "—")
+        return a_str, t_str
+
+    _, kind, digits, default_op = spec
+    if kind == "sign_pair":
+        a_str = _format_sign_pair(actual)
+        t_raw = str(threshold or "").strip()
+        t_str = "方向一致" if (not t_raw or t_raw == "same_sign") else t_raw
+        return a_str, t_str
+
+    if kind == "int_days":
+        a_str = f"{int(round(float(actual)))} 日" if _is_finite(actual) else "—"
+        op, t_num = _parse_threshold_number(threshold)
+        eff_op = op or default_op
+        t_str = f"{eff_op} {int(round(t_num))} 日".strip() if t_num is not None else (str(threshold) if threshold is not None else "—")
+        return a_str, t_str
+
+    if kind == "ratio_pct":
+        a_str = f"{float(actual) * 100.0:.{digits}f}%" if _is_finite(actual) else "—"
+        op, t_num = _parse_threshold_number(threshold)
+        eff_op = op or default_op
+        if t_num is not None:
+            t_pct = t_num * 100.0 if (abs(t_num) <= 1.0 and "%" not in str(threshold)) else t_num
+            t_str = f"{eff_op} {t_pct:.{digits}f}%".strip()
+        else:
+            t_str = str(threshold) if threshold is not None else "—"
+        return a_str, t_str
+
+    if kind == "signed_pct":
+        a_str = f"{float(actual):+.{digits}f}%" if _is_finite(actual) else "—"
+        op, t_num = _parse_threshold_number(threshold)
+        eff_op = op or default_op
+        t_str = f"{eff_op} {t_num:+.{digits}f}%".strip() if t_num is not None else (str(threshold) if threshold is not None else "—")
+        return a_str, t_str
+
+    if kind == "plain_pct":
+        a_str = f"{float(actual):.{digits}f}%" if _is_finite(actual) else "—"
+        op, t_num = _parse_threshold_number(threshold)
+        eff_op = op or default_op
+        t_str = f"{eff_op} {t_num:.{digits}f}%".strip() if t_num is not None else (str(threshold) if threshold is not None else "—")
+        return a_str, t_str
+
+    if kind == "signed_float":
+        a_str = f"{float(actual):+.{digits}f}" if _is_finite(actual) else "—"
+        op, t_num = _parse_threshold_number(threshold)
+        eff_op = op or default_op
+        t_str = f"{eff_op} {t_num:+.{digits}f}".strip() if t_num is not None else (str(threshold) if threshold is not None else "—")
+        return a_str, t_str
+
+    # abs_float
+    a_str = f"{float(actual):.{digits}f}" if _is_finite(actual) else "—"
+    op, t_num = _parse_threshold_number(threshold)
+    eff_op = op or default_op
+    t_str = f"{eff_op} {t_num:.{digits}f}".strip() if t_num is not None else (str(threshold) if threshold is not None else "—")
+    return a_str, t_str
+
+
+def _polish_gate_reason(check: Mapping[str, Any], factor_names: Mapping[str, str]) -> str:
+    """规范化闸门依据文本，确保历史存量档案重导时同样消除浮点尾数、p=0 与英文黑话。"""
+    txt = str(check.get("reason") or "").strip()
+    if not txt:
+        return "—"
+
+    # 1) 修复 p_adj=0 / p_adj=0.6912162000000001 / p_adj=None
+    def _repl_p(m: re.Match[str]) -> str:
+        raw = m.group(1)
+        if raw == "None":
+            return "校正 p 值 缺失"
+        try:
+            return f"校正 p 值 {_fmt_p_value(float(raw))}"
+        except ValueError:
+            return m.group(0)
+
+    txt = re.sub(
+        r"p_adj\s*=\s*(None|[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)",
+        _repl_p,
+        txt,
+    )
+
+    # 2) 修复 Train(0.0123456) / Test(OOS)(-0.0123456)
+    def _repl_tr_te(m: re.Match[str]) -> str:
+        lbl = "训练集" if m.group(1).lower() == "train" else ("验证集" if m.group(1).lower() == "valid" else "样本外")
+        raw = m.group(2)
+        if raw == "None":
+            return f"{lbl}（缺失）"
+        try:
+            return f"{lbl}（{float(raw):+.4f}）"
+        except ValueError:
+            return m.group(0)
+
+    txt = re.sub(
+        r"\b(Train|Valid|Test\(OOS\))\((None|[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\)",
+        _repl_tr_te,
+        txt,
+    )
+
+    # 3) 修复 |RankIC|=0.018112 / |ICIR|=0.123456 / |t_nw|=1.23456 / IR=0.123456
+    def _repl_metric(m: re.Match[str]) -> str:
+        key, raw = m.group(1), m.group(2)
+        if key == "|RankIC|":
+            val = "缺失" if raw == "None" else f"{float(raw):.4f}"
+            return f"|RankIC| = {val}"
+        if key == "|ICIR|":
+            val = "缺失" if raw == "None" else f"{float(raw):.3f}"
+            return f"|ICIR| = {val}"
+        if key in ("|t_nw|", "|t|"):
+            val = "缺失" if raw == "None" else f"{float(raw):.2f}"
+            return f"校正 |t| = {val}"
+        val = "缺失" if raw == "None" else f"{float(raw):+.3f}"
+        return f"超额信息比率 {val}"
+
+    txt = re.sub(
+        r"(\|RankIC\||\|ICIR\||\|t_nw\||\bIR)=(None|[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)",
+        _repl_metric,
+        txt,
+    )
+
+    # 4) 修复未格式化百分比与单调性/一致率
+    txt = re.sub(
+        r"(年化超额|超初池等权)\s+(None|[+-]?\d+(?:\.\d+)?)%",
+        lambda m: f"{m.group(1)} " + (
+            "缺失"
+            if m.group(2) == "None"
+            else (f"{float(m.group(2)):+.2f}%" if m.group(1) == "年化超额" else f"{float(m.group(2)):+.3f}%")
+        ),
+        txt,
+    )
+    txt = re.sub(
+        r"(方向一致率)\s+(None|0?\.\d+|1(?:\.0+)?)(?!%)",
+        lambda m: f"{m.group(1)} " + ("缺失" if m.group(2) == "None" else f"{float(m.group(2)) * 100.0:.1f}%"),
+        txt,
+    )
+    txt = re.sub(
+        r"(五分组同向单调性)\s+(None|[+-]?\d+(?:\.\d+)?)",
+        lambda m: f"{m.group(1)} " + ("缺失" if m.group(2) == "None" else f"{float(m.group(2)):+.3f}"),
+        txt,
+    )
+
+    # 5) 统一英文术语为中文
+    txt = re.sub(r"累计试错\s*n_trials\s*=\s*(\d+)", r"累计试错 \1 次", txt)
+    txt = re.sub(r"n_trials\s*=\s*(\d+)", r"累计试错 \1 次", txt)
+    txt = txt.replace("Test(OOS)", "样本外")
+    txt = re.sub(r"\bTest\b", "样本外", txt)
+    txt = re.sub(r"\bTrain\b", "训练集", txt)
+    txt = re.sub(r"\bValid\b", "验证集", txt)
+    txt = re.sub(r"\bFull\b|\bFULL\b", "全周期", txt)
+    txt = re.sub(r"\bIS\b", "样本内", txt)
+    txt = re.sub(r"\bsame_sign\b", "方向一致", txt)
+    txt = re.sub(r"\bH(\d+)d?\b", r"\1日", txt)
+    txt = txt.replace("OOS 1x滑点", "样本外 1 倍滑点").replace("OOS 2x双倍滑点", "样本外 2 倍滑点")
+    txt = txt.replace("OOS 1x", "样本外 1 倍滑点").replace("OOS 2x", "样本外 2 倍滑点")
+    txt = re.sub(r"\bOOS\b", "样本外", txt)
+    txt = txt.replace("|t_nw|", "|t|").replace("t_nw", "校正 t 值")
+    txt = txt.replace("逐日超额 超额信息比率", "超额信息比率")
+    txt = txt.replace(">=", "≥").replace("<=", "≤")
+    txt = txt.replace("（方向 +1）", "（+1 高值做多）").replace("（方向 -1）", "（-1 低值做多）")
+
+    # 6) 相关性依据中为裸英文因子 ID 补附中文名
+    if check.get("name") in ("anchor_correlation_cap", "max_existing_correlation"):
+        for fid, cn in factor_names.items():
+            if not cn or cn == fid or cn in txt:
+                continue
+            if fid in txt:
+                txt = txt.replace(f"（{fid}）", f"（{cn} / {fid}）")
+                txt = txt.replace(f"({fid})", f"（{cn} / {fid}）")
+                if cn not in txt:
+                    txt = txt.replace(fid, f"{cn}（{fid}）", 1)
+
+    return txt
+
+
+def _polish_limitation_text(text: str) -> str:
+    """将历史档案中含 Python 参数名的局限性条目转为面向复查人的中文说明。"""
+    s = str(text or "").strip()
+    if not s:
+        return s
+    if "run_backtest=False" in s:
+        return "本次运行未开启第 7 步纯多头扣费回测，尚未验证交易费用、涨跌停与 T+1 实盘撮合损耗。"
+    if "compare_backtest_specs" in s or "compare_study_ids" in s:
+        return "本次未附跑多档持股数与缓冲区邻域回测，如需核验参数高原建议补充同族不同窗口参数横向对比。"
+    if "run_random_baseline=True" in s:
+        return "本次未运行固定风控下的随机选股对照基线，终审入库前建议补充随机对照检验。"
+    if "orth_against_anchors=True" in s:
+        return "本次未运行相对已留存主因子的顺序正交化增量检验，多因子组合前建议核查残差样本外贡献。"
+    if "FactorEvaluationResult" in s:
+        return "该档案来自自动因子挖掘流水线，未执行标准初池三项硬排雷与申万行业+市值中性化。"
+    if "2x 双倍滑点" in s and "factor-study" in s:
+        return "自动挖掘记录未采集多持有期 RankIC 衰减、十分组单调性、日频累计曲线、2 倍滑点压测与中证 1000 全收益基准对照；如需完整七步复盘请运行正规单因子研究。"
+    return s
 
 
 def _fmt_pct_span(val: Any, digits: int = 2, *, signed: bool = True) -> str:
@@ -187,9 +649,9 @@ def _strip_sensitive_keys(obj: Any) -> Any:
 def _split_regions_from_dict(split: Mapping[str, Any]) -> list[dict[str, Any]]:
     regions: list[dict[str, Any]] = []
     specs = (
-        ("train", "Train 训练集", "rgba(37,99,235,0.06)"),
-        ("valid", "Valid 验证集", "rgba(217,119,6,0.08)"),
-        ("test", "Test 样本外(OOS)", "rgba(225,29,72,0.08)"),
+        ("train", "训练集", "rgba(37,99,235,0.06)"),
+        ("valid", "验证集", "rgba(217,119,6,0.08)"),
+        ("test", "样本外（测试集）", "rgba(225,29,72,0.08)"),
     )
     for key, label, fill in specs:
         win = split.get(key)
@@ -243,7 +705,7 @@ def _extract_primary_study_row(study: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "study_id": str(study.get("study_id") or ""),
         "factor_id": fid,
-        "factor_name": str(meta.get("name") or fid),
+        "factor_name": str(meta.get("name") or PUBLIC_FACTOR_NAMES.get(fid) or fid),
         "direction": int(study.get("direction") or 1),
         "horizon": int(pt.get("horizon") or 0) if pt else None,
         "train_ic": _opt_float(tr_pt.get("rank_ic_mean")) if tr_pt else None,
@@ -254,6 +716,7 @@ def _extract_primary_study_row(study: Mapping[str, Any]) -> dict[str, Any]:
         "oos_1x_excess_ann": _opt_float(oos_1x.get("excess_annualized_return_pct")) if oos_1x else None,
         "oos_1x_ir": _opt_float(oos_1x.get("information_ratio")) if oos_1x else None,
         "oos_2x_excess_ann": _opt_float(oos_2x.get("excess_annualized_return_pct")) if oos_2x else None,
+        "oos_2x_ir": _opt_float(oos_2x.get("information_ratio")) if oos_2x else None,
         "oos_1x_turnover": _opt_float(oos_1x.get("annualized_turnover_pct")) if oos_1x else None,
         "verdict": verdict,
         "verdict_label": str(study.get("verdict_label") or VERDICT_META.get(verdict, ("未定级", "", ""))[0]),
@@ -311,6 +774,7 @@ class FactorReportView:
     warnings: tuple[str, ...]
     limitations: tuple[str, ...]
     raw_appendix: dict[str, Any] = field(default_factory=dict)
+    factor_names: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -361,6 +825,7 @@ class FactorIndexRow:
     verdict_short_label: str
     verdict_label: str
     report_filename: str | None
+    oos_2x_ir: float | None = None
 
 
 @dataclass(frozen=True)
@@ -417,10 +882,111 @@ class ExportedFactorIndex:
         }
 
 
+def _merge_factor_names(
+    *,
+    factor_id: str,
+    factor_name: str,
+    correlations: Mapping[str, Any],
+    compare_rows: Sequence[Mapping[str, Any]] = (),
+    extra_factor_names: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    merged: dict[str, str] = dict(PUBLIC_FACTOR_NAMES)
+    if extra_factor_names:
+        for k, v in extra_factor_names.items():
+            sk = str(k or "").strip()
+            sv = str(v or "").strip()
+            if sk and sv:
+                merged[sk] = sv
+    corr_names = correlations.get("factor_names") if isinstance(correlations, Mapping) else None
+    if isinstance(corr_names, Mapping):
+        for k, v in corr_names.items():
+            sk = str(k or "").strip()
+            sv = str(v or "").strip()
+            if sk and sv:
+                merged[sk] = sv
+    for r in compare_rows:
+        cid = str(r.get("factor_id") or "").strip()
+        cname = str(r.get("factor_name") or "").strip()
+        if cid and cname:
+            merged[cid] = cname
+    if factor_id and factor_name:
+        merged[factor_id] = factor_name
+    return merged
+
+
+def _synthesize_study_verdict_summary(
+    *,
+    verdict: str,
+    primary_h: int,
+    te_pt: Mapping[str, Any] | None,
+    oos_1x: Mapping[str, Any] | None,
+    oos_2x: Mapping[str, Any] | None,
+    long_short_attr: Mapping[str, Any],
+    gate_checks: Sequence[Mapping[str, Any]],
+    n_trials: int,
+    required_abs_t: float,
+    factor_names: Mapping[str, str],
+) -> str:
+    """按统一口径与全中文格式生成单因子七步研究定性摘要（同步兼容历史存量 JSON 重导）。"""
+    count_phrase = _format_gate_count_phrase(gate_checks)
+    failed_reasons = [
+        _polish_gate_reason(c, factor_names)
+        for c in gate_checks
+        if c.get("required", True) and not c.get("passed")
+    ]
+    te_ic = _opt_float(te_pt.get("rank_ic_mean")) if isinstance(te_pt, Mapping) else None
+    te_t = _opt_float(te_pt.get("rank_ic_t_stat")) if isinstance(te_pt, Mapping) else None
+    te_ic_s = _fmt_num(te_ic, 4, signed=True)
+    te_t_s = _fmt_num(te_t, 2, signed=True)
+
+    if verdict == "pass":
+        ex1 = _opt_float(oos_1x.get("excess_annualized_return_pct")) if isinstance(oos_1x, Mapping) else None
+        ir1 = _opt_float(oos_1x.get("information_ratio")) if isinstance(oos_1x, Mapping) else None
+        ex2 = _opt_float(oos_2x.get("excess_annualized_return_pct")) if isinstance(oos_2x, Mapping) else None
+        ir2 = _opt_float(oos_2x.get("information_ratio")) if isinstance(oos_2x, Mapping) else None
+        bt_parts: list[str] = []
+        if ex1 is not None:
+            bt_parts.append(f"1 倍滑点年化超额 {ex1:+.2f}%（超额信息比率 {_fmt_num(ir1, 3, signed=True)}）")
+        if ex2 is not None:
+            bt_parts.append(f"2 倍滑点年化超额 {ex2:+.2f}%（超额信息比率 {_fmt_num(ir2, 3, signed=True)}）")
+        bt_str = ("、" + "、".join(bt_parts)) if bt_parts else ""
+        return (
+            f"{count_phrase}：样本外 {primary_h}日 RankIC = {te_ic_s}、校正 t 值 = {te_t_s}"
+            f"（累计试错 {n_trials} 次，要求 |t| ≥ {required_abs_t:.2f}）{bt_str}，"
+            "可作为合格主因子候选（须人工审阅后手动入库）。"
+        )
+    if verdict == "filter_only":
+        te_q5 = (long_short_attr.get("test") or {}).get("q5") if isinstance(long_short_attr, Mapping) else None
+        short_ex = _opt_float(te_q5.get("short_excess_ew_pct")) if isinstance(te_q5, Mapping) else None
+        long_ex = _opt_float(te_q5.get("long_excess_ew_pct")) if isinstance(te_q5, Mapping) else None
+        return (
+            f"样本外统计预测显著（{primary_h}日 RankIC = {te_ic_s}、校正 t 值 = {te_t_s}），"
+            f"但超额主要由规避底组暴跌驱动（做空底组超初池 {_fmt_num(short_ex, 3, signed=True, suffix='%')}、"
+            f"做多顶组 {_fmt_num(long_ex, 3, signed=True, suffix='%')}），"
+            f"纯多头选股效率不足（{count_phrase}），建议降级为排雷黑名单过滤器。"
+        )
+    if verdict == "watch":
+        if failed_reasons:
+            return (
+                f"样本外统计方向与多头端成立（{primary_h}日 RankIC = {te_ic_s}、校正 t 值 = {te_t_s}），"
+                f"{count_phrase}，仍有 {len(failed_reasons)} 项待复核短板："
+                + "；".join(failed_reasons[:3])
+            )
+        return (
+            f"样本外统计方向与多头端成立（{primary_h}日 RankIC = {te_ic_s}、校正 t 值 = {te_t_s}），"
+            f"{count_phrase}，但尚未运行第 7 步纯多头扣费回测验证交易摩擦与实盘约束，暂定观察待定。"
+        )
+    return (
+        f"{count_phrase}，未达入库门槛（{len(failed_reasons)} 项未通过）："
+        + ("；".join(failed_reasons[:3]) if failed_reasons else "缺少有效样本外回测或统计证据。")
+    )
+
+
 def build_factor_report_view_from_study(
     study_dict: Mapping[str, Any],
     *,
     compare_studies: Sequence[Mapping[str, Any]] = (),
+    extra_factor_names: Mapping[str, str] | None = None,
     ctx: SanitizeContext | None = None,
     now: datetime | None = None,
 ) -> FactorReportView:
@@ -436,7 +1002,7 @@ def build_factor_report_view_from_study(
     study_id = str(clean_study.get("study_id") or "study_unknown")
     factor_id = str(clean_study.get("factor_id") or "unknown_factor")
     meta = dict(clean_study.get("factor_meta") or {})
-    factor_name = str(meta.get("name") or factor_id)
+    factor_name = str(meta.get("name") or PUBLIC_FACTOR_NAMES.get(factor_id) or factor_id)
     ic_decay = dict(clean_study.get("ic_decay_by_split") or {})
     te_pts = ((ic_decay.get("test") or {}).get("points") or []) if isinstance(ic_decay.get("test"), dict) else []
     horizons_found = [int(p["horizon"]) for p in te_pts if isinstance(p, dict) and p.get("horizon") is not None]
@@ -454,17 +1020,56 @@ def build_factor_report_view_from_study(
                 seen_ids.add(cid)
             compare_rows.append({**_extract_primary_study_row(c), "is_primary": False})
 
+    correlations = dict(clean_study.get("correlations") or {})
+    factor_names = _merge_factor_names(
+        factor_id=factor_id,
+        factor_name=factor_name,
+        correlations=correlations,
+        compare_rows=compare_rows,
+        extra_factor_names=extra_factor_names,
+    )
+    backtests = tuple(dict(b) for b in (clean_study.get("backtests") or ()))
+    gate_checks = tuple(dict(c) for c in (clean_study.get("gate_checks") or ()))
+    n_trials = max(1, int(clean_study.get("n_trials") or 1))
+    req_abs_t = float(clean_study.get("required_abs_t_stat") or 2.0)
+    long_short_attr = dict(clean_study.get("long_short_attribution") or {})
+
     verdict = str(clean_study.get("verdict") or "unrated")
     verdict_label = str(
         clean_study.get("verdict_label") or VERDICT_META.get(verdict, ("未定级", "", ""))[0]
     )
     verdict_summary = str(clean_study.get("verdict_summary") or "")
-    if not verdict_summary:
-        verdict_summary = f"该研究档案为历史版本落盘，已完整保留统计、分组与回测指标，未附带自动规则评级。"
+    if verdict in ("pass", "filter_only", "watch", "reject") and gate_checks:
+        te_primary = next((p for p in te_pts if isinstance(p, dict) and int(p.get("horizon") or 0) == primary_h), None)
+        if te_primary is None and te_pts and isinstance(te_pts[-1], dict):
+            te_primary = te_pts[-1]
+        oos_1x = next(
+            (b for b in backtests if str(b.get("window_name") or "") == "oos" and abs(float(b.get("slippage_mult") or 1.0) - 1.0) < 1e-6),
+            None,
+        )
+        oos_2x = next(
+            (b for b in backtests if str(b.get("window_name") or "") == "oos" and abs(float(b.get("slippage_mult") or 1.0) - 2.0) < 1e-6),
+            None,
+        )
+        verdict_summary = _synthesize_study_verdict_summary(
+            verdict=verdict,
+            primary_h=primary_h,
+            te_pt=te_primary,
+            oos_1x=oos_1x,
+            oos_2x=oos_2x,
+            long_short_attr=long_short_attr,
+            gate_checks=gate_checks,
+            n_trials=n_trials,
+            required_abs_t=req_abs_t,
+            factor_names=factor_names,
+        )
+    elif not verdict_summary:
+        verdict_summary = "该研究档案为历史版本落盘，已完整保留统计、分组与回测指标，未附带自动规则评级。"
 
-    limitations = list(clean_study.get("limitations") or ())
-    if not limitations:
-        limitations.append("该档案为早期格式，未自动生成验证边界清单；部分图表或辅助诊断如未采集已如实留空。")
+    raw_limitations = list(clean_study.get("limitations") or ())
+    if not raw_limitations:
+        raw_limitations.append("该档案为早期格式，未自动生成验证边界清单；部分图表或辅助诊断如未采集已如实留空。")
+    limitations = tuple(_polish_limitation_text(str(x)) for x in raw_limitations if str(x).strip())
 
     return FactorReportView(
         report_id=study_id,
@@ -504,10 +1109,10 @@ def build_factor_report_view_from_study(
         quantiles_5=dict(clean_study.get("quantiles_5") or {}),
         quantiles_10=dict(clean_study.get("quantiles_10") or {}),
         quantile_nav_series=dict(clean_study.get("quantile_nav_series") or {}),
-        long_short_attribution=dict(clean_study.get("long_short_attribution") or {}),
+        long_short_attribution=long_short_attr,
         signal_turnover=dict(clean_study.get("signal_turnover") or {}),
-        correlations=dict(clean_study.get("correlations") or {}),
-        backtests=tuple(dict(b) for b in (clean_study.get("backtests") or ())),
+        correlations=correlations,
+        backtests=backtests,
         neighbor_backtests=tuple(dict(b) for b in (clean_study.get("neighbor_backtests") or ())),
         compare_rows=tuple(compare_rows),
         random_baseline=(
@@ -515,17 +1120,18 @@ def build_factor_report_view_from_study(
             if isinstance(clean_study.get("random_baseline"), dict)
             else None
         ),
-        n_trials=max(1, int(clean_study.get("n_trials") or 1)),
+        n_trials=n_trials,
         multiple_testing_method=str(clean_study.get("multiple_testing_method") or "bonferroni"),
         adjusted_p_value=_opt_float(clean_study.get("adjusted_p_value")),
-        required_abs_t_stat=float(clean_study.get("required_abs_t_stat") or 2.0),
-        gate_checks=tuple(dict(c) for c in (clean_study.get("gate_checks") or ())),
+        required_abs_t_stat=req_abs_t,
+        gate_checks=gate_checks,
         verdict=verdict,
         verdict_label=verdict_label,
         verdict_summary=verdict_summary,
         warnings=tuple(str(w) for w in (clean_study.get("warnings") or ())),
-        limitations=tuple(str(x) for x in limitations),
+        limitations=limitations,
         raw_appendix=clean_study,
+        factor_names=factor_names,
     )
 
 
@@ -533,6 +1139,7 @@ def build_factor_report_view_from_experiment(
     exp_dict: Mapping[str, Any],
     *,
     compare_studies: Sequence[Mapping[str, Any]] = (),
+    extra_factor_names: Mapping[str, str] | None = None,
     ctx: SanitizeContext | None = None,
     now: datetime | None = None,
 ) -> FactorReportView:
@@ -542,7 +1149,7 @@ def build_factor_report_view_from_experiment(
 
     exp_id = str(clean_exp.get("experiment_id") or "exp_unknown")
     factor_id = str(clean_exp.get("factor_id") or "unknown_factor")
-    factor_name = str(clean_exp.get("name") or factor_id)
+    factor_name = str(clean_exp.get("name") or PUBLIC_FACTOR_NAMES.get(factor_id) or factor_id)
     h = int(clean_exp.get("forward_horizon") or 5)
     entry_mode = str(clean_exp.get("forward_entry_mode") or "next_open")
     direction = int(clean_exp.get("direction") or 1)
@@ -619,7 +1226,7 @@ def build_factor_report_view_from_experiment(
                         "rank_ic_mean": round(float(sub_v), 4),
                         "icir": None,
                         "win_rate": None,
-                        "split_tag": sp_key.upper(),
+                        "split_tag": _fmt_split(sp_key),
                     }
                 )
 
@@ -648,7 +1255,7 @@ def build_factor_report_view_from_experiment(
                 "rejected_orders_count": int(oos_bt.get("rejected_orders_count") or 0),
                 "total_fees_ratio_pct": float(oos_bt.get("total_fees_ratio_pct") or 0.0),
                 "rejected_by_reason": {},
-                "benchmark_code": "全市场等权(EW)",
+                "benchmark_code": "全市场等权基准",
                 "benchmark_total_return_pct": _opt_float(oos_bt.get("benchmark_return_pct")),
                 "benchmark_annualized_return_pct": None,
                 "excess_total_return_pct": _opt_float(oos_bt.get("excess_return_pct")),
@@ -702,8 +1309,8 @@ def build_factor_report_view_from_experiment(
     )
 
     limitations = (
-        "该档案来自自动因子挖掘流水线（FactorEvaluationResult），未执行标准初池三项硬排雷与申万行业+市值中性化。",
-        "自动挖掘记录未采集多持有期 IC 衰减、十分组单调性、日频累计 IC/净值曲线、2x 双倍滑点压测与中证1000全收益(H00852.CSI)对照；如需完整七步复盘请运行 factor-study。",
+        "该档案来自自动因子挖掘流水线，未执行标准初池三项硬排雷与申万行业+市值中性化。",
+        "自动挖掘记录未采集多持有期 RankIC 衰减、十分组单调性、日频累计曲线、2 倍滑点压测与中证 1000 全收益基准对照；如需完整七步复盘请运行正规单因子研究。",
         str(clean_exp.get("disclaimer") or "隔离研究结果严禁未经人工审阅自动写入现役因子或策略库。"),
     )
 
@@ -711,6 +1318,13 @@ def build_factor_report_view_from_experiment(
         {**_extract_primary_study_row(sanitize_data(_strip_sensitive_keys(dict(c)), eff_ctx)), "is_primary": False}
         for c in compare_studies
         if isinstance(c, Mapping)
+    )
+    factor_names = _merge_factor_names(
+        factor_id=factor_id,
+        factor_name=factor_name,
+        correlations=corr_summary,
+        compare_rows=compare_rows,
+        extra_factor_names=extra_factor_names,
     )
 
     return FactorReportView(
@@ -767,6 +1381,7 @@ def build_factor_report_view_from_experiment(
         warnings=tuple(dict.fromkeys(w for w in warnings if w)),
         limitations=limitations,
         raw_appendix=clean_exp,
+        factor_names=factor_names,
     )
 
 
@@ -792,17 +1407,20 @@ def _render_sec1_definition_and_pit(view: FactorReportView) -> str:
     meta = view.factor_meta
     u = view.universe_spec
     sp = view.split
-    dir_txt = "正向做多（因子值越高越看多）" if view.direction >= 0 else "负向做多（因子值越低越看多）"
-    source_txt = "单因子七步正规研究（factor_lab）" if view.source_kind == "study" else "自动挖掘实验档案（miner）"
+    dir_txt = _fmt_dir(view.direction)
+    source_txt = "单因子七步正规研究" if view.source_kind == "study" else "自动因子挖掘实验"
+    eval_stage = "中性化后" if view.preprocessed else "原始因子"
+    unit_cn = _fmt_unit(meta.get("unit"))
+    warmup_cn = f"{meta.get('warmup_days')} 天" if meta.get("warmup_days") is not None else "—"
 
     parts: list[str] = [
         '<dl class="facts">'
-        f'<div><dt>因子代码 / 评估列</dt><dd><code>{_esc(view.factor_id)}</code> → <code>{_esc(view.evaluated_col)}</code></dd></div>'
+        f'<div><dt>因子代码 / 评估口径</dt><dd><code>{_esc(view.factor_id)}</code>（{_esc(eval_stage)}）</dd></div>'
         f'<div><dt>因子名称 / 版本</dt><dd>{_esc(view.factor_name)} {("v" + _esc(meta["version"])) if meta.get("version") else ""}</dd></div>'
         f'<div><dt>数据来源流程</dt><dd>{_esc(source_txt)}</dd></div>'
-        f'<div><dt>Train 盲定方向</dt><dd><b>{view.direction:+d}</b> · {_esc(dir_txt)}</dd></div>'
-        f'<div><dt>前向收益口径</dt><dd><code>{_esc(view.forward_entry_mode)}</code>（杜绝当日收盘成交未来函数）</dd></div>'
-        f'<div><dt>代码指纹 / 单位 / 预热</dt><dd>{_esc(meta.get("sha256") or "—")} · {_esc(meta.get("unit") or "—")} · {_esc(str(meta.get("warmup_days")) + "日" if meta.get("warmup_days") is not None else "—")}</dd></div>'
+        f'<div><dt>训练集盲定方向</dt><dd><b>{_esc(dir_txt)}</b></dd></div>'
+        f'<div><dt>前向收益口径</dt><dd><b>{_esc(_fmt_entry_mode(view.forward_entry_mode))}</b>（杜绝当日收盘成交未来函数）</dd></div>'
+        f'<div><dt>代码指纹 / 单位 / 预热</dt><dd>{_esc(meta.get("sha256") or "—")} · {_esc(unit_cn)} · {_esc(warmup_cn)}</dd></div>'
         '</dl>'
     ]
     desc = str(meta.get("description") or "").strip()
@@ -816,23 +1434,30 @@ def _render_sec1_definition_and_pit(view: FactorReportView) -> str:
         parts.append('</div>')
 
     if meta.get("required_datasets"):
-        ds_str = "、".join(str(d) for d in meta["required_datasets"])
-        parts.append(f'<p class="note"><strong>依赖数据集与 PIT 口径</strong>：{_esc(ds_str)}（财报严格按公告日次交易日起可见，质押周报按截止日+4自然日滞后生效）。</p>')
+        ds_str = "、".join(_DATASET_LABELS.get(str(d), str(d)) for d in meta["required_datasets"])
+        parts.append(
+            f'<p class="note"><strong>依赖数据集与 {_term("PIT")} 口径</strong>：{_esc(ds_str)}'
+            '（财报严格按公告日次交易日起可见，质押周报按截止日加 4 自然日滞后生效）。</p>'
+        )
 
     parts.append('<h3>1.1 样本初池与防幸存者偏差口径</h3>')
     if u:
         boards = "/".join(str(b) for b in (u.get("boards") or ()))
         amt_floor = f"且 ≥ {float(u['min_amount_mean_20d']) / 1e4:.0f} 万元" if u.get("min_amount_mean_20d") else ""
         mv_lo = f"≥ {float(u['min_float_mv']) / 1e8:g} 亿元" if u.get("min_float_mv") else "不限"
-        mv_hi = f"≤ P{int(round(float(u['max_float_mv_quantile']) * 100))}" if u.get("max_float_mv_quantile") else "不限"
+        mv_hi = f"≤ 截面 {int(round(float(u['max_float_mv_quantile']) * 100))}% 分位" if u.get("max_float_mv_quantile") else "不限"
         avg_n = view.preprocess_diagnostics.get("avg_daily_universe_size")
+        pledge_val = u.get("max_pledge_ratio_pct")
+        unlock_val = u.get("max_unlock_ratio_90d_pct")
+        pledge_s = f"≥ {float(pledge_val):g}%" if _is_finite(pledge_val) else "不限"
+        unlock_s = f"≥ {float(unlock_val):g}%" if _is_finite(unlock_val) else "不限"
         parts.append(
             '<dl class="facts">'
             f'<div><dt>板块范围</dt><dd>{_esc(boards or "全A")}（{"剔除北交所" if u.get("exclude_bj") else "含北交所"}）</dd></div>'
-            f'<div><dt>合规与次新过滤</dt><dd>{"严格 PIT 剔除 ST/退市整理" if u.get("exclude_st") else "未剔ST"} · 上市 ≥ {int(u.get("min_listed_days") or 0)} 自然日</dd></div>'
+            f'<div><dt>合规与次新过滤</dt><dd>{"严格 " + _term("PIT") + " 剔除 ST / 退市整理" if u.get("exclude_st") else "未剔除 ST"} · 上市 ≥ {int(u.get("min_listed_days") or 0)} 自然日</dd></div>'
             f'<div><dt>流动性门槛</dt><dd>{int(u.get("liquidity_window_days") or 20)}日均额剔除后 {int(round(float(u.get("liquidity_bottom_quantile") or 0)*100))}% {_esc(amt_floor)}</dd></div>'
             f'<div><dt>流通市值范围</dt><dd>{_esc(mv_lo)} 且 {_esc(mv_hi)}</dd></div>'
-            f'<div><dt>三项 PIT 硬排雷</dt><dd>重述冷却 {int(u.get("restatement_cooldown_days") or 0)}d · 质押 ≥ {u.get("max_pledge_ratio_pct")}% · 90d解禁 ≥ {u.get("max_unlock_ratio_90d_pct")}%</dd></div>'
+            f'<div><dt>三项 {_term("PIT")} 硬排雷</dt><dd>重述冷静期 {int(u.get("restatement_cooldown_days") or 0)} 天 · 质押 {_esc(pledge_s)} · 未来 90 天解禁 {_esc(unlock_s)}</dd></div>'
             f'<div><dt>退市股与初池规模</dt><dd>{"已含退市股（无幸存者偏差）" if view.has_delisted_stocks else "未检测到退市股"} · 日均 {_esc(str(avg_n) if avg_n is not None else "—")} 只 / 共 {_esc(f"{view.universe_rows:,}" if view.universe_rows is not None else "—")} 行</dd></div>'
             '</dl>'
         )
@@ -846,11 +1471,11 @@ def _render_sec1_definition_and_pit(view: FactorReportView) -> str:
         emb_vt = sp.get("valid_test_embargo") or []
         rows_html: list[str] = []
         for lbl, key, role in (
-            ("Train（训练集）", "train", "唯一允许用于盲定因子方向的样本区"),
-            ("Train→Valid 隔离带", "_emb_tv", f"强制隔离 {len(emb_tv)} 个交易日，阻断前向收益跨界泄漏"),
-            ("Valid（验证集）", "valid", "样本内稳定性复核与过拟合初筛（不用于定方向）"),
-            ("Valid→Test 隔离带", "_emb_vt", f"强制隔离 {len(emb_vt)} 个交易日，阻断验证与测试边界泄漏"),
-            ("Test（样本外 OOS）", "test", "最终定性验收区（严禁偷看后回头调参）"),
+            ("训练集", "train", "唯一允许用于盲定因子方向的样本区"),
+            ("训练集 → 验证集 隔离带", "_emb_tv", f"强制隔离 {len(emb_tv)} 个交易日，阻断前向收益跨界泄漏"),
+            ("验证集", "valid", "样本内稳定性复核与过拟合初筛（不用于定方向）"),
+            ("验证集 → 样本外 隔离带", "_emb_vt", f"强制隔离 {len(emb_vt)} 个交易日，阻断验证与样本外边界泄漏"),
+            ("样本外（测试集）", "test", "最终定性验收区（严禁偷看后回头调参）"),
         ):
             if key == "_emb_tv":
                 s_d = emb_tv[0] if emb_tv else "—"
@@ -869,11 +1494,12 @@ def _render_sec1_definition_and_pit(view: FactorReportView) -> str:
                 f'<tr><td><b>{_esc(lbl)}</b></td><td class="num">{_esc(s_d)}</td>'
                 f'<td class="num">{_esc(e_d)}</td><td class="num">{cnt}</td><td>{_esc(role)}</td></tr>'
             )
+        max_h_val = int(sp.get("forward_horizon") or view.primary_horizon)
         parts.append(
             '<div class="table-wrap"><table><thead><tr><th>切分区间</th><th class="num">起始日</th>'
             '<th class="num">结束日</th><th class="num">交易日数</th><th>防泄漏职责</th></tr></thead>'
             f'<tbody>{"".join(rows_html)}</tbody></table></div>'
-            f'<p class="small muted">前向最大持有期 = {int(sp.get("forward_horizon") or view.primary_horizon)} 日，隔离带 embargo_days = {emb_days} 日（强制 embargo_days ≥ H）。</p>'
+            f'<p class="small muted">前向最大持有期 = {max_h_val} 日，区间隔离带 = {emb_days} 个交易日（强制不少于最大持有期，防止收益标签跨区间重叠）。</p>'
         )
     else:
         parts.append('<div class="empty">未记录时序切分结构。</div>')
@@ -884,54 +1510,54 @@ def _render_sec2_quality_and_preprocess(view: FactorReportView) -> str:
     pd = view.preprocess_diagnostics
     ps = view.preprocess_spec
     parts: list[str] = [
-        '<p class="lead">严格执行缺数留空（绝不静默填零）与逐日独立截面清洗，拆穿伪装成选股 Alpha 的行业/市值风格暴露。</p>'
+        '<p class="lead">严格执行缺数留空（绝不静默填零）与逐日独立截面清洗，拆穿伪装成选股超额的行业与市值风格暴露。</p>'
     ]
 
     # 覆盖率卡片
     cov_cards: list[str] = []
-    for lbl, key in (("Train", "train"), ("Valid", "valid"), ("Test(OOS)", "test")):
+    for lbl, key in (("训练集", "train"), ("验证集", "valid"), ("样本外（测试集）", "test")):
         r_c = view.raw_coverage_by_split.get(key)
         c_c = view.clean_coverage_by_split.get(key)
         cov_cards.append(
             f'<div class="env"><div class="v">{_esc(_fmt_ratio_pct(r_c))} → {_esc(_fmt_ratio_pct(c_c))}</div>'
-            f'<div class="k">{lbl} 有效覆盖率（原始 → 预处理后）</div></div>'
+            f'<div class="k">{lbl}有效覆盖率（原始因子 → 中性化后）</div></div>'
         )
     if pd.get("mean_r2_industry_size") is not None:
         cov_cards.append(
             f'<div class="env gold"><div class="v">{_esc(_fmt_ratio_pct(pd["mean_r2_industry_size"]))}</div>'
-            f'<div class="k">行业+市值 OLS 平均解释方差 R²（中性化剥离比例）</div></div>'
+            f'<div class="k">行业与市值 {_term("OLS")} 平均解释方差 R²（中性化剥离比例）</div></div>'
         )
     if pd.get("raw_size_rank_corr") is not None:
         cov_cards.append(
             f'<div class="env"><div class="v">{_esc(_fmt_num(pd["raw_size_rank_corr"], 3, signed=True))}</div>'
-            f'<div class="k">原始因子与 ln(总市值) 样本内秩相关</div></div>'
+            f'<div class="k">原始因子与总市值对数样本内秩相关</div></div>'
         )
     if pd.get("mad_clipped_ratio") is not None:
         z_days = int(pd.get("mad_zero_fallback_days") or 0)
         t_days = int(pd.get("mad_total_days") or 0)
         cov_cards.append(
             f'<div class="env"><div class="v">{_esc(_fmt_ratio_pct(pd["mad_clipped_ratio"], 2))}</div>'
-            f'<div class="k">3×MAD 缩尾截断样本占比（MAD=0 回退 {z_days}/{t_days} 日）</div></div>'
+            f'<div class="k">3×{_term("MAD")} 缩尾截断样本占比（零离散回退 {z_days}/{t_days} 天）</div></div>'
         )
     parts.append(f'<div class="env-grid">{"".join(cov_cards)}</div>')
 
     if view.preprocessed and ps:
         parts.append(
             '<p class="notice-bar"><strong>截面预处理口径</strong>：每一交易日横截面独立执行 '
-            f'① {ps.get("winsorize_mad_n", 3.0)}×MAD（比例系数 {ps.get("mad_scale", 1.4826)}）缩尾截断 → '
+            f'① {ps.get("winsorize_mad_n", 3.0)}×{_term("MAD")}（比例系数 {ps.get("mad_scale", 1.4826)}）缩尾去极值 → '
             f'② {"申万一级行业" if ps.get("neutralize_industry") else "不限行业"} + '
-            f'{"ln(总市值)" if ps.get("neutralize_size") else "不限市值"} FWL 精确 OLS 取残差 → '
-            '③ 样本标准差（ddof=1）Z-Score 标准化。</p>'
+            f'{"总市值对数" if ps.get("neutralize_size") else "不限市值"} 精确 {_term("OLS")} 回归取残差 → '
+            '③ 无偏样本标准差标准化（Z-Score）。</p>'
         )
     else:
-        parts.append('<div class="note">本次评估基于原始未中性化截面（未执行行业/市值 OLS 中性化），需警惕风格 Beta 混入。</div>')
+        parts.append(f'<div class="note">本次评估基于原始未中性化截面（未执行行业与市值 {_term("OLS")} 中性化），需警惕风格暴露混入。</div>')
 
-    # Raw vs Clean IC 对照表
+    # 原始因子 vs 中性化后预测力对照表
     rvc = pd.get("raw_vs_clean_ic")
     if isinstance(rvc, dict) and rvc:
-        parts.append('<h3>2.1 中性化前后预测力对照（Raw 原始截面 vs Clean 纯净残差）</h3>')
+        parts.append('<h3>2.1 中性化前后预测力对照（原始因子 vs 中性化后）</h3>')
         rows: list[str] = []
-        for lbl, key in (("Train", "train"), ("Valid", "valid"), ("Test(OOS)", "test")):
+        for lbl, key in (("训练集", "train"), ("验证集", "valid"), ("样本外（测试集）", "test")):
             rv = rvc.get(key) or {}
             cln_pt = _pick_split_pt(view, key)
             r_ic = _opt_float(rv.get("raw_rank_ic"))
@@ -948,9 +1574,10 @@ def _render_sec2_quality_and_preprocess(view: FactorReportView) -> str:
                 f'<td class="num">{_esc(_fmt_num(diff_ic, 4, signed=True))}</td></tr>'
             )
         parts.append(
-            '<div class="table-wrap"><table><thead><tr><th>分段</th><th class="num">Raw RankIC</th>'
-            '<th class="num">Raw ICIR</th><th class="num">Raw t_nw</th><th class="num">Clean RankIC</th>'
-            '<th class="num">Clean ICIR</th><th class="num">Clean t_nw</th><th class="num">|IC|净变化</th></tr></thead>'
+            f'<div class="table-wrap"><table><thead><tr><th>分段</th><th class="num">原始 {_term("RankIC")}</th>'
+            f'<th class="num">原始 {_term("ICIR")}</th><th class="num">原始校正 t 值</th>'
+            f'<th class="num">中性化后 {_term("RankIC")}</th><th class="num">中性化后 {_term("ICIR")}</th>'
+            '<th class="num">中性化后校正 t 值</th><th class="num">|RankIC| 净变化</th></tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table></div>'
         )
 
@@ -967,7 +1594,7 @@ def _render_sec2_quality_and_preprocess(view: FactorReportView) -> str:
         )
         parts.append(
             '<div class="table-wrap"><table><thead><tr><th class="num">年份</th><th class="num">初池样本行</th>'
-            '<th class="num">原始有效覆盖率</th><th class="num">清洗后有效覆盖率</th></tr></thead>'
+            '<th class="num">原始有效覆盖率</th><th class="num">中性化后有效覆盖率</th></tr></thead>'
             f'<tbody>{yrows}</tbody></table></div>'
         )
     return "".join(parts)
@@ -975,21 +1602,32 @@ def _render_sec2_quality_and_preprocess(view: FactorReportView) -> str:
 
 def _render_sec3_ic_and_decay(view: FactorReportView) -> str:
     parts: list[str] = [
-        f'<p class="lead">全部前向收益均在各切分内部独立计算（<code>{_esc(view.forward_entry_mode)}</code> 口径），'
-        '多日持有期（H &gt; 1）自动应用 lag = H - 1 的 Newey-West HAC 标准误校正自相关虚高。</p>'
+        f'<p class="lead">全部前向收益均在各切分内部独立计算（<b>{_esc(_fmt_entry_mode(view.forward_entry_mode))}</b>口径），'
+        '多日持有期（超过 1 日）自动应用 Newey-West 自相关校正，避免收益窗口重叠导致显著性虚高。</p>'
     ]
 
     # 多重检验试错卡
-    adj_p_s = f"{view.adjusted_p_value:.4g}" if view.adjusted_p_value is not None else "—"
+    adj_p_s = _fmt_p_value(view.adjusted_p_value)
     te_pt = _pick_split_pt(view, "test")
-    t_nw_s = _fmt_num(te_pt.get("rank_ic_t_stat") if te_pt else None, 2, signed=True)
+    t_nw_val = _opt_float(te_pt.get("rank_ic_t_stat")) if te_pt else None
+    t_nw_s = _fmt_num(t_nw_val, 2, signed=True)
     t_iid_s = _fmt_num(te_pt.get("rank_ic_t_stat_iid") if te_pt else None, 2, signed=True)
+    t_status_note = (
+        f"|t| ≥ {view.required_abs_t_stat:.2f} 通过"
+        if (t_nw_val is not None and abs(t_nw_val) >= view.required_abs_t_stat)
+        else (f"需 |t| ≥ {view.required_abs_t_stat:.2f} 未通过" if t_nw_val is not None else f"门槛 |t| ≥ {view.required_abs_t_stat:.2f}")
+    )
+    te_dec_obj = view.ic_decay_by_split.get("test") if isinstance(view.ic_decay_by_split, dict) else None
+    peak_h = (te_dec_obj or {}).get("peak_horizon") or view.primary_horizon
+    half_h = (te_dec_obj or {}).get("half_life_horizon")
+    half_h_str = _fmt_horizon(half_h) if half_h else "未衰减过半"
+
     parts.append(
         '<div class="env-grid">'
-        f'<div class="env"><div class="v">{view.n_trials}</div><div class="k">累计研究试错次数（n_trials，防数据窥探记账）</div></div>'
-        f'<div class="env gold"><div class="v">{_esc(t_nw_s)} <small>/ 要求 ≥ {view.required_abs_t_stat:.2f}</small></div><div class="k">Test H{view.primary_horizon} Newey-West t_nw（未校正 t_iid={_esc(t_iid_s)}）</div></div>'
-        f'<div class="env"><div class="v">{_esc(adj_p_s)}</div><div class="k">{_esc(view.multiple_testing_method)} 多重检验校正 p_adj（α=0.05）</div></div>'
-        f'<div class="env"><div class="v">H{_esc(str((view.ic_decay_by_split.get("test") or {}).get("peak_horizon") or view.primary_horizon))}</div><div class="k">Test 峰值持有期（半衰期：{_esc("H" + str((view.ic_decay_by_split.get("test") or {}).get("half_life_horizon")) if (view.ic_decay_by_split.get("test") or {}).get("half_life_horizon") else "未衰减过半")}）</div></div>'
+        f'<div class="env"><div class="v">{view.n_trials} 次</div><div class="k">累计研究试错次数（多重检验防数据窥探记账）</div></div>'
+        f'<div class="env gold"><div class="v">{("t = " + _esc(t_nw_s)) if t_nw_val is not None else "—"} <small>（{_esc(t_status_note)}）</small></div><div class="k">样本外 {_fmt_horizon(view.primary_horizon)} 校正 t 值（普通 t 值 {_esc(t_iid_s)}）</div></div>'
+        f'<div class="env"><div class="v">{_esc(adj_p_s)}</div><div class="k">{_esc(_fmt_mt_method(view.multiple_testing_method))} 多重检验校正 p 值（显著性水平 α = 0.05）</div></div>'
+        f'<div class="env"><div class="v">{_esc(_fmt_horizon(peak_h))}</div><div class="k">样本外峰值持有期（半衰期：{_esc(half_h_str)}）</div></div>'
         '</div>'
     )
 
@@ -997,7 +1635,7 @@ def _render_sec3_ic_and_decay(view: FactorReportView) -> str:
     rows: list[str] = []
     horizons_all: list[int] = []
     decay_by_sp: dict[str, dict[int, float | None]] = {}
-    for sp_lbl, sp_key in (("Train", "train"), ("Valid", "valid"), ("Test(OOS)", "test")):
+    for sp_lbl, sp_key in (("训练集", "train"), ("验证集", "valid"), ("样本外（测试集）", "test")):
         dec = view.ic_decay_by_split.get(sp_key)
         if not isinstance(dec, dict):
             continue
@@ -1011,7 +1649,7 @@ def _render_sec3_ic_and_decay(view: FactorReportView) -> str:
             ic_m = _opt_float(pt.get("rank_ic_mean"))
             decay_by_sp[sp_lbl][h] = (ic_m * view.direction) if ic_m is not None else None
             rows.append(
-                f'<tr><td><b>{sp_lbl}</b></td><td class="num">H{h:02d}</td>'
+                f'<tr><td><b>{sp_lbl}</b></td><td class="num">{_fmt_horizon(h)}</td>'
                 f'<td class="num">{int(pt.get("evaluated_days") or 0)}</td>'
                 f'<td class="num"><b>{_esc(_fmt_num(ic_m, 4, signed=True))}</b></td>'
                 f'<td class="num">{_esc(_fmt_num(pt.get("rank_ic_std"), 4))}</td>'
@@ -1023,16 +1661,17 @@ def _render_sec3_ic_and_decay(view: FactorReportView) -> str:
     if rows:
         parts.append(
             '<div class="table-wrap"><table><thead><tr><th>分段</th><th class="num">持有期</th>'
-            '<th class="num">有效日</th><th class="num">RankIC 均值</th><th class="num">IC 标准差</th>'
-            '<th class="num">ICIR</th><th class="num">Newey-West t_nw</th><th class="num">未校正 t_iid</th>'
+            f'<th class="num">有效交易日</th><th class="num">{_term("RankIC")} 均值</th><th class="num">RankIC 标准差</th>'
+            f'<th class="num">{_term("ICIR")}</th><th class="num">校正 t 值</th><th class="num">普通 t 值</th>'
             '<th class="num">同向胜率</th></tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table></div>'
         )
     else:
-        parts.append('<div class="empty">暂无 IC 评估指标记录。</div>')
+        parts.append('<div class="empty">暂无 RankIC 评估指标记录。</div>')
 
-    # 图 1：累计同向 RankIC 曲线（+ 60日滚动 IC 独立小图）
+    # 图 1：累计同向 RankIC 曲线（+ 60日滚动独立小图）
     h_key = str(view.primary_horizon)
+    h_cn = _fmt_horizon(view.primary_horizon)
     ic_pts = view.daily_ic_series.get(h_key) or (next(iter(view.daily_ic_series.values())) if view.daily_ic_series else [])
     regions = _split_regions_from_dict(view.split)
     if ic_pts:
@@ -1042,14 +1681,14 @@ def _render_sec3_ic_and_decay(view: FactorReportView) -> str:
             render_line_chart_svg(
                 [
                     {
-                        "label": f"同向累计 RankIC（H{h_key}, 方向{view.direction:+d}）",
+                        "label": f"同向累计 RankIC（{h_cn}，{_fmt_dir(view.direction, short=True)}）",
                         "points": cum_pts,
                         "color": "#e11d48",
                         "fill_rgba": "rgba(225,29,72,0.08)",
                         "stroke_width": 2.3,
                     }
                 ],
-                title=f"图 1A：全周期同向累计 RankIC 曲线（H{h_key}，标出 Train/Valid/Test 边界）",
+                title=f"图 1A：全周期同向累计 RankIC 曲线（{h_cn}，标出训练集 / 验证集 / 样本外边界）",
                 y_format="{:+.2f}",
                 ref_line=0.0,
                 ref_label="零轴",
@@ -1061,7 +1700,7 @@ def _render_sec3_ic_and_decay(view: FactorReportView) -> str:
                 render_line_chart_svg(
                     [
                         {
-                            "label": f"60 日滚动同向 RankIC（H{h_key}）",
+                            "label": f"60 日滚动同向 RankIC（{h_cn}）",
                             "points": roll_pts,
                             "color": "#2563eb",
                             "fill_rgba": "rgba(37,99,235,0.08)",
@@ -1069,7 +1708,7 @@ def _render_sec3_ic_and_decay(view: FactorReportView) -> str:
                         }
                     ],
                     height=220,
-                    title=f"图 1B：60 日滚动同向 RankIC 稳定性（检验近期是否衰减或反转）",
+                    title="图 1B：60 日滚动同向 RankIC 稳定性（检验近期是否衰减或反转）",
                     y_format="{:+.3f}",
                     ref_line=0.0,
                     ref_label="零轴",
@@ -1077,26 +1716,26 @@ def _render_sec3_ic_and_decay(view: FactorReportView) -> str:
                 )
             )
     else:
-        parts.append('<div class="empty">该档案未留存每日 RankIC 时序（如历史挖掘记录或早期档案），无法绘制累计 IC 曲线。</div>')
+        parts.append('<div class="empty">该档案未留存每日 RankIC 时序（如历史挖掘记录或早期档案），无法绘制累计曲线。</div>')
 
-    # 图 2：多持有期同向 IC 衰减分组柱图
+    # 图 2：多持有期同向 RankIC 衰减分组柱图
     horizons_all.sort()
     if len(horizons_all) >= 2:
-        cats = [f"H{h:02d}d" for h in horizons_all]
+        cats = [_fmt_horizon(h) for h in horizons_all]
         ser = [
             {
                 "label": sp_lbl,
                 "values": [decay_by_sp.get(sp_lbl, {}).get(h) for h in horizons_all],
                 "color": col,
             }
-            for sp_lbl, col in (("Train", "#2563eb"), ("Valid", "#d97706"), ("Test(OOS)", "#e11d48"))
+            for sp_lbl, col in (("训练集", "#2563eb"), ("验证集", "#d97706"), ("样本外（测试集）", "#e11d48"))
             if sp_lbl in decay_by_sp
         ]
         parts.append(
             render_bar_chart_svg(
                 cats,
                 ser,
-                title=f"图 2：多持有期同向 RankIC 衰减剖面（方向 {view.direction:+d}，越高越强）",
+                title=f"图 2：多持有期同向 RankIC 衰减剖面（{_fmt_dir(view.direction, short=True)}，越高越强）",
                 y_format="{:+.3f}",
             )
         )
@@ -1105,6 +1744,7 @@ def _render_sec3_ic_and_decay(view: FactorReportView) -> str:
 
 def _render_sec4_yearly_ic(view: FactorReportView) -> str:
     h_key = str(view.primary_horizon)
+    h_cn = _fmt_horizon(view.primary_horizon)
     yr_rows = view.yearly_ic_by_horizon.get(h_key) or (
         next(iter(view.yearly_ic_by_horizon.values())) if view.yearly_ic_by_horizon else []
     )
@@ -1116,20 +1756,20 @@ def _render_sec4_yearly_ic(view: FactorReportView) -> str:
 
     def _infer_split_tag(row: Mapping[str, Any]) -> str:
         if row.get("split_tag"):
-            return str(row["split_tag"])
+            return _fmt_split(row["split_tag"])
         yr = str(row.get("year") or "")[:4]
         if tr_end_yr and yr <= tr_end_yr:
-            return "Train"
+            return "训练集"
         if va_end_yr and yr <= va_end_yr:
-            return "Valid"
-        return "Test(OOS)"
+            return "验证集"
+        return "样本外（测试集）"
 
     consistent_cnt = sum(1 for r in yr_rows if (_opt_float(r.get("rank_ic_mean")) or 0.0) * view.direction > 0)
     cons_rate = consistent_cnt / float(len(yr_rows))
 
     parts: list[str] = [
-        f'<p class="lead">按自然年逐年拆解 H{h_key} RankIC 与 ICIR：全期 {len(yr_rows)} 个子期中，'
-        f'与 Train 方向（{view.direction:+d}）一致的有 <b>{consistent_cnt}</b> 期（一致率 <b>{cons_rate:.1%}</b>）。</p>'
+        f'<p class="lead">按自然年逐年拆解 {h_cn} {_term("RankIC")} 与 {_term("ICIR")}：全周期 {len(yr_rows)} 个子期中，'
+        f'与训练集方向（{_esc(_fmt_dir(view.direction, short=True))}）一致的有 <b>{consistent_cnt}</b> 期（一致率 <b>{cons_rate:.1%}</b>）。</p>'
     ]
 
     cats = [str(r["year"]) for r in yr_rows]
@@ -1142,13 +1782,15 @@ def _render_sec4_yearly_ic(view: FactorReportView) -> str:
             cats,
             [
                 {
-                    "label": f"分年同向 RankIC（H{h_key}）",
+                    "label": f"分年同向 RankIC（{h_cn}）",
                     "values": dir_vals,
                     "pos_color": "#e11d48",
                     "neg_color": "#16a34a",
+                    "pos_label": "同向有效",
+                    "neg_label": "当年反转",
                 }
             ],
-            title=f"图 3：分年度同向 RankIC 稳定性（红=同向有效，绿=当年反转）",
+            title=f"图 3：分年度同向有效 RankIC（已按做多方向折算：红=同向有效，绿=当年反转）",
             y_format="{:+.3f}",
         )
     )
@@ -1169,7 +1811,7 @@ def _render_sec4_yearly_ic(view: FactorReportView) -> str:
         )
     parts.append(
         '<div class="table-wrap"><table><thead><tr><th class="num">年份/子期</th><th>所属分段</th>'
-        '<th class="num">有效交易日</th><th class="num">RankIC 均值</th><th class="num">ICIR</th>'
+        f'<th class="num">有效交易日</th><th class="num">{_term("RankIC")} 均值</th><th class="num">{_term("ICIR")}</th>'
         '<th class="num">同向胜率</th><th>方向一致性</th></tr></thead>'
         f'<tbody>{"".join(tbl_rows)}</tbody></table></div>'
     )
@@ -1177,9 +1819,11 @@ def _render_sec4_yearly_ic(view: FactorReportView) -> str:
 
 
 def _render_sec5_quantiles_and_nav(view: FactorReportView) -> str:
+    long_g_q5 = "Q5" if view.direction >= 0 else "Q1"
+    short_g_q5 = "Q1" if view.direction >= 0 else "Q5"
     parts: list[str] = [
-        f'<p class="lead">按纯净因子值升序切分为 Q1/D01（低值）→ Q5/D10（高值），结合 Train 方向（{view.direction:+d}）'
-        '检验单调阶梯与纯多头顶组锐度，杜绝只靠做空暴跌撑起 IC 的假多头陷阱。</p>'
+        f'<p class="lead">按中性化后因子值升序切分为 Q1 / D01（低值）→ Q5 / D10（高值），结合训练集盲定方向（{_esc(_fmt_dir(view.direction, short=True))}）'
+        f'检验单调阶梯与纯多头顶组锐度，杜绝只靠做空暴跌撑起 {_term("RankIC")} 的假多头陷阱。</p>'
     ]
 
     # 多空归因卡
@@ -1191,22 +1835,22 @@ def _render_sec5_quantiles_and_nav(view: FactorReportView) -> str:
         l_share = _opt_float(te_attr.get("long_contribution_share"))
         cards = [
             f'<div class="env gold"><div class="v">{_fmt_pct_span(l_ex, 3)}</div>'
-            f'<div class="k">Test 做多顶组（{_esc(te_attr.get("long_group"))}）期均超初池等权（胜率 {_esc(_fmt_ratio_pct(te_attr.get("long_beat_ew_rate")))}）</div></div>',
+            f'<div class="k">样本外做多顶组（{_esc(te_attr.get("long_group") or long_g_q5)}）相对初池等权期均超额（跑赢胜率 {_esc(_fmt_ratio_pct(te_attr.get("long_beat_ew_rate")))}）</div></div>',
             f'<div class="env"><div class="v">{_fmt_pct_span(s_ex, 3)}</div>'
-            f'<div class="k">Test 做空底组（{_esc(te_attr.get("short_group"))}）期均相对初池等权</div></div>',
+            f'<div class="k">样本外做空底组（{_esc(te_attr.get("short_group") or short_g_q5)}）相对初池等权期均超额</div></div>',
             f'<div class="env"><div class="v">{_esc(_fmt_ratio_pct(l_share, 0))}</div>'
-            f'<div class="k">多头端贡献占比（&lt;30% 则警惕空头驱动型排雷因子）</div></div>',
+            f'<div class="k">多头端贡献占比（低于 30% 需警惕空头驱动型排雷因子）</div></div>',
         ]
         if isinstance(te_attr10, dict):
             cards.append(
                 f'<div class="env"><div class="v">{_fmt_pct_span(te_attr10.get("long_excess_ew_pct"), 3)}</div>'
-                f'<div class="k">Test 十分组顶组（{_esc(te_attr10.get("long_group"))}）期均超初池（胜率 {_esc(_fmt_ratio_pct(te_attr10.get("long_beat_ew_rate")))}）</div></div>'
+                f'<div class="k">样本外十分组顶组（{_esc(te_attr10.get("long_group"))}）相对初池等权期均超额（跑赢胜率 {_esc(_fmt_ratio_pct(te_attr10.get("long_beat_ew_rate")))}）</div></div>'
             )
         parts.append(f'<div class="env-grid">{"".join(cards)}</div>')
 
     # 五分组明细表
     q5_rows: list[str] = []
-    for sp_lbl, sp_key in (("Train", "train"), ("Valid", "valid"), ("Test(OOS)", "test")):
+    for sp_lbl, sp_key in (("训练集", "train"), ("验证集", "valid"), ("样本外（测试集）", "test")):
         hm = view.quantiles_5.get(sp_key)
         if not isinstance(hm, dict):
             continue
@@ -1218,30 +1862,34 @@ def _render_sec5_quantiles_and_nav(view: FactorReportView) -> str:
             if len(means) < 5:
                 continue
             q5_rows.append(
-                f'<tr><td><b>{sp_lbl}</b></td><td class="num">H{int(h_str):02d}</td>'
+                f'<tr><td><b>{sp_lbl}</b></td><td class="num">{_fmt_horizon(h_str)}</td>'
                 + "".join(f'<td class="num">{_fmt_pct_span(means[i], 3)}</td>' for i in range(5))
                 + f'<td class="num"><b>{_fmt_pct_span(q.get("directional_spread_pct"), 3)}</b></td>'
                 + f'<td class="num"><b>{_esc(_fmt_num(q.get("directional_monotonicity"), 3, signed=True))}</b></td></tr>'
             )
     if q5_rows:
+        q1_th = "Q1 最低（做空底组）" if view.direction >= 0 else "Q1 最低（做多顶组）"
+        q5_th = "Q5 最高（做多顶组）" if view.direction >= 0 else "Q5 最高（做空底组）"
         parts.append(
             '<h3>5.1 五分组期均收益与单调性明细</h3>'
+            f'<p class="small muted">口径区别：上方卡片为做多顶组 / 做空底组<b>相对初池等权的超额收益</b>；'
+            f'下表为各分组<b>未扣费绝对期均收益</b>（按当前方向，<b>{long_g_q5} 为做多顶组</b>、<b>{short_g_q5} 为做空底组</b>）。</p>'
             '<div class="table-wrap"><table><thead><tr><th>分段</th><th class="num">持有期</th>'
-            '<th class="num">Q1(最低)</th><th class="num">Q2</th><th class="num">Q3</th>'
-            '<th class="num">Q4</th><th class="num">Q5(最高)</th><th class="num">同向多空差</th>'
+            f'<th class="num">{q1_th}</th><th class="num">Q2</th><th class="num">Q3</th>'
+            f'<th class="num">Q4</th><th class="num">{q5_th}</th><th class="num">同向多空差</th>'
             '<th class="num">同向单调性</th></tr></thead>'
             f'<tbody>{"".join(q5_rows)}</tbody></table></div>'
         )
     else:
         parts.append('<div class="empty">暂无五分组评估数据。</div>')
 
-    # 图 4：五分组日频 H=1 next_open 无摩擦累计净值曲线
+    # 图 4：五分组日频无摩擦累计净值曲线（y_floor=0.0 禁止净值 Y 轴出现负数）
     qnav = view.quantile_nav_series
     qnav_pts = qnav.get("points") if isinstance(qnav, dict) else None
     if isinstance(qnav_pts, list) and len(qnav_pts) >= 2:
         regions = _split_regions_from_dict(view.split)
-        long_g = str(qnav.get("long_group") or ("Q5" if view.direction >= 0 else "Q1"))
-        short_g = str(qnav.get("short_group") or ("Q1" if view.direction >= 0 else "Q5"))
+        long_g = str(qnav.get("long_group") or long_g_q5)
+        short_g = str(qnav.get("short_group") or short_g_q5)
         q_colors = {"Q1": "#16a34a", "Q2": "#0d9488", "Q3": "#94a3b8", "Q4": "#2563eb", "Q5": "#e11d48"}
         if view.direction < 0:
             q_colors = {"Q1": "#e11d48", "Q2": "#2563eb", "Q3": "#94a3b8", "Q4": "#0d9488", "Q5": "#16a34a"}
@@ -1259,7 +1907,7 @@ def _render_sec5_quantiles_and_nav(view: FactorReportView) -> str:
             )
         series.append(
             {
-                "label": "初池等权(EW)",
+                "label": "初池等权基准",
                 "color": "#475569",
                 "dashed": True,
                 "stroke_width": 1.7,
@@ -1270,19 +1918,21 @@ def _render_sec5_quantiles_and_nav(view: FactorReportView) -> str:
             render_line_chart_svg(
                 series,
                 height=310,
-                title="图 4：五分组（Q1–Q5）与初池等权无摩擦累计净值曲线（H=1 日频 next_open 复利）",
+                title="图 4：五分组（Q1–Q5）与初池等权无摩擦累计净值曲线（1日次日开盘成交复利）",
                 y_format="{:.2f}",
                 ref_line=1.0,
                 ref_label="初始净值 1.00",
+                y_floor=0.0,
                 regions=regions,
             )
         )
-        if qnav.get("note"):
-            parts.append(f'<p class="small muted">口径说明：{_esc(qnav["note"])}（无摩擦理论净值，扣费实盘撮合见第 6 章）。</p>')
+        parts.append(
+            '<p class="small muted">口径说明：按每日次日开盘成交 1 日无摩擦等权复利净值计算（理论分层效果，扣费实盘撮合见第 6 章）。</p>'
+        )
     else:
         parts.append('<div class="empty">该档案未采集日频分组净值时序，无法绘制分组净值曲线。</div>')
 
-    # 图 5：Test(OOS) 十分组相对初池等权超额阶梯柱图
+    # 图 5：样本外十分组相对初池等权超额阶梯柱图
     q10_te = view.quantiles_10.get("test") if isinstance(view.quantiles_10, dict) else None
     if isinstance(q10_te, dict) and q10_te:
         h_sel = str(view.primary_horizon) if str(view.primary_horizon) in q10_te else sorted(q10_te.keys(), key=lambda x: int(x))[-1]
@@ -1294,13 +1944,15 @@ def _render_sec5_quantiles_and_nav(view: FactorReportView) -> str:
                     [f"D{i:02d}" for i in range(1, 11)],
                     [
                         {
-                            "label": f"Test H{h_sel} 超初池等权 (%)",
+                            "label": f"样本外 {_fmt_horizon(h_sel)} 相对初池超额",
                             "values": [float(v) for v in exs],
                             "pos_color": "#e11d48",
                             "neg_color": "#16a34a",
+                            "pos_label": "跑赢初池",
+                            "neg_label": "跑输初池",
                         }
                     ],
-                    title=f"图 5：样本外（Test）十分组 D01→D10 相对初池等权期均超额（H{h_sel}d，单调性 {_fmt_num(q10.get('directional_monotonicity'), 3, signed=True)}）",
+                    title=f"图 5：样本外十分组 D01→D10 相对初池等权期均超额（{_fmt_horizon(h_sel)}，同向单调性 {_fmt_num(q10.get('directional_monotonicity'), 3, signed=True)}）",
                     y_format="{:+.2f}%",
                 )
             )
@@ -1309,7 +1961,7 @@ def _render_sec5_quantiles_and_nav(view: FactorReportView) -> str:
 
 def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
     parts: list[str] = [
-        '<p class="lead">真实撮合终极验真：严格计入印花税、佣金、1x/2x 双边滑点、A股 T+1、主板 100 股/科创板 200 股整手、'
+        '<p class="lead">真实撮合终极验真：严格计入印花税、佣金、1 倍 / 2 倍双边滑点、A股 T+1、主板 100 股 / 科创板 200 股整手、'
         '涨跌停拒单与跨日顺延卖出，并对标含分红再投资的中证 1000 全收益基准（H00852.CSI）。</p>'
     ]
 
@@ -1319,34 +1971,43 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
         ac = st.get("rank_autocorr") or {}
         parts.append(
             '<div class="env-grid">'
-            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_1"), 3))}</div><div class="k">纯信号截面秩自相关 Lag-1（越接近 1 信号越稳定）</div></div>'
-            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_5"), 3))}</div><div class="k">纯信号截面秩自相关 Lag-5</div></div>'
-            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_20"), 3))}</div><div class="k">纯信号截面秩自相关 Lag-20</div></div>'
-            f'<div class="env"><div class="v">{_esc(_fmt_num(st.get("mean_top_n_daily_turnover_pct"), 1, suffix="%"))}</div><div class="k">无 Buffer 每日 Top-{int(st.get("top_n_ref") or 50)} 纯信号单边替换率</div></div>'
+            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_1"), 3))}</div><div class="k">纯信号隔 1 日截面秩自相关（越接近 1 越稳定）</div></div>'
+            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_5"), 3))}</div><div class="k">纯信号隔 5 日截面秩自相关</div></div>'
+            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_20"), 3))}</div><div class="k">纯信号隔 20 日截面秩自相关</div></div>'
+            f'<div class="env"><div class="v">{_esc(_fmt_num(st.get("mean_top_n_daily_turnover_pct"), 1, suffix="%"))}</div><div class="k">无缓冲每日持股 {int(st.get("top_n_ref") or 50)} 只纯信号单边替换率</div></div>'
             '</div>'
         )
 
     if not view.backtests:
-        parts.append('<div class="empty">本次运行未包含扣费组合回测结果（run_backtest=False 或档案缺失）。</div>')
+        parts.append('<div class="empty">本次运行未包含扣费组合回测结果（研究时未开启组合回测或档案未采集）。</div>')
         return "".join(parts)
 
     # 汇总表
     bt_rows: list[str] = []
     for bt in view.backtests:
-        win_lbl = {"is": "IS 样本内", "oos": "OOS 样本外", "full": "Full 全周期"}.get(str(bt.get("window_name") or ""), str(bt.get("window_name") or ""))
+        win_lbl = _fmt_split(bt.get("window_name"))
+        ex_dd_s = str(bt.get("excess_max_drawdown_start") or "").strip()
+        ex_dd_e = str(bt.get("excess_max_drawdown_end") or "").strip()
+        ex_dd_range = f'<div class="sub-note">{_esc(ex_dd_s)} 至 {_esc(ex_dd_e)}</div>' if (ex_dd_s or ex_dd_e) else ""
         ex_dd = (
-            f'{float(bt["excess_max_drawdown_pct"]):.2f}%<div class="sub-note">{_esc(bt.get("excess_max_drawdown_start") or "")}..{_esc(bt.get("excess_max_drawdown_end") or "")}</div>'
+            f'{float(bt["excess_max_drawdown_pct"]):.2f}%{ex_dd_range}'
             if _is_finite(bt.get("excess_max_drawdown_pct"))
             else "—"
         )
-        ind_str = (
-            f'{bt.get("mean_max_industry_count")} 只（峰值 {bt.get("max_industry_count")} 只 / {bt.get("mean_top1_industry_pct")}%）'
-            if bt.get("mean_max_industry_count") is not None
-            else "—"
-        )
+        mean_cnt = _opt_float(bt.get("mean_max_industry_count"))
+        max_cnt = bt.get("max_industry_count")
+        mean_pct = _opt_float(bt.get("mean_top1_industry_pct"))
+        if mean_cnt is not None:
+            pct_part = f"（占 {mean_pct:.1f}%）" if mean_pct is not None else ""
+            peak_part = f"｜峰值 {int(max_cnt)} 只" if _is_finite(max_cnt) else ""
+            ind_str = f"日均 {mean_cnt:.2f} 只{pct_part}{peak_part}"
+        else:
+            ind_str = "—"
+        slip_mult_s = f"{float(bt.get('slippage_mult') or 1.0):.0f}"
+        slip_bps_s = f"{float(bt.get('slippage_bps') or 10.0):.0f}"
         bt_rows.append(
-            f'<tr><td><b>{_esc(win_lbl)}</b><div class="sub-note">{_esc(bt.get("start_date"))}..{_esc(bt.get("end_date"))}</div></td>'
-            f'<td class="num">{float(bt.get("slippage_mult") or 1.0):.0f}x ({float(bt.get("slippage_bps") or 10.0):.0f}bp)</td>'
+            f'<tr><td><b>{_esc(win_lbl)}</b><div class="sub-note">{_esc(bt.get("start_date"))} 至 {_esc(bt.get("end_date"))}</div></td>'
+            f'<td class="num">{slip_mult_s} 倍（{slip_bps_s}{_term("bp")}）</td>'
             f'<td class="num">{_fmt_pct_span(bt.get("annualized_return_pct"))}</td>'
             f'<td class="num">{_esc(_fmt_num(bt.get("sharpe_ratio"), 2, signed=True))}</td>'
             f'<td class="num">{_esc(_fmt_num(bt.get("max_drawdown_pct"), 2, suffix="%"))}</td>'
@@ -1354,18 +2015,29 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
             f'<td class="num"><b>{_esc(_fmt_num(bt.get("information_ratio"), 3, signed=True))}</b></td>'
             f'<td class="num">{ex_dd}</td>'
             f'<td class="num">{_esc(_fmt_num(bt.get("annualized_turnover_pct"), 1, suffix="%"))}<div class="sub-note">双边 {_esc(_fmt_num(bt.get("bilateral_annualized_turnover_pct"), 1, suffix="%"))}</div></td>'
-            f'<td class="small">{ind_str}</td></tr>'
+            f'<td class="small">{_esc(ind_str)}</td></tr>'
         )
     parts.append(
-        '<h3>6.1 IS / OOS / Full 扣费回测与双倍滑点压测</h3>'
+        '<h3>6.1 样本内 / 样本外 / 全周期扣费回测与双倍滑点压测</h3>'
         '<div class="table-wrap"><table><thead><tr><th>回测窗口</th><th class="num">滑点压测</th>'
-        '<th class="num">年化收益</th><th class="num">夏普(Rf=2%)</th><th class="num">最大回撤</th>'
-        '<th class="num">超额年化</th><th class="num">超额 IR</th><th class="num">超额最大回撤</th>'
-        '<th class="num">单边/双边年化换手</th><th>头部行业集中度</th></tr></thead>'
+        '<th class="num">年化收益</th><th class="num">夏普比率（无风险 2%）</th><th class="num">最大回撤</th>'
+        '<th class="num">年化超额</th><th class="num">超额信息比率</th><th class="num">超额最大回撤</th>'
+        '<th class="num">单边 / 双边年化换手</th><th>头部行业集中度</th></tr></thead>'
         f'<tbody>{"".join(bt_rows)}</tbody></table></div>'
     )
 
-    # 全收益 vs 价格指数分红差说明 + 拒单明细
+    # 若样本外回测起点早于第 1.2 节统计样本外起点（含隔离带缓冲），显式说明原因避免误解
+    test_split_start = str((view.split.get("test") or {}).get("start_date") or "")
+    oos_bt_ref = _pick_bt(view, "oos", 1.0) or _pick_bt(view, "oos", 2.0)
+    oos_bt_start = str(oos_bt_ref.get("start_date") or "") if oos_bt_ref else ""
+    if test_split_start and oos_bt_start and oos_bt_start < test_split_start:
+        parts.append(
+            f'<p class="small muted">口径说明：样本外扣费回测自 <b>{_esc(oos_bt_start)}</b> 起无缝衔接验证集之后（涵盖验证集与测试集之间的隔离带缓冲期），'
+            f'比第 1.2 节统计样本外起点（<b>{_esc(test_split_start)}</b>）提前数个交易日，目的是完整经历跨期行情、避免跳过隔离带窗口；'
+            '因因子方向仅由训练集盲定，不存在未来信息泄漏。</p>'
+        )
+
+    # 全收益 vs 价格指数分红差说明
     full_1x = _pick_bt(view, "full", 1.0) or _pick_bt(view, "oos", 1.0) or view.backtests[0]
     full_2x = _pick_bt(view, "full", 2.0) or _pick_bt(view, "oos", 2.0)
     if full_1x.get("price_benchmark_code") and _is_finite(full_1x.get("price_benchmark_annualized_return_pct")) and _is_finite(full_1x.get("benchmark_annualized_return_pct")):
@@ -1374,24 +2046,25 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
         div_diff = tr_ann - px_ann
         parts.append(
             f'<p class="notice-bar"><strong>全收益基准核对</strong>：主对标 <code>{_esc(full_1x["benchmark_code"])}</code> '
-            f'年化 {tr_ann:+.2f}% vs 不含分红价格指数 <code>{_esc(full_1x["price_benchmark_code"])}</code> 年化 {px_ann:+.2f}%'
+            f'年化 {tr_ann:+.2f}% 对比不含分红价格指数 <code>{_esc(full_1x["price_benchmark_code"])}</code> 年化 {px_ann:+.2f}%'
             f'（年化分红再投资差 <b>{div_diff:+.2f}%</b>，严禁用价格指数虚增超额）。</p>'
         )
 
-    # 净值与超额曲线图
+    # 净值与超额曲线图（y_floor=0.0 禁止净值 Y 轴出现负数）
     curve_1x = full_1x.get("nav_curve") or []
     curve_2x = (full_2x.get("nav_curve") or []) if full_2x else []
     regions = _split_regions_from_dict(view.split)
     if len(curve_1x) >= 2:
+        win_cn = _fmt_split(full_1x.get("window_name"))
         nav_series = [
             {
-                "label": f"组合净值 ({full_1x.get('window_name', '').upper()} 1x滑点)",
+                "label": f"组合净值（{win_cn} · 1 倍滑点）",
                 "color": "#e11d48",
                 "stroke_width": 2.3,
                 "points": [(str(p["d"]), float(p["nav"])) for p in curve_1x if _is_finite(p.get("nav"))],
             },
             {
-                "label": f"基准净值 ({full_1x.get('benchmark_code', '基准')})",
+                "label": f"基准净值（{full_1x.get('benchmark_code', '基准')}）",
                 "color": "#475569",
                 "dashed": True,
                 "stroke_width": 1.8,
@@ -1401,7 +2074,7 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
         if len(curve_2x) >= 2:
             nav_series.append(
                 {
-                    "label": "组合净值 (2x双倍滑点压测)",
+                    "label": "组合净值（2 倍滑点压测）",
                     "color": "#d97706",
                     "stroke_width": 1.8,
                     "points": [(str(p["d"]), float(p["nav"])) for p in curve_2x if _is_finite(p.get("nav"))],
@@ -1411,10 +2084,11 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
             render_line_chart_svg(
                 nav_series,
                 height=300,
-                title=f"图 6A：纯多头扣费归一化净值 vs {full_1x.get('benchmark_code', '基准')} 曲线（基准 1.00）",
+                title=f"图 6A：纯多头扣费归一化净值对比 {full_1x.get('benchmark_code', '基准')} 曲线（初始 1.00）",
                 y_format="{:.2f}",
                 ref_line=1.0,
                 ref_label="初始净值 1.00",
+                y_floor=0.0,
                 regions=regions,
             )
         )
@@ -1422,7 +2096,7 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
         if len(ex_pts_1x) >= 2:
             ex_series = [
                 {
-                    "label": "相对全收益超额净值 (1x滑点)",
+                    "label": "相对全收益超额净值（1 倍滑点）",
                     "color": "#e11d48",
                     "fill_rgba": "rgba(225,29,72,0.09)",
                     "stroke_width": 2.3,
@@ -1433,7 +2107,7 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
             if len(ex_pts_2x) >= 2:
                 ex_series.append(
                     {
-                        "label": "相对全收益超额净值 (2x双倍滑点)",
+                        "label": "相对全收益超额净值（2 倍滑点）",
                         "color": "#2563eb",
                         "dashed": True,
                         "stroke_width": 1.9,
@@ -1444,10 +2118,11 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
                 render_line_chart_svg(
                     ex_series,
                     height=250,
-                    title="图 6B：相对全收益基准累计超额净值曲线（检验 1x / 2x 滑点下超额持续性）",
+                    title="图 6B：相对全收益基准累计超额净值曲线（检验 1 倍 / 2 倍滑点超额持续性）",
                     y_format="{:.2f}",
                     ref_line=1.0,
                     ref_label="超额基准 1.00",
+                    y_floor=0.0,
                     regions=regions,
                 )
             )
@@ -1457,7 +2132,7 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
     # 分年超额明细
     yr_bt = full_1x.get("yearly_breakdown") or []
     if yr_bt:
-        parts.append('<h3>6.2 全周期分年度扣费超额拆解（1x 滑点）</h3>')
+        parts.append('<h3>6.2 全周期分年度扣费超额拆解（1 倍滑点）</h3>')
         yrows = "".join(
             f'<tr><td class="num"><b>{_esc(r["year"])}</b></td>'
             f'<td class="num">{int(r.get("days") or 0)}</td>'
@@ -1471,16 +2146,16 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
         parts.append(
             '<div class="table-wrap"><table><thead><tr><th class="num">年份</th><th class="num">交易日</th>'
             '<th class="num">策略收益</th><th class="num">基准收益</th><th class="num">超额收益</th>'
-            '<th class="num">年度 IR</th><th class="num">年度超额最大回撤</th></tr></thead>'
+            '<th class="num">年度超额信息比率</th><th class="num">年度超额最大回撤</th></tr></thead>'
             f'<tbody>{yrows}</tbody></table></div>'
         )
 
-    # 拒单原因分类统计
+    # 拒单原因分类统计（只显示中文说明，英文枚举仅留悬停提示，严禁重复打印）
     rej_map = full_1x.get("rejected_by_reason") or {}
     if rej_map:
         parts.append('<h3>6.3 真实交易约束与拒单原因拆解</h3>')
         rrows = "".join(
-            f'<tr><td><b>{_esc(REJECT_REASON_LABELS.get(k, k))}</b> <code>{_esc(k)}</code></td><td class="num">{int(v):,}</td></tr>'
+            f'<tr><td title="{_esc(k)}"><b>{_esc(_reject_reason_label(k))}</b></td><td class="num">{int(v):,}</td></tr>'
             for k, v in rej_map.items()
         )
         parts.append(
@@ -1510,12 +2185,12 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
                 f'<td class="num">{_esc(_fmt_num(item.get("median"), 2))}</td>'
                 f'<td class="num">{_esc(_fmt_num(item.get("p95"), 2))}</td>'
                 f'<td class="num">{_esc(_fmt_num(item.get("target_percentile_rank"), 1, suffix="%"))}</td>'
-                f'<td class="num">{_esc(_fmt_num(item.get("empirical_p_value"), 4))}</td></tr>'
+                f'<td class="num">{_esc(_fmt_p_value(item.get("empirical_p_value")))}</td></tr>'
             )
         parts.append(
-            f'<p class="note">同一初池与撮合风控下运行 {int(rb.get("n_trials") or 0)} 次等权随机选股（seed={rb.get("seed")}），验证超额确实来自选股核而非初池红利：</p>'
+            f'<p class="note">同一初池与撮合风控下运行 {int(rb.get("n_trials") or 0)} 次等权随机选股（随机种子 {rb.get("seed")}），验证超额确实来自选股能力而非初池红利：</p>'
             '<div class="table-wrap"><table><thead><tr><th>指标</th><th class="num">目标因子</th>'
-            '<th class="num">随机中位</th><th class="num">随机 P95</th><th class="num">经验分位排名</th>'
+            '<th class="num">随机中位数</th><th class="num">随机 95% 分位</th><th class="num">经验分位排名</th>'
             '<th class="num">单侧经验 p 值</th></tr></thead>'
             f'<tbody>{"".join(rb_rows)}</tbody></table></div>'
         )
@@ -1532,9 +2207,10 @@ def _render_sec7_neighborhood_and_corr(view: FactorReportView) -> str:
         for r in view.compare_rows:
             tag = ' <span class="badge b-gold">主报告</span>' if r.get("is_primary") else ""
             v_cls = VERDICT_META.get(str(r.get("verdict") or "unrated"), ("", "", "b-watch"))[2]
+            c_dir = int(r.get("direction") or 1)
             c_rows.append(
                 f'<tr><td><b>{_esc(r["factor_id"])}</b>{tag}<div class="sub-note">{_esc(r.get("factor_name") or "")}</div></td>'
-                f'<td class="num">{int(r.get("direction") or 1):+d}</td>'
+                f'<td class="num">{_esc(_fmt_dir(c_dir, short=True))}</td>'
                 f'<td class="num">{_esc(_fmt_num(r.get("train_ic"), 4, signed=True))}</td>'
                 f'<td class="num"><b>{_esc(_fmt_num(r.get("test_ic"), 4, signed=True))}</b></td>'
                 f'<td class="num">{_esc(_fmt_num(r.get("test_t_nw"), 2, signed=True))}</td>'
@@ -1545,29 +2221,29 @@ def _render_sec7_neighborhood_and_corr(view: FactorReportView) -> str:
                 f'<td><span class="badge {v_cls}">{_esc(r.get("verdict_label") or r.get("verdict"))}</span></td></tr>'
             )
         parts.append(
-            '<div class="table-wrap"><table><thead><tr><th>对照因子 / 参数档</th><th class="num">方向</th>'
-            '<th class="num">Train IC</th><th class="num">Test IC</th><th class="num">Test t_nw</th>'
-            '<th class="num">5组单调</th><th class="num">OOS 1x超额</th><th class="num">OOS 2x超额</th>'
-            '<th class="num">单边换手</th><th>定性评级</th></tr></thead>'
+            f'<div class="table-wrap"><table><thead><tr><th>对照因子 / 参数档</th><th class="num">方向</th>'
+            f'<th class="num">训练集 {_term("RankIC")}</th><th class="num">样本外 {_term("RankIC")}</th><th class="num">样本外校正 t 值</th>'
+            '<th class="num">五分组单调性</th><th class="num">样本外 1 倍滑点超额</th><th class="num">样本外 2 倍滑点超额</th>'
+            '<th class="num">单边年化换手</th><th>定性评级</th></tr></thead>'
             f'<tbody>{"".join(c_rows)}</tbody></table></div>'
         )
         if len(view.compare_rows) >= 2:
             parts.append(
                 render_bar_chart_svg(
-                    [str(r["factor_id"]) for r in view.compare_rows],
+                    [str(r.get("factor_name") or r["factor_id"]) for r in view.compare_rows],
                     [
                         {
-                            "label": "OOS 1x 年化超额 (%)",
+                            "label": "样本外 1 倍滑点年化超额 (%)",
                             "values": [r.get("oos_1x_excess_ann") for r in view.compare_rows],
                             "color": "#e11d48",
                         },
                         {
-                            "label": "OOS 2x 年化超额 (%)",
+                            "label": "样本外 2 倍滑点年化超额 (%)",
                             "values": [r.get("oos_2x_excess_ann") for r in view.compare_rows],
                             "color": "#2563eb",
                         },
                     ],
-                    title="参数邻域 / 同族对照：OOS 1x vs 2x 年化超额（检验参数高原）",
+                    title="参数邻域 / 同族对照：样本外 1 倍 vs 2 倍滑点年化超额（检验参数高原）",
                     y_format="{:+.1f}%",
                 )
             )
@@ -1575,7 +2251,7 @@ def _render_sec7_neighborhood_and_corr(view: FactorReportView) -> str:
     if view.neighbor_backtests:
         has_any_nb = True
         nb_rows = "".join(
-            f'<tr><td><b>Top-{bt.get("top_n")} / Buffer-{bt.get("buffer_size")}</b> ({_esc(str(bt.get("window_name") or "").upper())} {float(bt.get("slippage_mult") or 1):.0f}x)</td>'
+            f'<tr><td><b>持股 {bt.get("top_n")} 只 / 缓冲前 {bt.get("buffer_size")} 名</b>（{_esc(_fmt_split(bt.get("window_name")))} · {float(bt.get("slippage_mult") or 1):.0f} 倍滑点）</td>'
             f'<td class="num">{_fmt_pct_span(bt.get("annualized_return_pct"))}</td>'
             f'<td class="num"><b>{_fmt_pct_span(bt.get("excess_annualized_return_pct"))}</b></td>'
             f'<td class="num">{_esc(_fmt_num(bt.get("information_ratio"), 3, signed=True))}</td>'
@@ -1584,52 +2260,59 @@ def _render_sec7_neighborhood_and_corr(view: FactorReportView) -> str:
         )
         parts.append(
             '<h4>组合执行档位邻域对照</h4>'
-            '<div class="table-wrap"><table><thead><tr><th>档位与窗口</th><th class="num">年化收益</th>'
-            '<th class="num">年化超额</th><th class="num">超额 IR</th><th class="num">单边换手</th></tr></thead>'
+            '<div class="table-wrap"><table><thead><tr><th>持仓档位与窗口</th><th class="num">年化收益</th>'
+            '<th class="num">年化超额</th><th class="num">超额信息比率</th><th class="num">单边年化换手</th></tr></thead>'
             f'<tbody>{nb_rows}</tbody></table></div>'
         )
 
     if not has_any_nb:
         parts.append(
-            '<div class="empty">本次未附带参数邻域对照（未运行组合对照档位，导出时亦未传入 compare_study_ids）。'
-            '复核拟入库候选因子时建议传入同族不同窗口档案核验参数高原。</div>'
+            '<div class="empty">本次未附带参数邻域对照（未运行多档持仓对照，导出时亦未指定同族对比档案）。'
+            '复核拟入库候选因子时，建议补充同族不同窗口档案核验参数高原。</div>'
         )
 
-    # 7.2 相关性排重
+    # 7.2 相关性排重（全部附中文因子名）
     parts.append('<h3>7.2 样本内相关性排重与正交增量诊断（防重复堆料）</h3>')
     corr = view.correlations
     if isinstance(corr, dict) and (corr.get("anchor_corrs") or corr.get("style_corrs")):
-        scope = str(corr.get("in_sample_scope") or "Train+Valid")
+        raw_scope = str(corr.get("in_sample_scope") or "")
+        scope = "训练集 + 验证集" if (not raw_scope or raw_scope.lower() == "train+valid") else raw_scope
         anc_corrs = corr.get("anchor_corrs") or {}
         sty_corrs = corr.get("style_corrs") or {}
         items: list[tuple[str, float, str]] = []
         for k, v in anc_corrs.items():
             if _is_finite(v):
-                items.append((str(k), float(v), "主因子"))
+                items.append((_fmt_factor_ref(k, view.factor_names, include_id=True), float(v), "主因子"))
         for k, v in sty_corrs.items():
             if _is_finite(v):
-                items.append((str(k), float(v), "基础风格"))
+                items.append((_fmt_factor_ref(k, view.factor_names, include_id=True), float(v), "基础风格"))
+        anc_ref = _fmt_factor_ref(corr.get("most_correlated_anchor"), view.factor_names, include_id=True)
+        sty_ref = _fmt_factor_ref(corr.get("most_correlated_style"), view.factor_names, include_id=True)
         parts.append(
             f'<p class="note">仅在样本内（<code>{_esc(scope)}</code>）计算截面 Spearman 秩相关均值，避免利用样本外挑选相关性。'
-            f'与主因子池最大 |相关| = <b>{_esc(_fmt_num(corr.get("max_abs_corr_with_anchors"), 3))}</b>（{_esc(corr.get("most_correlated_anchor") or "—")}）；'
-            f'与基础风格池最大 |相关| = <b>{_esc(_fmt_num(corr.get("max_abs_corr_with_styles"), 3))}</b>（{_esc(corr.get("most_correlated_style") or "—")}）。</p>'
+            f'与主因子池最大 |相关| = <b>{_esc(_fmt_num(corr.get("max_abs_corr_with_anchors"), 3))}</b>（{_esc(anc_ref)}）；'
+            f'与基础风格池最大 |相关| = <b>{_esc(_fmt_num(corr.get("max_abs_corr_with_styles"), 3))}</b>（{_esc(sty_ref)}）。</p>'
         )
         parts.append(
             render_corr_bar_svg(
                 items,
                 threshold=0.70,
-                title="图 7：样本内（Train+Valid）截面秩相关性排重（红色虚线 = ±0.70 共线警戒）",
+                title="图 7：样本内（训练集 + 验证集）截面秩相关性排重（红色虚线 = ±0.70 共线警戒）",
             )
         )
         orth = corr.get("orthogonalize_incremental")
         if isinstance(orth, dict):
+            anchors_used_cn = "、".join(
+                _fmt_factor_ref(a, view.factor_names, include_id=True)
+                for a in (orth.get("anchors_used") or ())
+            )
             parts.append(
                 '<h4>相对主因子池顺序正交化后的残差增量表现</h4>'
                 '<div class="env-grid">'
-                f'<div class="env"><div class="v">{_esc(_fmt_ratio_pct(orth.get("mean_variance_retained")))}</div><div class="k">正交化后独立方差保留率（对 {_esc(", ".join(orth.get("anchors_used") or ()))} 正交）</div></div>'
-                f'<div class="env gold"><div class="v">{_esc(_fmt_num(orth.get("oos_resid_rank_ic"), 4, signed=True))}</div><div class="k">正交残差 Test(OOS) H{orth.get("horizon")} RankIC</div></div>'
-                f'<div class="env"><div class="v">{_esc(_fmt_num(orth.get("oos_resid_icir"), 3, signed=True))}</div><div class="k">正交残差 Test(OOS) ICIR</div></div>'
-                f'<div class="env"><div class="v">{_esc(_fmt_num(orth.get("oos_resid_t_nw"), 2, signed=True))}</div><div class="k">正交残差 Test(OOS) t_nw</div></div>'
+                f'<div class="env"><div class="v">{_esc(_fmt_ratio_pct(orth.get("mean_variance_retained")))}</div><div class="k">正交化后独立方差保留率（对 {_esc(anchors_used_cn or "—")} 正交）</div></div>'
+                f'<div class="env gold"><div class="v">{_esc(_fmt_num(orth.get("oos_resid_rank_ic"), 4, signed=True))}</div><div class="k">正交残差样本外 {_fmt_horizon(orth.get("horizon") or view.primary_horizon)} {_term("RankIC")}</div></div>'
+                f'<div class="env"><div class="v">{_esc(_fmt_num(orth.get("oos_resid_icir"), 3, signed=True))}</div><div class="k">正交残差样本外 {_term("ICIR")}</div></div>'
+                f'<div class="env"><div class="v">{_esc(_fmt_num(orth.get("oos_resid_t_nw"), 2, signed=True))}</div><div class="k">正交残差样本外校正 t 值</div></div>'
                 '</div>'
             )
     else:
@@ -1640,10 +2323,11 @@ def _render_sec7_neighborhood_and_corr(view: FactorReportView) -> str:
 def _render_sec8_verdict_and_limitations(view: FactorReportView) -> str:
     parts: list[str] = []
     if view.gate_checks:
-        passed_cnt = sum(1 for c in view.gate_checks if c.get("passed"))
-        failed_cnt = len(view.gate_checks) - passed_cnt
+        req_pass, req_total, req_fail, opt_total, _ = _count_gates(view.gate_checks)
+        fail_part = f"，未通过 <b>{req_fail}</b> 项" if req_fail > 0 else ""
+        opt_part = f"（另含 <b>{opt_total}</b> 项参考项）" if opt_total > 0 else ""
         parts.append(
-            f'<p class="lead">共核验 {len(view.gate_checks)} 项样本外与实战闸门：通过 <b>{passed_cnt}</b> 项，未通过 <b>{failed_cnt}</b> 项。</p>'
+            f'<p class="lead">核验口径与页眉定性一致：核心必过项 <b>{req_pass}/{req_total}</b> 通过{fail_part}{opt_part}。</p>'
         )
         parts.append(
             '<div class="toolbar">'
@@ -1662,14 +2346,18 @@ def _render_sec8_verdict_and_limitations(view: FactorReportView) -> str:
             state = "passed" if ok else "failed"
             badge = '<span class="badge b-pass">通过</span>' if ok else '<span class="badge b-no">未通过</span>'
             req_tag = "" if c.get("required", True) else ' <span class="badge b-watch">参考项</span>'
-            blob = f"{c.get('name', '')} {c.get('actual', '')} {c.get('threshold', '')} {c.get('reason', '')}"
+            raw_key = str(c.get("name") or "")
+            gate_cn = _GATE_META[raw_key][0] if raw_key in _GATE_META else raw_key
+            actual_s, thresh_s = _format_gate_actual_threshold(raw_key, c.get("actual"), c.get("threshold"))
+            reason_s = _polish_gate_reason(c, view.factor_names)
+            blob = f"{gate_cn} {raw_key} {actual_s} {thresh_s} {reason_s}"
             g_rows.append(
                 f'<tr data-search="{_esc(blob)}" data-state="{state}">'
-                f'<td><code>{_esc(c.get("name"))}</code>{req_tag}</td>'
+                f'<td title="{_esc(raw_key)}"><b>{_esc(gate_cn)}</b>{req_tag}</td>'
                 f'<td>{badge}</td>'
-                f'<td class="num">{_esc(c.get("actual") if c.get("actual") is not None else "—")}</td>'
-                f'<td class="num">{_esc(c.get("threshold") if c.get("threshold") is not None else "—")}</td>'
-                f'<td class="reason">{_esc(c.get("reason"))}</td></tr>'
+                f'<td class="num">{_esc(actual_s)}</td>'
+                f'<td class="num">{_esc(thresh_s)}</td>'
+                f'<td class="reason">{_esc(reason_s)}</td></tr>'
             )
         parts.append(
             '<div class="table-wrap"><table id="gates-table"><thead><tr><th>闸门项</th><th>结论</th>'
@@ -1679,8 +2367,8 @@ def _render_sec8_verdict_and_limitations(view: FactorReportView) -> str:
     else:
         parts.append('<div class="empty">该档案未附带结构化闸门核验清单。</div>')
 
-    parts.append('<h3>8.1 局限性与验证边界（Limitations）</h3>')
-    lim_items = "".join(f"<li>{_esc(x)}</li>" for x in view.limitations)
+    parts.append('<h3>8.1 局限性与验证边界</h3>')
+    lim_items = "".join(f"<li>{_esc(_polish_limitation_text(x))}</li>" for x in view.limitations)
     parts.append(f'<ul class="bullet-list">{lim_items}</ul>')
     parts.append(
         '<p class="note"><strong>物理隔离与脱敏声明</strong>：本报告严格只读隔离研究归档渲染，'
@@ -1689,11 +2377,36 @@ def _render_sec8_verdict_and_limitations(view: FactorReportView) -> str:
     return "".join(parts)
 
 
+def _render_glossary_details() -> str:
+    """渲染折叠的“指标口径速查”块，供人工复查随时对照专业简称。"""
+    items = (
+        ("RankIC", "截面排序相关系数（Spearman 秩相关），衡量当日因子排名与未来持有期收益排名的一致度；绝对值越大预测力越强，正负号代表高值做多或低值做多。"),
+        ("ICIR", "RankIC 稳定度指标（RankIC 均值 ÷ RankIC 标准差），衡量统计预测信号在时间维度上的稳定程度；与组合回测的“超额信息比率”是两个完全不同的指标。"),
+        ("校正 t 值 / 普通 t 值", "检验 RankIC 是否显著异于零（排除纯靠运气蒙对）。多日持有期（如 20 日）收益窗口存在重叠，普通 t 值容易虚高；校正 t 值经 Newey-West 自相关修正，验收时比较其绝对值 |t| 是否达到多重检验门槛。"),
+        ("校正 p 值", "结合累计试错次数（Bonferroni 多重检验）校正后的显著性概率，数值越小说明纯靠运气碰巧命中的概率越低；极小值统一记为 < 0.0001。"),
+        ("超额信息比率", "纯多头扣费回测的年化超额收益 ÷ 跟踪误差，衡量实盘扣费后持续跑赢基准（中证 1000 全收益）的稳定度。"),
+        ("MAD / OLS", "截面预处理的两步核心：先按中位数绝对偏差（MAD）做抗极端值缩尾，再用普通最小二乘法（OLS）剥离申万一级行业与总市值暴露，只保留纯净选股残差。"),
+        ("PIT / bp", "PIT（Point-in-Time）表示严格按信息公开时点可见，杜绝未来函数；bp 为基点，1 bp = 0.01%（万分之一），10 bp 即单边 0.10% 滑点。"),
+    )
+    rows = "".join(
+        f'<tr><td><b>{_esc(k)}</b></td><td>{_esc(v)}</td></tr>'
+        for k, v in items
+    )
+    return (
+        '<details class="archive" id="sec-glossary">'
+        '<summary>指标口径速查（默认折叠 · 常用统计与回测术语说明 · 点击展开）</summary>'
+        '<div class="archive-body">'
+        '<div class="table-wrap"><table><thead><tr><th style="width:180px">术语</th><th>通俗含义与口径说明</th></tr></thead>'
+        f'<tbody>{rows}</tbody></table></div>'
+        '</div></details>'
+    )
+
+
 _CSS = """
 :root{color-scheme:light;--ink:#0f172a;--ink2:#334155;--ink3:#64748b;--line:#e2e8f0;--bg:#f5f7fa;--card:#ffffff;--up:#e11d48;--down:#16a34a;--gold:#b45309;--goldbg:#fffbeb;--blue:#2563eb}
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);line-height:1.7;font-size:14.2px;padding:0 0 56px}
-.wrap{max-width:1120px;margin:0 auto;padding:24px 18px 0}
+.wrap{max-width:1220px;margin:0 auto;padding:24px 18px 0}
 header.hero{background:linear-gradient(135deg,#0f172a 0%,#1e293b 55%,#7f1d1d 100%);color:#fff;border-radius:16px;padding:28px 30px;box-shadow:0 10px 28px rgba(15,23,42,.18);margin-bottom:18px}
 header.hero.v-pass{background:linear-gradient(135deg,#0f172a 0%,#064e3b 100%)}
 header.hero.v-filter{background:linear-gradient(135deg,#0f172a 0%,#78350f 100%)}
@@ -1723,6 +2436,7 @@ h4{font-size:13.5px;font-weight:700;margin:14px 0 8px;color:var(--ink2)}
 .lead{color:var(--ink3);font-size:13.3px;margin-bottom:12px}
 p{margin-bottom:10px}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em;background:#f1f5f9;color:var(--ink);padding:1px 6px;border-radius:4px;border:1px solid var(--line)}
+abbr.term{border-bottom:1px dotted #94a3b8;text-decoration:none;cursor:help}
 .up{color:var(--up);font-weight:700}
 .down{color:var(--down);font-weight:700}
 .muted{color:var(--ink3)}
@@ -1738,11 +2452,16 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .facts dt{color:var(--ink3);font-size:12px}
 .facts dd{margin-top:2px;font-weight:600;color:var(--ink);overflow-wrap:anywhere}
 .env-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:12px 0 14px}
+.kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:12px 0 16px}
 .env{background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:11px 13px}
 .env.gold{background:var(--goldbg);border-color:#fcd34d}
-.env .v{font-size:19px;font-weight:800;letter-spacing:-.2px;color:var(--ink)}
+.env .v{font-size:19px;font-weight:800;letter-spacing:-.2px;color:var(--ink);line-height:1.3}
 .env .v small{font-size:11.8px;font-weight:500;color:var(--ink3)}
+.env .kpi-sub{font-size:12px;font-weight:600;color:var(--ink2);margin-top:4px;line-height:1.4;overflow-wrap:anywhere}
 .env .k{font-size:11.8px;color:var(--ink3);margin-top:3px;line-height:1.4}
+.kpi-tag{display:inline-block;font-size:11.2px;font-weight:700;padding:1px 6px;border-radius:4px}
+.kpi-tag.pass{background:#dcfce7;color:#166534}
+.kpi-tag.fail{background:#fee2e2;color:#b91c1c}
 .table-wrap{overflow-x:auto;margin:10px 0 8px}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th{background:#f1f5f9;color:var(--ink2);font-weight:700;text-align:left;padding:8px 10px;border-bottom:2px solid var(--line);white-space:nowrap;font-size:12.2px}
@@ -1797,7 +2516,8 @@ summary{cursor:pointer;padding:12px 16px;font-size:13.5px;font-weight:700;color:
 .archive-body{padding:0 16px 16px}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;font:11.8px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#f8fafc;padding:12px;border-radius:6px;border:1px solid var(--line);margin-top:6px;max-height:460px;overflow:auto}
 footer{text-align:center;font-size:12px;color:var(--ink3);padding:20px 14px 0;border-top:1px solid var(--line);margin-top:14px;line-height:1.8}
-@media(max-width:640px){.wrap{padding:14px 10px 0}header.hero{padding:20px 16px}section{padding:16px 12px}.toolbar input{min-width:0;width:100%}.count-pill{margin-left:0}}
+@media(max-width:960px){.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:640px){.wrap{padding:14px 10px 0}header.hero{padding:20px 16px}section{padding:16px 12px}.kpi-grid{grid-template-columns:1fr}.toolbar input{min-width:0;width:100%}.count-pill{margin-left:0}}
 @media print{body{background:#fff;padding:0}.wrap{max-width:none;padding:0}header.hero{box-shadow:none;print-color-adjust:exact;-webkit-print-color-adjust:exact}.top-nav,.toolbar,.jump-links{display:none!important}.table-wrap{overflow:visible}thead{display:table-header-group}tr{break-inside:avoid}pre{max-height:none;overflow:visible}[hidden]{display:revert!important}}
 """.strip()
 
@@ -1841,47 +2561,119 @@ def render_factor_report_html(view: FactorReportView) -> str:
     hero_cls = VERDICT_META.get(view.verdict, ("", "v-watch", "b-watch"))[1]
     title = f"单因子研究复盘报告 · {view.factor_id}（{view.factor_name}）"
 
-    # 置顶硬伤与告警（不报喜不报忧）
-    flaws = [str(c.get("reason")) for c in view.gate_checks if c.get("required", True) and not c.get("passed")]
+    # 置顶硬伤与告警（不报喜不报忧，同步规范化历史文案）
+    flaws = [
+        _polish_gate_reason(c, view.factor_names)
+        for c in view.gate_checks
+        if c.get("required", True) and not c.get("passed")
+    ]
     flaws.extend(f"告警：{w}" for w in view.warnings)
     flaws_html = ""
     if flaws:
         li = "".join(f"<li>{_esc(x)}</li>" for x in flaws[:8])
         flaws_html = f'<div class="hero-flaws"><b>核心硬伤与风险告警（置顶曝光，共 {len(flaws)} 条）</b><ul>{li}</ul></div>'
 
-    # 顶部 6 张 KPI 卡片
+    # 顶部 8 张对称核心指标卡（4×2，一指标一主位，1 倍与 2 倍滑点完全对称）
     te_pt = _pick_split_pt(view, "test")
     q5_te = (view.quantiles_5.get("test") or {}) if isinstance(view.quantiles_5, dict) else {}
     q5_obj = q5_te.get(str(view.primary_horizon)) or (q5_te[sorted(q5_te.keys(), key=lambda x: int(x))[-1]] if q5_te else None)
     oos_1x = _pick_bt(view, "oos", 1.0)
     oos_2x = _pick_bt(view, "oos", 2.0)
-    max_corr = view.correlations.get("max_abs_corr_with_anchors")
-    most_corr = view.correlations.get("most_correlated_anchor")
-    if max_corr is None:
-        max_corr = view.correlations.get("max_abs_corr_with_styles")
-        most_corr = view.correlations.get("most_correlated_style")
+
+    h_cn = _fmt_horizon(view.primary_horizon)
+    entry_cn = _fmt_entry_mode(view.forward_entry_mode)
+
+    te_ic = _opt_float(te_pt.get("rank_ic_mean")) if te_pt else None
+    te_icir = _opt_float(te_pt.get("icir")) if te_pt else None
+    te_win = _opt_float(te_pt.get("rank_ic_win_rate")) if te_pt else None
+    te_t = _opt_float(te_pt.get("rank_ic_t_stat")) if te_pt else None
+    mt_gate = next(
+        (c for c in view.gate_checks if c.get("name") in ("multiple_testing_t_nw", "multiple_testing_t_stat")),
+        None,
+    )
+    if te_t is None:
+        t_main = "—"
+        t_sub = f'<span class="muted">要求 |t| ≥ {view.required_abs_t_stat:.2f}</span>'
+    else:
+        t_main = f"t = {te_t:+.2f}"
+        t_ok = bool(mt_gate["passed"]) if mt_gate is not None else (abs(te_t) >= view.required_abs_t_stat)
+        t_sub = (
+            f'<span class="kpi-tag pass">|t| ≥ {view.required_abs_t_stat:.2f} 通过</span>'
+            if t_ok
+            else f'<span class="kpi-tag fail">需 |t| ≥ {view.required_abs_t_stat:.2f} · 未通过</span>'
+        )
+
+    mono5 = _opt_float(q5_obj.get("directional_monotonicity")) if isinstance(q5_obj, dict) else None
+
+    ex1_val = (
+        oos_1x.get("excess_annualized_return_pct")
+        if (oos_1x and oos_1x.get("excess_annualized_return_pct") is not None)
+        else (oos_1x.get("excess_total_return_pct") if oos_1x else None)
+    )
+    ex1_kind = "年化超额" if (oos_1x is None or oos_1x.get("excess_annualized_return_pct") is not None) else "累计超额"
+    ir1_val = oos_1x.get("information_ratio") if oos_1x else None
+    bps1_s = f"{float(oos_1x.get('slippage_bps') or 10.0):.0f}" if oos_1x else "10"
+
+    ex2_val = (
+        oos_2x.get("excess_annualized_return_pct")
+        if (oos_2x and oos_2x.get("excess_annualized_return_pct") is not None)
+        else (oos_2x.get("excess_total_return_pct") if oos_2x else None)
+    )
+    ir2_val = oos_2x.get("information_ratio") if oos_2x else None
+    bps2_s = f"{float(oos_2x.get('slippage_bps') or 20.0):.0f}" if oos_2x else "20"
+
+    max_anc = _opt_float(view.correlations.get("max_abs_corr_with_anchors"))
+    most_anc = view.correlations.get("most_correlated_anchor")
+    max_sty = _opt_float(view.correlations.get("max_abs_corr_with_styles"))
+    most_sty = view.correlations.get("most_correlated_style")
+    if max_anc is not None:
+        corr_val_s = _fmt_num(max_anc, 3)
+        corr_pool_lbl = "样本内与主因子池最大 |相关|"
+        corr_target_s = _fmt_factor_ref(most_anc, view.factor_names, include_id=True)
+    elif max_sty is not None:
+        corr_val_s = _fmt_num(max_sty, 3)
+        corr_pool_lbl = "样本内与基础风格池最大 |相关|"
+        corr_target_s = _fmt_factor_ref(most_sty, view.factor_names, include_id=True)
+    else:
+        corr_val_s = "—"
+        corr_pool_lbl = "样本内相关性排重"
+        corr_target_s = "暂无对照因子"
 
     kpis_html = (
-        '<div class="env-grid">'
-        f'<div class="env gold"><div class="v">{_esc(_fmt_num(te_pt.get("rank_ic_mean") if te_pt else None, 4, signed=True))} <small>/ IR {_esc(_fmt_num(te_pt.get("icir") if te_pt else None, 3, signed=True))}</small></div>'
-        f'<div class="k">Test(OOS) H{view.primary_horizon} RankIC / ICIR（{_esc(view.forward_entry_mode)}）</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(te_pt.get("rank_ic_t_stat") if te_pt else None, 2, signed=True))} <small>(门槛 ≥ {view.required_abs_t_stat:.2f})</small></div>'
-        f'<div class="k">Newey-West t_nw（n_trials={view.n_trials} 多重检验）</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(q5_obj.get("directional_monotonicity") if isinstance(q5_obj, dict) else None, 3, signed=True))}</div>'
-        f'<div class="k">Test 五分组同向单调性（方向 {view.direction:+d}）</div></div>'
-        f'<div class="env gold"><div class="v">{_fmt_pct_span(oos_1x.get("excess_annualized_return_pct") if oos_1x else None)} <small>/ 2x {_esc(_fmt_num(oos_2x.get("excess_annualized_return_pct") if oos_2x else None, 2, signed=True, suffix="%"))}</small></div>'
-        f'<div class="k">OOS 1x / 2x 滑点年化超额（IR={_esc(_fmt_num(oos_1x.get("information_ratio") if oos_1x else None, 3, signed=True))}）</div></div>'
+        '<div class="kpi-grid">'
+        # 第一行：统计预测与结构质量（4 卡）
+        f'<div class="env gold"><div class="v">{_esc(_fmt_num(te_ic, 4, signed=True))}</div>'
+        f'<div class="kpi-sub">持有 {_esc(h_cn)} · {_esc(entry_cn)}</div>'
+        f'<div class="k">样本外 {_term("RankIC")}（排序相关）</div></div>'
+        f'<div class="env"><div class="v">{_esc(_fmt_num(te_icir, 3, signed=True))}</div>'
+        f'<div class="kpi-sub">同向胜率 {_esc(_fmt_ratio_pct(te_win))}</div>'
+        f'<div class="k">样本外 {_term("ICIR")}（预测稳定度）</div></div>'
+        f'<div class="env"><div class="v">{_esc(t_main)}</div>'
+        f'<div class="kpi-sub">{t_sub}</div>'
+        f'<div class="k">自相关校正显著性 · 累计第 {view.n_trials} 次试错</div></div>'
+        f'<div class="env"><div class="v">{_esc(_fmt_num(mono5, 3, signed=True))}</div>'
+        f'<div class="kpi-sub">{_esc(_fmt_dir(view.direction, short=True))}</div>'
+        '<div class="k">样本外五分组同向单调性</div></div>'
+        # 第二行：实战扣费回测、换手与相关性（4 卡，1 倍/2 倍滑点完全对称）
+        f'<div class="env gold"><div class="v">{_fmt_pct_span(ex1_val)}</div>'
+        f'<div class="kpi-sub">超额信息比率 {_esc(_fmt_num(ir1_val, 3, signed=True))}</div>'
+        f'<div class="k">样本外 1 倍滑点（{bps1_s}{_term("bp")}）{ex1_kind}</div></div>'
+        f'<div class="env gold"><div class="v">{_fmt_pct_span(ex2_val)}</div>'
+        f'<div class="kpi-sub">超额信息比率 {_esc(_fmt_num(ir2_val, 3, signed=True))}</div>'
+        f'<div class="k">样本外 2 倍滑点（{bps2_s}{_term("bp")}）年化超额</div></div>'
         f'<div class="env"><div class="v">{_esc(_fmt_num(oos_1x.get("annualized_turnover_pct") if oos_1x else None, 1, suffix="%"))}</div>'
-        f'<div class="k">OOS 单边年化换手（双边 {_esc(_fmt_num(oos_1x.get("bilateral_annualized_turnover_pct") if oos_1x else None, 1, suffix="%"))}）</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(max_corr, 3))}</div>'
-        f'<div class="k">样本内最大 |相关|（{_esc(most_corr or "无对照")}）</div></div>'
+        f'<div class="kpi-sub">双边年化换手 {_esc(_fmt_num(oos_1x.get("bilateral_annualized_turnover_pct") if oos_1x else None, 1, suffix="%"))}</div>'
+        '<div class="k">样本外单边年化换手率</div></div>'
+        f'<div class="env"><div class="v">{_esc(corr_val_s)}</div>'
+        f'<div class="kpi-sub">{_esc(corr_target_s)}</div>'
+        f'<div class="k">{_esc(corr_pool_lbl)}</div></div>'
         '</div>'
     )
 
     chapters = (
         ("sec-1", "1", "因子定义、初池口径与防泄漏审计", _render_sec1_definition_and_pit(view)),
-        ("sec-2", "2", "数据覆盖率与截面预处理诊断（MAD + 行业/市值中性化）", _render_sec2_quality_and_preprocess(view)),
-        ("sec-3", "3", "样本内外预测力、IC 衰减与累计 IC 图表", _render_sec3_ic_and_decay(view)),
+        ("sec-2", "2", "数据覆盖率与截面预处理诊断（去极值与行业市值中性化）", _render_sec2_quality_and_preprocess(view)),
+        ("sec-3", "3", "样本内外预测力、衰减剖面与累计 RankIC 图表", _render_sec3_ic_and_decay(view)),
         ("sec-4", "4", "分年度 RankIC / ICIR 稳定性拆解", _render_sec4_yearly_ic(view)),
         ("sec-5", "5", "五分组 / 十分组单调性与分组净值图表", _render_sec5_quantiles_and_nav(view)),
         ("sec-6", "6", "纯多头扣费实战回测、换手率与摩擦压测", _render_sec6_backtest_and_turnover(view)),
@@ -1891,7 +2683,7 @@ def render_factor_report_html(view: FactorReportView) -> str:
 
     jump_links = "".join(
         f'<a href="#{cid}">{num}. {_esc(ctitle)}</a>' for cid, num, ctitle, _ in chapters
-    ) + '<a href="#sec-appendix">原始档案附录</a>'
+    ) + '<a href="#sec-glossary">指标口径速查</a><a href="#sec-appendix">原始档案附录</a>'
 
     sections_html = "".join(
         f'<section id="{cid}"><h2><span class="num">{num}</span>{_esc(ctitle)}</h2>{body}</section>'
@@ -1920,12 +2712,14 @@ def render_factor_report_html(view: FactorReportView) -> str:
         appendix_slim["backtests"] = bt_slim
 
     appendix_json = json.dumps(appendix_slim, ensure_ascii=False, indent=2)
+    glossary_html = _render_glossary_details()
     appendix_html = (
         '<details class="archive" id="sec-appendix">'
         f'<summary>完整原始研究档案与参数附录（默认折叠 · 已脱敏 · 档案号 {_esc(view.report_id)} · 点击展开）</summary>'
         f'<div class="archive-body"><pre>{_esc(appendix_json)}</pre></div>'
         '</details>'
     )
+    preproc_lbl = "去极值 + 申万行业与市值中性化 + 标准化" if view.preprocessed else "未做中性化（原始因子）"
 
     return (
         "<!doctype html>\n"
@@ -1947,11 +2741,11 @@ def render_factor_report_html(view: FactorReportView) -> str:
         f'  <h1>{_esc(view.factor_name)}（<code>{_esc(view.factor_id)}</code>）</h1>\n'
         f'  <div class="meta">'
         f'档案号：<code>{_esc(view.report_id)}</code>　|　'
-        f'Train 盲定方向：<b>{view.direction:+d}</b>　|　'
-        f'预处理：<b>{"3×MAD+申万行业+市值OLS+ZScore" if view.preprocessed else "原始截面"}</b><br>'
+        f'训练集盲定方向：<b>{_esc(_fmt_dir(view.direction, short=True))}</b>　|　'
+        f'截面处理：<b>{_esc(preproc_lbl)}</b><br>'
         f'研究完成：<b>{_esc(_fmt_dt_str(view.created_at))}</b>　|　'
         f'报告导出：<b>{_esc(_fmt_dt_str(view.generated_at))}</b>'
-        f'{("　|　耗时：<b>" + f"{view.elapsed_sec:.1f}s</b>") if view.elapsed_sec is not None else ""}'
+        f'{("　|　耗时：<b>" + f"{view.elapsed_sec:.1f} 秒</b>") if view.elapsed_sec is not None else ""}'
         '</div>\n'
         '  <div class="hero-verdict">\n'
         f'    <div class="v-title">最终定性：{_esc(view.verdict_label)}</div>\n'
@@ -1962,6 +2756,7 @@ def render_factor_report_html(view: FactorReportView) -> str:
         f"{kpis_html}\n"
         f'<nav class="jump-links" aria-label="章节导航">{jump_links}</nav>\n'
         f"{sections_html}\n"
+        f"{glossary_html}\n"
         f"{appendix_html}\n"
         "<footer>"
         "本报告为纯单文件离线 HTML（零外链），严格只读隔离研究档案生成；不构成投资建议，严禁未经人工审阅自动写入现役因子或策略库。<br>"
@@ -1986,34 +2781,49 @@ def render_factor_chat_summary(
     oos_2x = _pick_bt(view, "oos", 2.0)
     q5_te = (view.quantiles_5.get("test") or {}) if isinstance(view.quantiles_5, dict) else {}
     q5_obj = q5_te.get(str(view.primary_horizon)) or (q5_te[sorted(q5_te.keys(), key=lambda x: int(x))[-1]] if q5_te else None)
-    failed = [str(c.get("reason")) for c in view.gate_checks if c.get("required", True) and not c.get("passed")]
+    failed = [
+        _polish_gate_reason(c, view.factor_names)
+        for c in view.gate_checks
+        if c.get("required", True) and not c.get("passed")
+    ]
 
     lines = [
         f"【单因子复盘结论】{view.factor_id}（{view.factor_name}）：{view.verdict_label}",
         f"- 综合判定：{view.verdict_summary}",
     ]
     if failed:
-        lines.append(f"- 关键硬伤（{len(failed)}项未过闸门）：" + "；".join(failed[:3]))
+        lines.append(f"- 关键硬伤（{len(failed)} 项必过闸门未通过）：" + "；".join(failed[:3]))
     if view.warnings:
         lines.append("- 运行告警：" + "；".join(view.warnings[:2]))
     lines.append(
-        f"- 样本外统计（Test H{view.primary_horizon}, {view.forward_entry_mode}）："
+        f"- 样本外统计（{_fmt_horizon(view.primary_horizon)}，{_fmt_entry_mode(view.forward_entry_mode)}）："
         f"RankIC={_fmt_num(te_pt.get('rank_ic_mean') if te_pt else None, 4, signed=True)} | "
         f"ICIR={_fmt_num(te_pt.get('icir') if te_pt else None, 3, signed=True)} | "
-        f"t_nw={_fmt_num(te_pt.get('rank_ic_t_stat') if te_pt else None, 2, signed=True)}（n_trials={view.n_trials}, 门槛≥{view.required_abs_t_stat:.2f}） | "
-        f"5组单调性={_fmt_num(q5_obj.get('directional_monotonicity') if isinstance(q5_obj, dict) else None, 3, signed=True)}"
+        f"校正 t 值={_fmt_num(te_pt.get('rank_ic_t_stat') if te_pt else None, 2, signed=True)}"
+        f"（累计试错 {view.n_trials} 次，要求 |t| ≥ {view.required_abs_t_stat:.2f}） | "
+        f"五分组单调性={_fmt_num(q5_obj.get('directional_monotonicity') if isinstance(q5_obj, dict) else None, 3, signed=True)}"
     )
     if oos_1x is not None:
         lines.append(
             f"- 样本外扣费回测（对标 {oos_1x.get('benchmark_code', '基准')}）："
-            f"1x超额年化={_fmt_num(oos_1x.get('excess_annualized_return_pct'), 2, signed=True, suffix='%')}（IR={_fmt_num(oos_1x.get('information_ratio'), 3, signed=True)}） | "
-            f"2x压测={_fmt_num(oos_2x.get('excess_annualized_return_pct') if oos_2x else None, 2, signed=True, suffix='%')} | "
-            f"单边换手={_fmt_num(oos_1x.get('annualized_turnover_pct'), 1, suffix='%')}"
+            f"1 倍滑点年化超额={_fmt_num(oos_1x.get('excess_annualized_return_pct'), 2, signed=True, suffix='%')}"
+            f"（超额信息比率 {_fmt_num(oos_1x.get('information_ratio'), 3, signed=True)}） | "
+            f"2 倍滑点年化超额={_fmt_num(oos_2x.get('excess_annualized_return_pct') if oos_2x else None, 2, signed=True, suffix='%')}"
+            f"（超额信息比率 {_fmt_num(oos_2x.get('information_ratio') if oos_2x else None, 3, signed=True)}） | "
+            f"单边年化换手={_fmt_num(oos_1x.get('annualized_turnover_pct'), 1, suffix='%')}"
         )
     max_anc = view.correlations.get("max_abs_corr_with_anchors")
     most_anc = view.correlations.get("most_correlated_anchor")
+    max_sty = view.correlations.get("max_abs_corr_with_styles")
+    most_sty = view.correlations.get("most_correlated_style")
     if max_anc is not None:
-        lines.append(f"- 相关性排重（样本内）：与主因子 {most_anc} 最大 |相关|={float(max_anc):.3f}")
+        lines.append(
+            f"- 相关性排重（样本内）：与主因子池 {_fmt_factor_ref(most_anc, view.factor_names)} 最大 |相关|={float(max_anc):.3f}"
+        )
+    elif max_sty is not None:
+        lines.append(
+            f"- 相关性排重（样本内）：与基础风格池 {_fmt_factor_ref(most_sty, view.factor_names)} 最大 |相关|={float(max_sty):.3f}"
+        )
     if view.compare_rows:
         lines.append(f"- 参数邻域横向对比：已纳入 {len(view.compare_rows)} 份档案对照")
     if report_filename:
@@ -2258,6 +3068,7 @@ def build_factor_index_view(
             oos_1x_ex = _opt_float(latest.get("oos_1x_excess_ann_pct"))
             oos_1x_ir = _opt_float(latest.get("oos_1x_ir"))
             oos_2x_ex = _opt_float(latest.get("oos_2x_excess_ann_pct"))
+            oos_2x_ir = _opt_float(latest.get("oos_2x_ir"))
             oos_1x_to = _opt_float(latest.get("oos_1x_turnover_pct"))
             report_filename = (
                 _match_study_report_filename(latest_sid, exact_map, all_html_names)
@@ -2280,6 +3091,7 @@ def build_factor_index_view(
             oos_1x_ex = None
             oos_1x_ir = None
             oos_2x_ex = None
+            oos_2x_ir = None
             oos_1x_to = None
             report_filename = None
 
@@ -2315,6 +3127,7 @@ def build_factor_index_view(
                 verdict_short_label=verdict_short_label,
                 verdict_label=verdict_label,
                 report_filename=report_filename,
+                oos_2x_ir=oos_2x_ir,
             )
         )
 
@@ -2506,15 +3319,15 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         f'<div class="k">总因子数（{_esc(src_breakdown)}）</div></div>'
         f'<div class="env gold"><div class="v">{view.tested_count} <small>/ {view.total_factors}</small></div>'
         f'<div class="k">已完成单因子回测（共 {view.total_studies_count} 次记录 · 已导报告 {view.with_report_count} 份）</div></div>'
-        f'<div class="env pass" data-verdict-card="pass" title="点击按 pass 筛选"><div class="v">{vc.get("pass", 0)}</div>'
-        '<div class="k">合格留存（pass）</div></div>'
-        f'<div class="env watch" data-verdict-card="watch" title="点击按 watch 筛选"><div class="v">{vc.get("watch", 0)}</div>'
-        '<div class="k">观察待定（watch）</div></div>'
-        f'<div class="env gold" data-verdict-card="filter_only" title="点击按 filter_only 筛选"><div class="v">{vc.get("filter_only", 0)}</div>'
-        '<div class="k">仅作排雷（filter_only）</div></div>'
-        f'<div class="env reject" data-verdict-card="reject" title="点击按 reject 筛选"><div class="v">{vc.get("reject", 0)}</div>'
-        '<div class="k">淘汰（reject）</div></div>'
-        f'<div class="env muted-card" data-verdict-card="untested" title="点击按未测试筛选"><div class="v">{vc.get("untested", 0)}</div>'
+        f'<div class="env pass" data-verdict-card="pass" title="点击筛选“合格留存”"><div class="v">{vc.get("pass", 0)}</div>'
+        '<div class="k">合格留存</div></div>'
+        f'<div class="env watch" data-verdict-card="watch" title="点击筛选“观察待定”"><div class="v">{vc.get("watch", 0)}</div>'
+        '<div class="k">观察待定</div></div>'
+        f'<div class="env gold" data-verdict-card="filter_only" title="点击筛选“仅作排雷”"><div class="v">{vc.get("filter_only", 0)}</div>'
+        '<div class="k">仅作排雷</div></div>'
+        f'<div class="env reject" data-verdict-card="reject" title="点击筛选“淘汰”"><div class="v">{vc.get("reject", 0)}</div>'
+        '<div class="k">淘汰</div></div>'
+        f'<div class="env muted-card" data-verdict-card="untested" title="点击筛选“未测试”"><div class="v">{vc.get("untested", 0)}</div>'
         f'<div class="k">未测试（{_esc(untested_sub)}）</div></div>'
         '</div>'
     )
@@ -2523,12 +3336,13 @@ def render_factor_index_html(view: FactorIndexView) -> str:
     for row in view.rows:
         src_lbl, src_cls = _SOURCE_META[row.visibility]
         v_short, v_cls, v_rank = _INDEX_VERDICT_BADGE[row.verdict]
+        unit_cn = _fmt_unit(row.unit) if row.unit else ""
         ver_unit = " · ".join(
             part
             for part in (
                 f"v{row.version}" if row.version else "",
-                row.unit,
-                f"预热{row.warmup_days}日" if row.warmup_days is not None else "",
+                unit_cn,
+                f"预热 {row.warmup_days} 天" if row.warmup_days is not None else "",
             )
             if part
         )
@@ -2539,14 +3353,13 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         )
         source_cell = f'<td><span class="badge {src_cls}">{_esc(src_lbl)}</span></td>'
         verdict_cell = (
-            f'<td><span class="badge {v_cls}" title="{_esc(row.verdict_label)}">{_esc(v_short)}</span>'
-            f'<div class="sub-note">{_esc(row.verdict)}</div></td>'
+            f'<td><span class="badge {v_cls}" title="{_esc(row.verdict_label)}">{_esc(v_short)}</span></td>'
         )
-        dir_cell = (
-            f'<td class="num"><b>{row.direction:+d}</b></td>'
-            if row.direction is not None
-            else '<td class="num muted">—</td>'
-        )
+        if row.direction is not None:
+            dir_sub = "高值做多" if row.direction >= 0 else "低值做多"
+            dir_cell = f'<td class="num"><b>{row.direction:+d}</b><div class="sub-note">{dir_sub}</div></td>'
+        else:
+            dir_cell = '<td class="num muted">—</td>'
         ic_sub = (
             f'<div class="sub-note">ICIR {_esc(_fmt_num(row.test_icir, 3, signed=True))}</div>'
             if row.test_icir is not None
@@ -2555,13 +3368,19 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         ic_cell = f'<td class="num"><b>{_esc(_fmt_num(row.test_rank_ic, 4, signed=True))}</b>{ic_sub}</td>'
         t_cell = f'<td class="num"><b>{_esc(_fmt_num(row.test_t_nw, 2, signed=True))}</b></td>'
 
-        ex_sub_parts: list[str] = []
-        if row.oos_1x_ir is not None:
-            ex_sub_parts.append(f"IR {_fmt_num(row.oos_1x_ir, 2, signed=True)}")
-        if row.oos_2x_excess_ann_pct is not None:
-            ex_sub_parts.append(f"2x {_fmt_num(row.oos_2x_excess_ann_pct, 1, signed=True, suffix='%')}")
-        ex_sub = f'<div class="sub-note">{_esc(" · ".join(ex_sub_parts))}</div>' if ex_sub_parts else ""
-        ex_cell = f'<td class="num">{_fmt_pct_span(row.oos_1x_excess_ann_pct)}{ex_sub}</td>'
+        ex1_sub = (
+            f'<div class="sub-note">超额信息比率 {_esc(_fmt_num(row.oos_1x_ir, 3, signed=True))}</div>'
+            if row.oos_1x_ir is not None
+            else ""
+        )
+        ex1_cell = f'<td class="num">{_fmt_pct_span(row.oos_1x_excess_ann_pct, 2)}{ex1_sub}</td>'
+
+        ex2_sub = (
+            f'<div class="sub-note">超额信息比率 {_esc(_fmt_num(row.oos_2x_ir, 3, signed=True))}</div>'
+            if row.oos_2x_ir is not None
+            else ""
+        )
+        ex2_cell = f'<td class="num">{_fmt_pct_span(row.oos_2x_excess_ann_pct, 2)}{ex2_sub}</td>'
 
         if row.tested:
             sid_short = row.latest_study_id or "—"
@@ -2600,6 +3419,7 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         sort_abs_ic = f"{abs(row.test_rank_ic):.8f}" if row.test_rank_ic is not None else ""
         sort_abs_t = f"{abs(row.test_t_nw):.8f}" if row.test_t_nw is not None else ""
         sort_oos_ex = f"{row.oos_1x_excess_ann_pct:.8f}" if row.oos_1x_excess_ann_pct is not None else ""
+        sort_oos_2x_ex = f"{row.oos_2x_excess_ann_pct:.8f}" if row.oos_2x_excess_ann_pct is not None else ""
 
         tr_list.append(
             f'<tr data-factor-row="1" '
@@ -2612,20 +3432,21 @@ def render_factor_index_html(view: FactorIndexView) -> str:
             f'data-sort-abs_ic="{sort_abs_ic}" '
             f'data-sort-abs_t_nw="{sort_abs_t}" '
             f'data-sort-oos_excess="{sort_oos_ex}" '
+            f'data-sort-oos_2x_excess="{sort_oos_2x_ex}" '
             f'data-sort-tested_at="{_esc(row.latest_created_at)}" '
             f'data-sort-study_count="{row.study_count}">'
-            f'{factor_cell}{source_cell}{verdict_cell}{dir_cell}{ic_cell}{t_cell}{ex_cell}{time_cell}{rep_cell}'
+            f'{factor_cell}{source_cell}{verdict_cell}{dir_cell}{ic_cell}{t_cell}{ex1_cell}{ex2_cell}{time_cell}{rep_cell}'
             "</tr>"
         )
 
     tr_list.append(
         '<tr id="index-empty-row" hidden>'
-        '<td colspan="9"><div class="empty">当前筛选条件下无匹配因子，可点击“清空筛选”恢复全部列表。</div></td>'
+        '<td colspan="10"><div class="empty">当前筛选条件下无匹配因子，可点击“清空筛选”恢复全部列表。</div></td>'
         "</tr>"
     )
 
     unrated_opt = (
-        '<option value="unrated">历史未定级 (unrated)</option>'
+        '<option value="unrated">历史未定级</option>'
         if vc.get("unrated", 0) > 0
         else ""
     )
@@ -2634,6 +3455,7 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         if view.archived_count > 0
         else ""
     )
+    glossary_html = _render_glossary_details()
 
     return (
         "<!doctype html>\n"
@@ -2653,7 +3475,7 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         '<span class="pill pill-safe">离线零外链 · 已脱敏 · 隔离研究区</span></div>\n'
         "  <h1>单因子研究总索引</h1>\n"
         f'  <div class="meta">'
-        f'数据来源：标准因子注册表（{_esc(src_breakdown)}） + 标准研究库 <code>factor_studies</code>（共 <b>{view.total_studies_count}</b> 条记录）<br>'
+        f'数据来源：标准因子注册表（{_esc(src_breakdown)}） + 标准研究档案库（共 <b>{view.total_studies_count}</b> 条记录）<br>'
         f'索引刷新时间：<b>{_esc(_fmt_dt_str(view.generated_at))}</b>　|　'
         f'已完成研究：<b>{view.tested_count} / {view.total_factors}</b>　|　'
         f'已关联复盘报告：<b>{view.with_report_count}</b> 份'
@@ -2662,11 +3484,11 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         f"{summary_cards_html}\n"
         '<section id="sec-factor-index">\n'
         '  <h2><span class="num">1</span>全部因子研究状态与复盘报告总表</h2>\n'
-        '  <p class="lead">按因子聚合展示最新一次七步单因子研究的核心样本外（Test）指标与定性评级；'
+        '  <p class="lead">按因子聚合展示最新一次七步单因子研究的核心样本外（测试集）指标与定性评级；'
         '已注册但尚未回测的因子明确标注为“未测试”，已从注册表移除的历史研究保留标注为“已归档/未注册”。点击表头可按指标排序。</p>\n'
         '  <div class="toolbar">\n'
         '    <label class="filter-lbl" for="index-search">检索</label>\n'
-        '    <input id="index-search" type="search" placeholder="输入 factor_id / 中文名 / study_id">\n'
+        '    <input id="index-search" type="search" placeholder="输入因子代码、中文名或档案号">\n'
         '    <select id="index-source" aria-label="来源筛选">\n'
         '      <option value="">全部来源</option>\n'
         '      <option value="private">私有因子</option>\n'
@@ -2675,12 +3497,12 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         '    </select>\n'
         '    <select id="index-verdict" aria-label="评级筛选">\n'
         '      <option value="">全部评级</option>\n'
-        '      <option value="pass">合格留存 (pass)</option>\n'
-        '      <option value="watch">观察待定 (watch)</option>\n'
-        '      <option value="filter_only">仅作排雷 (filter_only)</option>\n'
-        '      <option value="reject">淘汰 (reject)</option>\n'
+        '      <option value="pass">合格留存</option>\n'
+        '      <option value="watch">观察待定</option>\n'
+        '      <option value="filter_only">仅作排雷</option>\n'
+        '      <option value="reject">淘汰</option>\n'
         f'      {unrated_opt}\n'
-        '      <option value="untested">未测试 (untested)</option>\n'
+        '      <option value="untested">未测试</option>\n'
         '    </select>\n'
         '    <select id="index-tested" aria-label="回测状态筛选">\n'
         '      <option value="">全部回测状态</option>\n'
@@ -2697,9 +3519,10 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         '        <th>来源</th>\n'
         '        <th class="sortable" tabindex="0" aria-sort="none" data-sort-key="verdict_rank" data-sort-type="num" data-default-dir="asc">定性评级 <span class="sort-ind">↕</span></th>\n'
         '        <th class="num">方向</th>\n'
-        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="abs_ic" data-sort-type="num" data-default-dir="desc" title="点击按 |OOS RankIC| 排序">OOS RankIC (H20) <span class="sort-ind">↕</span></th>\n'
-        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="abs_t_nw" data-sort-type="num" data-default-dir="desc" title="点击按 |Newey-West t_nw| 排序">OOS t_nw <span class="sort-ind">↕</span></th>\n'
-        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="oos_excess" data-sort-type="num" data-default-dir="desc" title="点击按 OOS 1x 年化超额排序">OOS 1x 年化超额 <span class="sort-ind">↕</span></th>\n'
+        f'        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="abs_ic" data-sort-type="num" data-default-dir="desc" title="点击按样本外 |RankIC| 排序">样本外 {_term("RankIC")}（20日） <span class="sort-ind">↕</span></th>\n'
+        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="abs_t_nw" data-sort-type="num" data-default-dir="desc" title="点击按样本外校正 |t| 排序">样本外校正 t 值 <span class="sort-ind">↕</span></th>\n'
+        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="oos_excess" data-sort-type="num" data-default-dir="desc" title="点击按样本外 1 倍滑点年化超额排序">样本外 1 倍滑点超额 <span class="sort-ind">↕</span></th>\n'
+        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="oos_2x_excess" data-sort-type="num" data-default-dir="desc" title="点击按样本外 2 倍滑点年化超额排序">样本外 2 倍滑点超额 <span class="sort-ind">↕</span></th>\n'
         '        <th class="sortable" tabindex="0" aria-sort="none" data-sort-key="tested_at" data-sort-type="str" data-default-dir="desc" title="点击按最新研究时间排序">最新研究 / 次数 <span class="sort-ind">↕</span></th>\n'
         '        <th>复盘报告</th>\n'
         '      </tr></thead>\n'
@@ -2707,6 +3530,7 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         '    </table>\n'
         '  </div>\n'
         "</section>\n"
+        f"{glossary_html}\n"
         "<footer>"
         "本索引页为纯单文件离线 HTML（零外链），严格只读标准因子注册表与隔离研究库自动生成；"
         "不联网拉取行情、不重算因子、不包含本机绝对路径/凭据密钥与账本绝对金额。<br>"
@@ -2798,11 +3622,33 @@ def export_factor_report(
     if source_kind not in ("study", "experiment"):
         raise ReportError(f"source_kind 必须为 'study' 或 'experiment': {source_kind!r}")
 
+    eff_idx_factors = index_registered_factors
+    eff_idx_studies = index_studies
+    if eff_idx_factors is None and _FACTOR_INDEX_DATA_PROVIDER is not None:
+        try:
+            prov_factors, prov_studies = _FACTOR_INDEX_DATA_PROVIDER(settings)
+            eff_idx_factors = prov_factors
+            if eff_idx_studies is None:
+                eff_idx_studies = prov_studies
+        except Exception:
+            pass
+
+    extra_factor_names: dict[str, str] = {}
+    if eff_idx_factors is not None:
+        for item in eff_idx_factors:
+            if not isinstance(item, Mapping):
+                continue
+            fid_k = str(item.get("id") or item.get("factor_id") or "").strip()
+            fname_v = str(item.get("name") or "").strip()
+            if fid_k and fname_v:
+                extra_factor_names[fid_k] = fname_v
+
     ctx = build_sanitize_context(settings, include_account_amounts=False)
     if source_kind == "study":
         view = build_factor_report_view_from_study(
             payload,
             compare_studies=compare_payloads,
+            extra_factor_names=extra_factor_names,
             ctx=ctx,
             now=now,
         )
@@ -2810,6 +3656,7 @@ def export_factor_report(
         view = build_factor_report_view_from_experiment(
             payload,
             compare_studies=compare_payloads,
+            extra_factor_names=extra_factor_names,
             ctx=ctx,
             now=now,
         )
@@ -2823,8 +3670,8 @@ def export_factor_report(
     will_refresh_index = bool(
         refresh_index
         and (
-            index_registered_factors is not None
-            or index_studies is not None
+            eff_idx_factors is not None
+            or eff_idx_studies is not None
             or _FACTOR_INDEX_DATA_PROVIDER is not None
         )
     )
@@ -2848,8 +3695,8 @@ def export_factor_report(
         # 无论 output_path 是否在外部路径，总索引始终只刷新默认 data/research/reports/index.html，不污染外部目录
         index_exported = export_factor_index(
             settings,
-            registered_factors=index_registered_factors,
-            studies=index_studies,
+            registered_factors=eff_idx_factors,
+            studies=eff_idx_studies,
             now=now,
         )
 
