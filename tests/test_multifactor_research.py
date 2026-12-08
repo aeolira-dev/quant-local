@@ -655,10 +655,48 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
             self.assertEqual(res.frozen_primary_scheme_id, blind["scheme_id"])
             self.assertEqual(res.frozen_primary_rebalance_days, int(blind["rebalance_every_n_days"]))
 
+            # 核验全部消融方案（不仅限于冻结主方案）均含全量风控指标、轻量级逐年明细与压力区间明细，且不携带大体积 nav_curve
+            required_oos_risk_keys = (
+                "oos_1x_sharpe_ratio",
+                "oos_1x_calmar_ratio",
+                "oos_1x_sortino_ratio",
+                "oos_1x_annualized_volatility_pct",
+                "oos_1x_mdd_pct",
+                "oos_1x_excess_mdd_pct",
+                "oos_1x_excess_calmar_ratio",
+                "oos_1x_max_underwater_days",
+                "oos_1x_excess_max_underwater_days",
+                "oos_1x_tracking_error_pct",
+                "oos_1x_excess_win_rate_pct",
+                "oos_1x_monthly_excess_win_rate_pct",
+            )
+            for ab in res.ablation_results:
+                self.assertNotIn("nav_curve", ab)
+                for rk in required_oos_risk_keys:
+                    self.assertIn(rk, ab, msg=f"ablation {ab.get('scheme_id')} 缺少 {rk}")
+                self.assertTrue(ab.get("yearly_breakdown"), msg=f"ablation {ab.get('scheme_id')} 缺少 yearly_breakdown")
+                for yr_row in ab["yearly_breakdown"]:
+                    for yk in ("strat_mdd_pct", "sharpe_ratio", "annualized_volatility_pct", "calmar_ratio", "monthly_excess_win_rate_pct"):
+                        self.assertIn(yk, yr_row)
+                self.assertEqual(len(ab.get("stress_windows") or ()), 2)
+                self.assertTrue(ab["stress_windows"][0]["covered"])
+                self.assertFalse(ab["stress_windows"][1]["covered"])
+
+            for rf in res.rebalance_freq_results:
+                for rk in required_oos_risk_keys:
+                    self.assertIn(rk, rf)
+
             # 无行业上限水分对照、持仓邻域、压力窗口与随机基线核验
             self.assertIsNotNone(res.uncapped_industry_comparison)
+            assert res.uncapped_industry_comparison is not None
+            for side in ("capped", "uncapped"):
+                for rk in required_oos_risk_keys:
+                    self.assertIn(rk, res.uncapped_industry_comparison[side])
             self.assertEqual(len(res.neighbor_backtests), 3)
             self.assertEqual([n["top_n"] for n in res.neighbor_backtests], [4, 6, 8])
+            for nb in res.neighbor_backtests:
+                for rk in required_oos_risk_keys:
+                    self.assertIn(rk, nb)
             self.assertEqual(len(res.stress_windows), 2)
             self.assertTrue(res.stress_windows[0]["covered"])
             self.assertFalse(res.stress_windows[1]["covered"])
@@ -669,11 +707,21 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
             self.assertIn("target_percentile_rank", res.random_baseline)
             self.assertIn("empirical_p_value", res.random_baseline)
 
+            # 核验主方案全周期 1x 回测含逐月明细与风控小指标
+            full_1x_bt = next(bt for bt in res.backtests if bt.window_name == "full" and abs(bt.slippage_mult - 1.0) < 1e-6)
+            self.assertTrue(full_1x_bt.monthly_breakdown)
+            self.assertIsNotNone(full_1x_bt.max_underwater_days)
+            self.assertIsNotNone(full_1x_bt.excess_max_underwater_days)
+            self.assertIsNotNone(full_1x_bt.monthly_excess_win_rate_pct)
+
             # SQLite 登记 + 试错计数 + 隔离路径校验（绝不写入 factors/strategies/runs/accounts）
             self.assertGreaterEqual(count_total_trials(settings), 1)
             listed = list_multifactor_studies(settings)
             self.assertEqual(len(listed), 1)
             self.assertEqual(listed[0]["study_id"], res.study_id)
+            self.assertIn("oos_1x_sharpe", listed[0])
+            self.assertIn("oos_1x_mdd_pct", listed[0])
+            self.assertIn("oos_1x_excess_mdd_pct", listed[0])
             loaded = load_multifactor_study(settings, res.study_id)
             self.assertEqual(loaded["study_id"], res.study_id)
             for forbidden_sub in ("factors", "strategies", "runs", "accounts"):
@@ -708,11 +756,26 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                 finder.feed(doc)
                 self.assertEqual(finder.external, [], msg=f"发现外部链接: {finder.external}")
 
-            # 核验 6 大固定板块与内联 SVG
+            # 核验 6 大固定板块、3.3 多方案逐年与压力区间对比矩阵、月度热力矩阵与内联 SVG
             for sec_id in ('id="sec-1"', 'id="sec-2"', 'id="sec-3"', 'id="sec-4"', 'id="sec-5"', 'id="sec-6"'):
                 self.assertIn(sec_id, html_text)
+            for matrix_marker in (
+                'id="sec-3-matrix"',
+                "3.3A 全周期分年度收益与超额横向对比",
+                "3.3B 极端压力区间收益与超额横向对比",
+                "合成压力窗",
+                'class="hm-tbl"',
+                "最长水下修复交易日数",
+            ):
+                self.assertIn(matrix_marker, html_text, msg=f"多因子报告缺失: {matrix_marker}")
+            # 确认全部 3 个消融方案 ID 均出现在 3.3 多方案对比矩阵区块中
+            sec3_pos = html_text.index('id="sec-3-matrix"')
+            sec4_pos = html_text.index('id="sec-4"')
+            sec3_matrix_slice = html_text[sec3_pos:sec4_pos]
+            for sid_m in ("mf_a_single", "mf_b_capped_ew", "mf_c_risk_ctrl"):
+                self.assertIn(sid_m, sec3_matrix_slice)
             self.assertIn("<svg", html_text)
-            # 核验多因子总索引控件：评级卡、检索、阶段/评级下拉、重置、可排序表头、折叠 IS 网格、单因子互跳
+            # 核验多因子总索引控件：评级卡、检索、阶段/评级下拉、重置、可排序表头（含新增风险收益列）、折叠 IS 网格、单因子互跳
             for marker in (
                 'id="mf-index-search"',
                 'id="mf-index-stage"',
@@ -721,6 +784,10 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                 'data-sort-key="test_ic"',
                 'data-sort-key="oos_1x_excess"',
                 'data-sort-key="oos_2x_excess"',
+                'data-sort-key="oos_sharpe"',
+                'data-sort-key="oos_mdd"',
+                'data-sort-key="oos_excess_mdd"',
+                'data-sort-key="oos_excess_calmar"',
                 'data-sort-key="turnover"',
                 'id="sec-is-grid"',
                 'href="../reports/index.html"',
@@ -1203,6 +1270,203 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                 worker_cmd=[sys.executable, "-c", "pass"],
             )
             self.assertEqual(job["params"]["initial_cash_yuan"], 10_000_000.0)
+
+    def test_legacy_multifactor_sqlite_6col_migration_backfill_and_zero_recompute_reexport(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "mf_legacy_mig_ws"
+            init_workspace(root)
+            settings = load_settings(root)
+
+            # 模拟历史旧版多因子 JSON（无 sortino / calmar / underwater / monthly_breakdown，ablation 无 yearly_breakdown / stress_windows）
+            legacy_payload = {
+                "study_id": "mfstudy_20251101_100000_000001",
+                "scheme_id": "mf_legacy_v1",
+                "scheme_name": "历史旧版双因子",
+                "stage": "B",
+                "scoring_method": "rank",
+                "primary_spec": {
+                    "scheme_id": "mf_legacy_v1",
+                    "name": "历史旧版双因子",
+                    "stage": "B",
+                    "scoring_method": "rank",
+                    "components": [
+                        {"factor_id": "volatility_20d", "direction": -1, "weight": 1.0, "role": "score"},
+                        {"factor_id": "ma20_bias", "direction": -1, "weight": 1.0, "role": "score"},
+                    ],
+                },
+                "frozen_primary_scheme_id": "mf_legacy_v1",
+                "frozen_primary_rebalance_days": 5,
+                "selection_audit": {
+                    "used_oos_data": False,
+                    "in_sample_scope": "train+valid",
+                    "candidates_evaluated": 2,
+                    "rule_description": "legacy test",
+                },
+                "universe_spec": {"boards": ["main", "gem"]},
+                "split": {
+                    "train": {"start_date": "2018-01-02", "end_date": "2021-12-31", "count": 960},
+                    "valid": {"start_date": "2022-01-04", "end_date": "2023-12-29", "count": 480},
+                    "test": {"start_date": "2024-02-01", "end_date": "2025-10-31", "count": 420},
+                    "embargo_days": 20,
+                },
+                "backtest_spec": {"top_n": 30, "buffer_size": 90, "max_per_industry": 6},
+                "universe_rows": 10000,
+                "universe_trading_days": 1860,
+                "has_delisted_stocks": True,
+                "component_diagnostics": {},
+                "coverage_by_split": {"train": 0.95, "valid": 0.95, "test": 0.95},
+                "ic_decay_by_split": {
+                    "test": {
+                        "points": [
+                            {
+                                "horizon": 20,
+                                "evaluated_days": 400,
+                                "rank_ic_mean": 0.055,
+                                "rank_ic_std": 0.09,
+                                "icir": 0.61,
+                                "rank_ic_t_stat": 4.2,
+                                "rank_ic_t_stat_iid": 6.1,
+                                "rank_ic_win_rate": 0.72,
+                            }
+                        ]
+                    }
+                },
+                "yearly_ic_by_horizon": {},
+                "daily_ic_series": {},
+                "quantiles_5": {},
+                "quantiles_10": {},
+                "quantile_nav_series": {},
+                "long_short_attribution": {},
+                "signal_turnover": {},
+                "backtests": [
+                    {
+                        "window_name": "oos",
+                        "slippage_mult": 1.0,
+                        "slippage_bps": 10.0,
+                        "start_date": "2024-02-01",
+                        "end_date": "2025-10-31",
+                        "trading_days": 420,
+                        "annualized_return_pct": 18.0,
+                        "max_drawdown_pct": 12.0,
+                        "sharpe_ratio": 1.25,
+                        "excess_annualized_return_pct": 10.8,
+                        "information_ratio": 0.96,
+                        "excess_max_drawdown_pct": 7.2,
+                        "annualized_turnover_pct": 140.0,
+                        "bilateral_annualized_turnover_pct": 280.0,
+                        "mean_top1_industry_pct": 18.5,
+                        "benchmark_code": "H00852.CSI",
+                    },
+                    {
+                        "window_name": "oos",
+                        "slippage_mult": 2.0,
+                        "slippage_bps": 20.0,
+                        "start_date": "2024-02-01",
+                        "end_date": "2025-10-31",
+                        "trading_days": 420,
+                        "annualized_return_pct": 15.2,
+                        "max_drawdown_pct": 13.0,
+                        "sharpe_ratio": 1.04,
+                        "excess_annualized_return_pct": 8.0,
+                        "information_ratio": 0.72,
+                        "excess_max_drawdown_pct": 8.1,
+                        "annualized_turnover_pct": 140.0,
+                        "bilateral_annualized_turnover_pct": 280.0,
+                        "mean_top1_industry_pct": 18.5,
+                        "benchmark_code": "H00852.CSI",
+                    },
+                ],
+                "ablation_results": [
+                    {
+                        "scheme_id": "mf_legacy_v1",
+                        "scheme_name": "历史旧版双因子",
+                        "stage": "B",
+                        "is_frozen_primary": True,
+                        "oos_1x_excess_ann_pct": 10.8,
+                        "oos_1x_ir": 0.96,
+                        "oos_2x_excess_ann_pct": 8.0,
+                        "oos_2x_ir": 0.72,
+                    }
+                ],
+                "rebalance_freq_results": [],
+                "in_sample_grid": [],
+                "uncapped_industry_comparison": None,
+                "neighbor_backtests": [],
+                "stress_windows": [],
+                "random_baseline": None,
+                "primary_horizon": 20,
+                "n_trials": 2,
+                "multiple_testing_method": "bonferroni",
+                "adjusted_p_value": 0.001,
+                "required_abs_t_stat": 2.24,
+                "gate_checks": [],
+                "verdict": "pass",
+                "verdict_label": "合格候选",
+                "verdict_summary": "旧版多因子历史档案测试",
+                "limitations": ["合成旧档案测试"],
+                "warnings": [],
+                "created_at": "2025-11-01T10:00:00+08:00",
+                "elapsed_sec": 3.5,
+            }
+            save_multifactor_study_record(settings, legacy_payload)
+
+            # 删除 6 个新增风险列模拟旧库结构
+            db_path = experiments_db_path(settings)
+            risk_cols = (
+                "oos_1x_sharpe",
+                "oos_1x_calmar",
+                "oos_1x_mdd_pct",
+                "oos_1x_excess_mdd_pct",
+                "oos_1x_excess_calmar",
+                "oos_1x_underwater_days",
+            )
+            with sqlite3.connect(str(db_path)) as conn:
+                for col in risk_cols:
+                    conn.execute(f"ALTER TABLE multifactor_studies DROP COLUMN {col}")
+                conn.commit()
+
+            listed = list_multifactor_studies(settings)
+            self.assertEqual(len(listed), 1)
+            r0 = listed[0]
+            with sqlite3.connect(str(db_path)) as conn:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(multifactor_studies)").fetchall()}
+            for col in risk_cols:
+                self.assertIn(col, cols)
+
+            # 旧 JSON 只读回填夏普/回撤/超额回撤与比值回退的卡玛/超额卡玛
+            self.assertAlmostEqual(float(r0["oos_1x_sharpe"]), 1.25, places=4)
+            self.assertAlmostEqual(float(r0["oos_1x_mdd_pct"]), 12.0, places=4)
+            self.assertAlmostEqual(float(r0["oos_1x_excess_mdd_pct"]), 7.2, places=4)
+            self.assertAlmostEqual(float(r0["oos_1x_calmar"]), round(18.0 / 12.0, 4), places=4)
+            self.assertAlmostEqual(float(r0["oos_1x_excess_calmar"]), round(10.8 / 7.2, 4), places=4)
+            self.assertIsNone(r0["oos_1x_underwater_days"])
+
+            # CLI 零重算重导旧档案 + 重刷总索引
+            rc = cli_main(
+                [
+                    "--root",
+                    str(root),
+                    "research",
+                    "multifactor-report",
+                    "--rebuild-index",
+                    "--backfill-missing",
+                    "--overwrite",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            rep_dir = multifactor_reports_dir(settings)
+            rep_html = (rep_dir / "mfstudy_20251101_100000_000001.html").read_text(encoding="utf-8")
+            idx_html = (rep_dir / "index.html").read_text(encoding="utf-8")
+            self.assertIn("历史旧版档案", rep_html)
+            self.assertIn("未采集逐月超额明细", rep_html)
+            self.assertIn("+1.25", idx_html)
+            self.assertIn("12.00%", idx_html)
+            self.assertIn("7.20%", idx_html)
+            self.assertIn("+1.50", idx_html)
+            ctx = build_sanitize_context(settings, include_account_amounts=False)
+            self.assertEqual(find_leaks(rep_html, ctx), [])
+            self.assertEqual(find_leaks(idx_html, ctx), [])
 
 
 if __name__ == "__main__":

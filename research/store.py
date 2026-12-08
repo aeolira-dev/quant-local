@@ -12,6 +12,7 @@ from __future__ import annotations
 from contextlib import closing
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -33,6 +34,65 @@ from research.models import (
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _FACTOR_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_OOS_RISK_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("oos_1x_sharpe", "REAL"),
+    ("oos_1x_calmar", "REAL"),
+    ("oos_1x_mdd_pct", "REAL"),
+    ("oos_1x_excess_mdd_pct", "REAL"),
+    ("oos_1x_excess_calmar", "REAL"),
+    ("oos_1x_underwater_days", "INTEGER"),
+)
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return None
+    return num
+
+
+def _extract_oos_risk_fields(
+    oos_1x: dict[str, Any] | None,
+    oos_2x: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """从 OOS 1x/2x 回测摘要字典提取风险收益索引列（兼容旧版 JSON 缺 calmar/excess_calmar 字段）。"""
+    sharpe = _opt_float(oos_1x.get("sharpe_ratio")) if oos_1x else None
+    mdd = _opt_float(oos_1x.get("max_drawdown_pct")) if oos_1x else None
+    ex_mdd = _opt_float(oos_1x.get("excess_max_drawdown_pct")) if oos_1x else None
+    calmar = _opt_float(oos_1x.get("calmar_ratio")) if oos_1x else None
+    if calmar is None and oos_1x is not None:
+        ann_ret = _opt_float(oos_1x.get("annualized_return_pct"))
+        if ann_ret is not None and mdd is not None and mdd > 1e-9:
+            calmar = round(ann_ret / mdd, 4)
+    ex_calmar = _opt_float(oos_1x.get("excess_calmar_ratio")) if oos_1x else None
+    if ex_calmar is None and oos_1x is not None:
+        ex_ann = _opt_float(oos_1x.get("excess_annualized_return_pct"))
+        if ex_ann is not None and ex_mdd is not None and ex_mdd > 1e-9:
+            ex_calmar = round(ex_ann / ex_mdd, 4)
+    uw_days = _opt_int(oos_1x.get("max_underwater_days")) if oos_1x else None
+    oos_2x_ir = _opt_float(oos_2x.get("information_ratio")) if oos_2x else None
+    return {
+        "oos_1x_sharpe": sharpe,
+        "oos_1x_calmar": calmar,
+        "oos_1x_mdd_pct": mdd,
+        "oos_1x_excess_mdd_pct": ex_mdd,
+        "oos_1x_excess_calmar": ex_calmar,
+        "oos_1x_underwater_days": uw_days,
+        "oos_2x_ir": oos_2x_ir,
+    }
 
 
 def _paths_overlap(path_a: Path, path_b: Path) -> bool:
@@ -257,6 +317,12 @@ def _connect(settings: Settings) -> sqlite3.Connection:
             "oos_2x_excess_ann_pct REAL, "
             "oos_2x_ir REAL, "
             "oos_1x_turnover_pct REAL, "
+            "oos_1x_sharpe REAL, "
+            "oos_1x_calmar REAL, "
+            "oos_1x_mdd_pct REAL, "
+            "oos_1x_excess_mdd_pct REAL, "
+            "oos_1x_excess_calmar REAL, "
+            "oos_1x_underwater_days INTEGER, "
             "max_abs_corr_with_anchors REAL, "
             "most_correlated_factor TEXT, "
             "artifact_rel_path TEXT NOT NULL, "
@@ -269,6 +335,9 @@ def _connect(settings: Settings) -> sqlite3.Connection:
         }
         if "oos_2x_ir" not in fs_cols:
             conn.execute("ALTER TABLE factor_studies ADD COLUMN oos_2x_ir REAL")
+        for col_name, col_type in _OOS_RISK_COLUMNS:
+            if col_name not in fs_cols:
+                conn.execute(f"ALTER TABLE factor_studies ADD COLUMN {col_name} {col_type}")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_factor_studies_factor_id ON factor_studies (factor_id)"
         )
@@ -312,10 +381,23 @@ def _connect(settings: Settings) -> sqlite3.Connection:
             "oos_2x_ir REAL, "
             "oos_bilateral_turnover_pct REAL, "
             "mean_top1_industry_pct REAL, "
+            "oos_1x_sharpe REAL, "
+            "oos_1x_calmar REAL, "
+            "oos_1x_mdd_pct REAL, "
+            "oos_1x_excess_mdd_pct REAL, "
+            "oos_1x_excess_calmar REAL, "
+            "oos_1x_underwater_days INTEGER, "
             "artifact_rel_path TEXT NOT NULL, "
             "created_at TEXT NOT NULL, "
             "elapsed_sec REAL NOT NULL)"
         )
+        mf_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(multifactor_studies)").fetchall()
+        }
+        for col_name, col_type in _OOS_RISK_COLUMNS:
+            if col_name not in mf_cols:
+                conn.execute(f"ALTER TABLE multifactor_studies ADD COLUMN {col_name} {col_type}")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_scheme_id ON multifactor_studies (scheme_id)"
         )
@@ -778,6 +860,7 @@ def _extract_study_index_fields(payload: dict[str, Any], rel_path: str) -> dict[
         max_corr = corr_info.get("max_abs_corr_with_styles")
         most_corr = corr_info.get("most_correlated_style")
 
+    oos_risk = _extract_oos_risk_fields(oos_1x, oos_2x)
     return {
         "study_id": study_id,
         "factor_id": factor_id,
@@ -801,8 +884,14 @@ def _extract_study_index_fields(payload: dict[str, Any], rel_path: str) -> dict[
         "oos_1x_excess_ann_pct": oos_1x.get("excess_annualized_return_pct") if oos_1x else None,
         "oos_1x_ir": oos_1x.get("information_ratio") if oos_1x else None,
         "oos_2x_excess_ann_pct": oos_2x.get("excess_annualized_return_pct") if oos_2x else None,
-        "oos_2x_ir": oos_2x.get("information_ratio") if oos_2x else None,
+        "oos_2x_ir": oos_risk["oos_2x_ir"],
         "oos_1x_turnover_pct": oos_1x.get("annualized_turnover_pct") if oos_1x else None,
+        "oos_1x_sharpe": oos_risk["oos_1x_sharpe"],
+        "oos_1x_calmar": oos_risk["oos_1x_calmar"],
+        "oos_1x_mdd_pct": oos_risk["oos_1x_mdd_pct"],
+        "oos_1x_excess_mdd_pct": oos_risk["oos_1x_excess_mdd_pct"],
+        "oos_1x_excess_calmar": oos_risk["oos_1x_excess_calmar"],
+        "oos_1x_underwater_days": oos_risk["oos_1x_underwater_days"],
         "max_abs_corr_with_anchors": max_corr,
         "most_correlated_factor": most_corr,
         "artifact_rel_path": rel_path,
@@ -886,9 +975,11 @@ def save_factor_study_record(settings: Settings, payload: dict[str, Any]) -> Pat
                     "verdict, passed, n_trials, train_start, train_end, valid_start, valid_end, "
                     "test_start, test_end, test_rank_ic, test_icir, test_t_nw, test_monotonicity_5, "
                     "oos_1x_excess_ann_pct, oos_1x_ir, oos_2x_excess_ann_pct, oos_2x_ir, "
-                    "oos_1x_turnover_pct, max_abs_corr_with_anchors, most_correlated_factor, "
+                    "oos_1x_turnover_pct, oos_1x_sharpe, oos_1x_calmar, oos_1x_mdd_pct, "
+                    "oos_1x_excess_mdd_pct, oos_1x_excess_calmar, oos_1x_underwater_days, "
+                    "max_abs_corr_with_anchors, most_correlated_factor, "
                     "artifact_rel_path, created_at, elapsed_sec"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         idx["study_id"],
                         idx["factor_id"],
@@ -914,6 +1005,12 @@ def save_factor_study_record(settings: Settings, payload: dict[str, Any]) -> Pat
                         idx["oos_2x_excess_ann_pct"],
                         idx["oos_2x_ir"],
                         idx["oos_1x_turnover_pct"],
+                        idx["oos_1x_sharpe"],
+                        idx["oos_1x_calmar"],
+                        idx["oos_1x_mdd_pct"],
+                        idx["oos_1x_excess_mdd_pct"],
+                        idx["oos_1x_excess_calmar"],
+                        idx["oos_1x_underwater_days"],
                         idx["max_abs_corr_with_anchors"],
                         idx["most_correlated_factor"],
                         idx["artifact_rel_path"],
@@ -931,24 +1028,43 @@ def save_factor_study_record(settings: Settings, payload: dict[str, Any]) -> Pat
     return artifact_file
 
 
-def _read_oos_2x_ir_from_artifact(settings: Settings, rel_path: str) -> float | None:
+def _read_oos_backfill_from_artifact(settings: Settings, rel_path: str) -> dict[str, Any]:
+    """只读读取历史研究档案 JSON，回填旧 SQLite 行中缺失的 OOS 风险收益列（绝不写库或重算）。"""
+    empty: dict[str, Any] = {
+        "oos_1x_sharpe": None,
+        "oos_1x_calmar": None,
+        "oos_1x_mdd_pct": None,
+        "oos_1x_excess_mdd_pct": None,
+        "oos_1x_excess_calmar": None,
+        "oos_1x_underwater_days": None,
+        "oos_2x_ir": None,
+    }
     if not rel_path:
-        return None
+        return empty
     try:
         candidate = assert_isolated_research_path(settings, research_root(settings) / rel_path)
         if not candidate.is_file():
-            return None
+            return empty
         data = json.loads(candidate.read_text(encoding="utf-8"))
+        oos_1x: dict[str, Any] | None = None
+        oos_2x: dict[str, Any] | None = None
         for bt in data.get("backtests") or ():
             if not isinstance(bt, dict):
                 continue
-            if str(bt.get("window_name") or "") == "oos" and abs(float(bt.get("slippage_mult") or 1.0) - 2.0) < 1e-6:
-                val = bt.get("information_ratio")
-                if val is not None and not isinstance(val, bool):
-                    return float(val)
+            if str(bt.get("window_name") or "") != "oos":
+                continue
+            mult = float(bt.get("slippage_mult") or 1.0)
+            if abs(mult - 1.0) < 1e-6 and oos_1x is None:
+                oos_1x = bt
+            elif abs(mult - 2.0) < 1e-6 and oos_2x is None:
+                oos_2x = bt
+        return _extract_oos_risk_fields(oos_1x, oos_2x)
     except (OSError, ValueError, TypeError, ResearchIsolationError):
-        return None
-    return None
+        return empty
+
+
+def _read_oos_2x_ir_from_artifact(settings: Settings, rel_path: str) -> float | None:
+    return _read_oos_backfill_from_artifact(settings, rel_path).get("oos_2x_ir")
 
 
 def list_factor_studies(
@@ -981,9 +1097,44 @@ def list_factor_studies(
         for r in rows:
             sid = str(r["study_id"])
             rel_p = str(r["artifact_rel_path"])
-            oos_2x_ir_val = r["oos_2x_ir"] if "oos_2x_ir" in r.keys() else None
-            if oos_2x_ir_val is None and r["oos_2x_excess_ann_pct"] is not None:
-                oos_2x_ir_val = _read_oos_2x_ir_from_artifact(settings, rel_p)
+            r_keys = set(r.keys())
+            oos_2x_ir_val = r["oos_2x_ir"] if "oos_2x_ir" in r_keys else None
+            oos_1x_sharpe = r["oos_1x_sharpe"] if "oos_1x_sharpe" in r_keys else None
+            oos_1x_calmar = r["oos_1x_calmar"] if "oos_1x_calmar" in r_keys else None
+            oos_1x_mdd = r["oos_1x_mdd_pct"] if "oos_1x_mdd_pct" in r_keys else None
+            oos_1x_ex_mdd = r["oos_1x_excess_mdd_pct"] if "oos_1x_excess_mdd_pct" in r_keys else None
+            oos_1x_ex_calmar = r["oos_1x_excess_calmar"] if "oos_1x_excess_calmar" in r_keys else None
+            oos_1x_uw = r["oos_1x_underwater_days"] if "oos_1x_underwater_days" in r_keys else None
+
+            has_oos_bt = any(
+                r[k] is not None
+                for k in ("oos_1x_excess_ann_pct", "oos_1x_ir", "oos_2x_excess_ann_pct", "oos_1x_turnover_pct")
+            )
+            needs_backfill = has_oos_bt and (
+                oos_1x_mdd is None
+                or oos_1x_sharpe is None
+                or (oos_1x_ex_mdd is None and r["oos_1x_excess_ann_pct"] is not None)
+                or (oos_2x_ir_val is None and r["oos_2x_excess_ann_pct"] is not None)
+                or (oos_1x_ex_calmar is None and oos_1x_ex_mdd is not None and float(oos_1x_ex_mdd) > 1e-9)
+                or (oos_1x_calmar is None and oos_1x_mdd is not None and float(oos_1x_mdd) > 1e-9)
+            )
+            if needs_backfill:
+                bf = _read_oos_backfill_from_artifact(settings, rel_p)
+                if oos_2x_ir_val is None:
+                    oos_2x_ir_val = bf["oos_2x_ir"]
+                if oos_1x_sharpe is None:
+                    oos_1x_sharpe = bf["oos_1x_sharpe"]
+                if oos_1x_calmar is None:
+                    oos_1x_calmar = bf["oos_1x_calmar"]
+                if oos_1x_mdd is None:
+                    oos_1x_mdd = bf["oos_1x_mdd_pct"]
+                if oos_1x_ex_mdd is None:
+                    oos_1x_ex_mdd = bf["oos_1x_excess_mdd_pct"]
+                if oos_1x_ex_calmar is None:
+                    oos_1x_ex_calmar = bf["oos_1x_excess_calmar"]
+                if oos_1x_uw is None:
+                    oos_1x_uw = bf["oos_1x_underwater_days"]
+
             by_id[sid] = {
                 "study_id": sid,
                 "factor_id": str(r["factor_id"]),
@@ -1009,6 +1160,12 @@ def list_factor_studies(
                 "oos_2x_excess_ann_pct": r["oos_2x_excess_ann_pct"],
                 "oos_2x_ir": oos_2x_ir_val,
                 "oos_1x_turnover_pct": r["oos_1x_turnover_pct"],
+                "oos_1x_sharpe": oos_1x_sharpe,
+                "oos_1x_calmar": oos_1x_calmar,
+                "oos_1x_mdd_pct": oos_1x_mdd,
+                "oos_1x_excess_mdd_pct": oos_1x_ex_mdd,
+                "oos_1x_excess_calmar": oos_1x_ex_calmar,
+                "oos_1x_underwater_days": oos_1x_uw,
                 "max_abs_corr_with_anchors": r["max_abs_corr_with_anchors"],
                 "most_correlated_factor": r["most_correlated_factor"],
                 "artifact_rel_path": rel_p,
@@ -1206,6 +1363,7 @@ def _extract_multifactor_study_index_fields(
             elif abs(mult - 2.0) < 1e-6 and oos_2x is None:
                 oos_2x = bt
 
+    oos_risk = _extract_oos_risk_fields(oos_1x, oos_2x)
     return {
         "study_id": study_id,
         "scheme_id": scheme_id,
@@ -1236,7 +1394,7 @@ def _extract_multifactor_study_index_fields(
         "oos_1x_excess_ann_pct": oos_1x.get("excess_annualized_return_pct") if oos_1x else None,
         "oos_1x_ir": oos_1x.get("information_ratio") if oos_1x else None,
         "oos_2x_excess_ann_pct": oos_2x.get("excess_annualized_return_pct") if oos_2x else None,
-        "oos_2x_ir": oos_2x.get("information_ratio") if oos_2x else None,
+        "oos_2x_ir": oos_risk["oos_2x_ir"],
         "oos_bilateral_turnover_pct": (
             oos_1x.get("bilateral_annualized_turnover_pct") if oos_1x else None
         ),
@@ -1245,6 +1403,12 @@ def _extract_multifactor_study_index_fields(
             if oos_1x
             else (is_2x.get("mean_top1_industry_pct") if is_2x else None)
         ),
+        "oos_1x_sharpe": oos_risk["oos_1x_sharpe"],
+        "oos_1x_calmar": oos_risk["oos_1x_calmar"],
+        "oos_1x_mdd_pct": oos_risk["oos_1x_mdd_pct"],
+        "oos_1x_excess_mdd_pct": oos_risk["oos_1x_excess_mdd_pct"],
+        "oos_1x_excess_calmar": oos_risk["oos_1x_excess_calmar"],
+        "oos_1x_underwater_days": oos_risk["oos_1x_underwater_days"],
         "artifact_rel_path": rel_path,
         "created_at": str(payload.get("created_at") or ""),
         "elapsed_sec": float(payload.get("elapsed_sec") or 0.0),
@@ -1287,8 +1451,10 @@ def save_multifactor_study_record(settings: Settings, payload: dict[str, Any]) -
                     "test_start, test_end, test_rank_ic, test_icir, test_t_nw, test_monotonicity_5, "
                     "is_2x_excess_ann_pct, is_2x_ir, oos_1x_excess_ann_pct, oos_1x_ir, "
                     "oos_2x_excess_ann_pct, oos_2x_ir, oos_bilateral_turnover_pct, mean_top1_industry_pct, "
+                    "oos_1x_sharpe, oos_1x_calmar, oos_1x_mdd_pct, oos_1x_excess_mdd_pct, "
+                    "oos_1x_excess_calmar, oos_1x_underwater_days, "
                     "artifact_rel_path, created_at, elapsed_sec"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         idx["study_id"],
                         idx["scheme_id"],
@@ -1322,6 +1488,12 @@ def save_multifactor_study_record(settings: Settings, payload: dict[str, Any]) -
                         idx["oos_2x_ir"],
                         idx["oos_bilateral_turnover_pct"],
                         idx["mean_top1_industry_pct"],
+                        idx["oos_1x_sharpe"],
+                        idx["oos_1x_calmar"],
+                        idx["oos_1x_mdd_pct"],
+                        idx["oos_1x_excess_mdd_pct"],
+                        idx["oos_1x_excess_calmar"],
+                        idx["oos_1x_underwater_days"],
                         idx["artifact_rel_path"],
                         idx["created_at"],
                         idx["elapsed_sec"],
@@ -1370,6 +1542,45 @@ def list_multifactor_studies(
             ).fetchall()
         for r in rows:
             sid = str(r["study_id"])
+            rel_p = str(r["artifact_rel_path"])
+            r_keys = set(r.keys())
+            oos_2x_ir_val = r["oos_2x_ir"] if "oos_2x_ir" in r_keys else None
+            oos_1x_sharpe = r["oos_1x_sharpe"] if "oos_1x_sharpe" in r_keys else None
+            oos_1x_calmar = r["oos_1x_calmar"] if "oos_1x_calmar" in r_keys else None
+            oos_1x_mdd = r["oos_1x_mdd_pct"] if "oos_1x_mdd_pct" in r_keys else None
+            oos_1x_ex_mdd = r["oos_1x_excess_mdd_pct"] if "oos_1x_excess_mdd_pct" in r_keys else None
+            oos_1x_ex_calmar = r["oos_1x_excess_calmar"] if "oos_1x_excess_calmar" in r_keys else None
+            oos_1x_uw = r["oos_1x_underwater_days"] if "oos_1x_underwater_days" in r_keys else None
+
+            has_oos_bt = any(
+                r[k] is not None
+                for k in ("oos_1x_excess_ann_pct", "oos_1x_ir", "oos_2x_excess_ann_pct", "oos_bilateral_turnover_pct")
+            )
+            needs_backfill = has_oos_bt and (
+                oos_1x_mdd is None
+                or oos_1x_sharpe is None
+                or (oos_1x_ex_mdd is None and r["oos_1x_excess_ann_pct"] is not None)
+                or (oos_2x_ir_val is None and r["oos_2x_excess_ann_pct"] is not None)
+                or (oos_1x_ex_calmar is None and oos_1x_ex_mdd is not None and float(oos_1x_ex_mdd) > 1e-9)
+                or (oos_1x_calmar is None and oos_1x_mdd is not None and float(oos_1x_mdd) > 1e-9)
+            )
+            if needs_backfill:
+                bf = _read_oos_backfill_from_artifact(settings, rel_p)
+                if oos_2x_ir_val is None:
+                    oos_2x_ir_val = bf["oos_2x_ir"]
+                if oos_1x_sharpe is None:
+                    oos_1x_sharpe = bf["oos_1x_sharpe"]
+                if oos_1x_calmar is None:
+                    oos_1x_calmar = bf["oos_1x_calmar"]
+                if oos_1x_mdd is None:
+                    oos_1x_mdd = bf["oos_1x_mdd_pct"]
+                if oos_1x_ex_mdd is None:
+                    oos_1x_ex_mdd = bf["oos_1x_excess_mdd_pct"]
+                if oos_1x_ex_calmar is None:
+                    oos_1x_ex_calmar = bf["oos_1x_excess_calmar"]
+                if oos_1x_uw is None:
+                    oos_1x_uw = bf["oos_1x_underwater_days"]
+
             try:
                 comps = json.loads(str(r["components_json"] or "[]"))
             except ValueError:
@@ -1404,10 +1615,16 @@ def list_multifactor_studies(
                 "oos_1x_excess_ann_pct": r["oos_1x_excess_ann_pct"],
                 "oos_1x_ir": r["oos_1x_ir"],
                 "oos_2x_excess_ann_pct": r["oos_2x_excess_ann_pct"],
-                "oos_2x_ir": r["oos_2x_ir"],
+                "oos_2x_ir": oos_2x_ir_val,
                 "oos_bilateral_turnover_pct": r["oos_bilateral_turnover_pct"],
                 "mean_top1_industry_pct": r["mean_top1_industry_pct"],
-                "artifact_rel_path": str(r["artifact_rel_path"]),
+                "oos_1x_sharpe": oos_1x_sharpe,
+                "oos_1x_calmar": oos_1x_calmar,
+                "oos_1x_mdd_pct": oos_1x_mdd,
+                "oos_1x_excess_mdd_pct": oos_1x_ex_mdd,
+                "oos_1x_excess_calmar": oos_1x_ex_calmar,
+                "oos_1x_underwater_days": oos_1x_uw,
+                "artifact_rel_path": rel_p,
                 "created_at": str(r["created_at"]),
                 "elapsed_sec": float(r["elapsed_sec"]),
             }

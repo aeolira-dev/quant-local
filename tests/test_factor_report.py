@@ -1655,6 +1655,212 @@ class TestFactorReportReadabilityUpgrade(unittest.TestCase):
             self.assertEqual(rc, 0)
 
 
+class TestFactorAttributionMigrationAndHeatmap(unittest.TestCase):
+    """核验单因子绩效归因卡片/热力图、旧版 SQLite 6 列无损迁移、旧 JSON 只读回填与零重算重导。"""
+
+    def test_single_factor_report_risk_cards_yearly_enrichment_and_monthly_heatmap(self) -> None:
+        from research.factor_lab import BufferedBacktestSummary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_attr_ws"
+            init_workspace(root)
+            settings = load_settings(root)
+
+            payload = TestFactorIndexPage._make_study_payload(
+                "study_20261208_100000_000101",
+                "turnover_mean_20d",
+                "20日平均换手率",
+                verdict="pass",
+                direction=-1,
+                oos_1x_excess=11.4,
+                oos_1x_ir=0.92,
+                oos_2x_excess=8.8,
+            )
+            payload["backtests"][0].update(
+                {
+                    "total_return_pct": 42.5,
+                    "excess_total_return_pct": 28.6,
+                    "max_drawdown_start": "2024-06-03",
+                    "max_drawdown_end": "2024-08-19",
+                    "annualized_volatility_pct": 18.2,
+                    "calmar_ratio": 1.1667,
+                    "sortino_ratio": 1.54,
+                    "max_underwater_days": 64,
+                    "excess_max_drawdown_pct": 6.4,
+                    "excess_max_drawdown_start": "2025-02-05",
+                    "excess_max_drawdown_end": "2025-03-18",
+                    "excess_calmar_ratio": 1.7813,
+                    "excess_max_underwater_days": 38,
+                    "tracking_error_pct": 12.39,
+                    "excess_win_rate_pct": 54.8,
+                    "excess_profit_loss_ratio": 1.19,
+                    "monthly_excess_win_rate_pct": 66.7,
+                    "win_rate_pct": 58.2,
+                    "profit_loss_ratio": 1.42,
+                    "total_fees_ratio_pct": 2.35,
+                    "filled_orders_count": 190,
+                    "rejected_orders_count": 10,
+                    "yearly_breakdown": [
+                        {
+                            "year": "2024",
+                            "days": 242,
+                            "strat_ret_pct": 18.5,
+                            "bench_ret_pct": 7.2,
+                            "excess_pct": 11.3,
+                            "strat_mdd_pct": 9.8,
+                            "sharpe_ratio": 0.94,
+                            "annualized_volatility_pct": 17.6,
+                            "calmar_ratio": 1.89,
+                            "ir": 0.91,
+                            "excess_mdd_pct": 4.9,
+                            "monthly_excess_win_rate_pct": 66.7,
+                        },
+                        {
+                            "year": "2025",
+                            "days": 240,
+                            "strat_ret_pct": 21.0,
+                            "bench_ret_pct": 9.4,
+                            "excess_pct": 11.6,
+                            "strat_mdd_pct": 11.2,
+                            "sharpe_ratio": 1.12,
+                            "annualized_volatility_pct": 18.5,
+                            "calmar_ratio": 1.88,
+                            "ir": 0.95,
+                            "excess_mdd_pct": 6.4,
+                            "monthly_excess_win_rate_pct": 75.0,
+                        },
+                    ],
+                    "monthly_breakdown": [
+                        {"ym": "2024-01", "year": "2024", "month": 1, "days": 20, "strat_ret_pct": 3.2, "bench_ret_pct": 1.1, "excess_pct": 2.1},
+                        {"ym": "2024-02", "year": "2024", "month": 2, "days": 16, "strat_ret_pct": -1.4, "bench_ret_pct": 0.6, "excess_pct": -2.0},
+                        {"ym": "2025-01", "year": "2025", "month": 1, "days": 18, "strat_ret_pct": 4.5, "bench_ret_pct": 1.2, "excess_pct": 3.3},
+                    ],
+                }
+            )
+            # 核验 BufferedBacktestSummary 新旧字典往返
+            bt_obj = BufferedBacktestSummary.from_dict(payload["backtests"][0])
+            self.assertEqual(bt_obj.sortino_ratio, 1.54)
+            self.assertEqual(bt_obj.max_underwater_days, 64)
+            self.assertEqual(bt_obj.excess_calmar_ratio, 1.7813)
+            self.assertEqual(bt_obj.excess_max_underwater_days, 38)
+            self.assertEqual(bt_obj.excess_profit_loss_ratio, 1.19)
+            self.assertEqual(bt_obj.monthly_excess_win_rate_pct, 66.7)
+            self.assertEqual(len(bt_obj.monthly_breakdown), 3)
+            self.assertEqual(BufferedBacktestSummary.from_dict(bt_obj.to_dict()).to_dict(), bt_obj.to_dict())
+
+            save_factor_study_record(settings, payload)
+            exp = export_factor_report(settings, payload)
+            html_text = exp.html_path.read_text(encoding="utf-8")
+            vis_text = _extract_visible_text(html_text)
+
+            # 核验摘要卡、主表、逐年表、月度热力图全部正确渲染且不破坏可读性红线
+            self.assertNotIn("/ IR", vis_text)
+            for expected in (
+                "累计收益与累计超额",
+                "索提诺 +1.54",
+                "超额卡玛 +1.78",
+                "64日 / 38日",
+                "66.7%",
+                "58.2%",
+                "当年绝对最大回撤",
+                "当年夏普",
+                "年度 × 月度超额收益热力矩阵",
+                "+2.1%",
+                "-2.0%",
+                "+3.3%",
+            ):
+                self.assertIn(expected, vis_text, msg=f"单因子报告缺失关键归因展示: {expected}")
+            self.assertIn('class="hm-tbl"', html_text)
+
+            # 核验总索引新增可排序风险收益列
+            idx_html = exp.index_html_path.read_text(encoding="utf-8")
+            for sort_key in ("oos_sharpe", "oos_mdd", "oos_excess_mdd", "oos_excess_calmar", "oos_turnover"):
+                self.assertIn(f'data-sort-key="{sort_key}"', idx_html)
+
+            ctx = build_sanitize_context(settings, include_account_amounts=False)
+            self.assertEqual(find_leaks(html_text, ctx), [])
+            self.assertEqual(find_leaks(idx_html, ctx), [])
+
+    def test_legacy_sqlite_6col_migration_json_backfill_and_zero_recompute_reexport(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_legacy_6col_ws"
+            init_workspace(root)
+            settings = load_settings(root)
+
+            # 模拟历史旧版 JSON（无 sortino_ratio / calmar_ratio / excess_calmar_ratio / max_underwater_days / monthly_breakdown）
+            legacy_payload = TestFactorIndexPage._make_study_payload(
+                "study_20251101_093000_000001",
+                "ma20_bias",
+                "20日均线乖离率",
+                verdict="pass",
+                direction=-1,
+                oos_1x_excess=9.6,
+                oos_1x_ir=0.72,
+                oos_2x_excess=7.2,
+            )
+            legacy_payload["backtests"][0]["excess_max_drawdown_pct"] = 8.0
+            save_factor_study_record(settings, legacy_payload)
+
+            # 模拟历史旧表：移除 6 个新增风险列，验证自动 ALTER TABLE 无损迁移 + 只读回读 JSON 补全
+            db_path = root / "data" / "research" / "experiments.sqlite"
+            risk_cols = (
+                "oos_1x_sharpe",
+                "oos_1x_calmar",
+                "oos_1x_mdd_pct",
+                "oos_1x_excess_mdd_pct",
+                "oos_1x_excess_calmar",
+                "oos_1x_underwater_days",
+            )
+            with sqlite3.connect(db_path) as conn:
+                for col in risk_cols:
+                    conn.execute(f"ALTER TABLE factor_studies DROP COLUMN {col}")
+                conn.commit()
+
+            rows = list_factor_studies(settings)
+            self.assertEqual(len(rows), 1)
+            r0 = rows[0]
+            # SQLite 列已自动补齐
+            with sqlite3.connect(db_path) as conn:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(factor_studies)").fetchall()}
+            for col in risk_cols:
+                self.assertIn(col, cols)
+
+            # 从旧 JSON 只读回填夏普、回撤、超额回撤，以及回退比值算出的卡玛/超额卡玛
+            self.assertAlmostEqual(float(r0["oos_1x_sharpe"]), 1.05, places=4)
+            self.assertAlmostEqual(float(r0["oos_1x_mdd_pct"]), 12.0, places=4)
+            self.assertAlmostEqual(float(r0["oos_1x_excess_mdd_pct"]), 8.0, places=4)
+            self.assertAlmostEqual(float(r0["oos_1x_calmar"]), round(14.0 / 12.0, 4), places=4)
+            self.assertAlmostEqual(float(r0["oos_1x_excess_calmar"]), round(9.6 / 8.0, 4), places=4)
+            self.assertIsNone(r0["oos_1x_underwater_days"])
+
+            # 零重算 CLI 重导旧档案 + 重刷总索引
+            rc = cli_main(
+                [
+                    "--root",
+                    str(root),
+                    "research",
+                    "factor-report",
+                    "--rebuild-index",
+                    "--backfill-missing",
+                    "--overwrite",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            rep_dir = root / "data" / "research" / "reports"
+            rep_html = (rep_dir / "study_20251101_093000_000001.html").read_text(encoding="utf-8")
+            idx_html = (rep_dir / "index.html").read_text(encoding="utf-8")
+            # 旧档案无月度明细时优雅提示，不报错
+            self.assertIn("未采集逐月超额明细", rep_html)
+            # 总索引页已补显旧档案回填的夏普、回撤、超额回撤与超额卡玛
+            self.assertIn("+1.05", idx_html)
+            self.assertIn("12.00%", idx_html)
+            self.assertIn("8.00%", idx_html)
+            self.assertIn("+1.20", idx_html)
+
+
 if __name__ == "__main__":
     unittest.main()
 

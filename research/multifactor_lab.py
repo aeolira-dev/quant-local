@@ -1552,11 +1552,33 @@ def _summarize_bt_pair(
         f"{window_name}_1x_ann_ret_pct": b1.annualized_return_pct if b1 else None,
         f"{window_name}_1x_excess_ann_pct": b1.excess_annualized_return_pct if b1 else None,
         f"{window_name}_1x_ir": b1.information_ratio if b1 else None,
+        f"{window_name}_1x_sharpe_ratio": b1.sharpe_ratio if b1 else None,
+        f"{window_name}_1x_calmar_ratio": b1.calmar_ratio if b1 else None,
+        f"{window_name}_1x_sortino_ratio": b1.sortino_ratio if b1 else None,
+        f"{window_name}_1x_annualized_volatility_pct": b1.annualized_volatility_pct if b1 else None,
         f"{window_name}_1x_mdd_pct": b1.max_drawdown_pct if b1 else None,
         f"{window_name}_1x_excess_mdd_pct": b1.excess_max_drawdown_pct if b1 else None,
+        f"{window_name}_1x_excess_calmar_ratio": b1.excess_calmar_ratio if b1 else None,
+        f"{window_name}_1x_max_underwater_days": b1.max_underwater_days if b1 else None,
+        f"{window_name}_1x_excess_max_underwater_days": b1.excess_max_underwater_days if b1 else None,
+        f"{window_name}_1x_tracking_error_pct": b1.tracking_error_pct if b1 else None,
+        f"{window_name}_1x_excess_win_rate_pct": b1.excess_win_rate_pct if b1 else None,
+        f"{window_name}_1x_monthly_excess_win_rate_pct": b1.monthly_excess_win_rate_pct if b1 else None,
         f"{window_name}_2x_ann_ret_pct": b2.annualized_return_pct if b2 else None,
         f"{window_name}_2x_excess_ann_pct": b2.excess_annualized_return_pct if b2 else None,
         f"{window_name}_2x_ir": b2.information_ratio if b2 else None,
+        f"{window_name}_2x_sharpe_ratio": b2.sharpe_ratio if b2 else None,
+        f"{window_name}_2x_calmar_ratio": b2.calmar_ratio if b2 else None,
+        f"{window_name}_2x_sortino_ratio": b2.sortino_ratio if b2 else None,
+        f"{window_name}_2x_annualized_volatility_pct": b2.annualized_volatility_pct if b2 else None,
+        f"{window_name}_2x_mdd_pct": b2.max_drawdown_pct if b2 else None,
+        f"{window_name}_2x_excess_mdd_pct": b2.excess_max_drawdown_pct if b2 else None,
+        f"{window_name}_2x_excess_calmar_ratio": b2.excess_calmar_ratio if b2 else None,
+        f"{window_name}_2x_max_underwater_days": b2.max_underwater_days if b2 else None,
+        f"{window_name}_2x_excess_max_underwater_days": b2.excess_max_underwater_days if b2 else None,
+        f"{window_name}_2x_tracking_error_pct": b2.tracking_error_pct if b2 else None,
+        f"{window_name}_2x_excess_win_rate_pct": b2.excess_win_rate_pct if b2 else None,
+        f"{window_name}_2x_monthly_excess_win_rate_pct": b2.monthly_excess_win_rate_pct if b2 else None,
         f"{window_name}_1x_turnover_pct": b1.annualized_turnover_pct if b1 else None,
         f"{window_name}_bilateral_turnover_pct": b1.bilateral_annualized_turnover_pct if b1 else None,
         f"{window_name}_total_fees_ratio_pct": b1.total_fees_ratio_pct if b1 else None,
@@ -2047,9 +2069,10 @@ def run_multifactor_study(
         )
         raw_frozen_bt.clear()
 
-        # 4A. A/B/C 消融方案横评（统一使用冻结调仓频率）
+        # 4A. A/B/C 消融方案横评（统一使用冻结调仓频率，并为全部方案保留轻量全周期逐年收益与压力区间）
         _check_cancel()
         _emit("ablation_oos", f"正在横向对比 {len(all_spec_objs)} 套消融方案（统一 {frozen_rebalance_days} 日调仓）...", 74.0)
+        frozen_full_1x = _pick_summary(oos_full_bts, "full", 1.0)
         for sp in all_spec_objs:
             sc_col = scheme_score_cols[sp.scheme_id]
             if sp.scheme_id == frozen_scheme_id:
@@ -2061,6 +2084,8 @@ def run_multifactor_study(
                     q5_map["test"][max(q5_map["test"].keys())] if q5_map["test"] else None
                 )
                 sp_oos_bts = tuple(b for b in oos_full_bts if b.window_name == "oos")
+                sp_yearly_bd = [dict(r) for r in (frozen_full_1x.yearly_breakdown if frozen_full_1x else ())]
+                sp_stress_ws = [dict(r) for r in stress_results]
             else:
                 slim_sp = u_df.select(["symbol", "trade_date", "open", "close", "adj_factor", sc_col]).with_columns(
                     pl.lit(False).alias("suspended")
@@ -2070,17 +2095,37 @@ def run_multifactor_study(
                 q5_te_obj = _compute_quantile_groups(te_lab, sc_col, "test", dir_h, 1, n_groups=5)
                 te_pt = te_m
                 del te_lab, slim_sp
-                sp_oos_bts = run_buffered_factor_backtest(
+
+                sp_raw_bt: dict[tuple[str, float], Any] = {}
+
+                def _capture_sp_raw(wn: str, mult: float, res: Any) -> None:
+                    sp_raw_bt[(wn, mult)] = res
+
+                sp_oos_full_bts = run_buffered_factor_backtest(
                     hist_panel,
                     u_df,
                     sc_col,
                     direction=1,
-                    windows=[("oos", oos_start, split.test.end_date, bool(after_valid))],
+                    windows=oos_and_full,
                     spec=frozen_bt_spec,
                     industry_col=eff_p_spec.industry_col,
                     split_markers=split_markers,
                     include_curves=False,
+                    on_raw_result=_capture_sp_raw,
                 )
+                sp_oos_bts = tuple(b for b in sp_oos_full_bts if b.window_name == "oos")
+                sp_full_1x = _pick_summary(sp_oos_full_bts, "full", 1.0)
+                sp_yearly_bd = [dict(r) for r in (sp_full_1x.yearly_breakdown if sp_full_1x else ())]
+                sp_stress_ws = [
+                    dict(r)
+                    for r in _compute_stress_window_stats(
+                        sp_raw_bt,
+                        hist_panel,
+                        primary_bench,
+                        stress_windows,
+                    )
+                ]
+                sp_raw_bt.clear()
 
             sp_is_bts = is_bt_cache.get((sp.scheme_id, frozen_rebalance_days), ())
             ab_row = {
@@ -2101,6 +2146,8 @@ def run_multifactor_study(
                 "filter_dropped_rate": scheme_diags[sp.scheme_id]["filter_dropped_rate"],
                 **_summarize_bt_pair(sp_is_bts, "is"),
                 **_summarize_bt_pair(sp_oos_bts, "oos"),
+                "yearly_breakdown": sp_yearly_bd,
+                "stress_windows": sp_stress_ws,
             }
             ablation_rows.append(ab_row)
 
@@ -2193,6 +2240,21 @@ def run_multifactor_study(
                     "is_2x_ir": _delta(uncap_is["is_2x_ir"], capped_is["is_2x_ir"]),
                     "oos_1x_excess_ann_pct": _delta(uncap_oos["oos_1x_excess_ann_pct"], capped_oos["oos_1x_excess_ann_pct"]),
                     "oos_1x_ir": _delta(uncap_oos["oos_1x_ir"], capped_oos["oos_1x_ir"]),
+                    "oos_1x_sharpe_ratio": _delta(uncap_oos["oos_1x_sharpe_ratio"], capped_oos["oos_1x_sharpe_ratio"]),
+                    "oos_1x_calmar_ratio": _delta(uncap_oos["oos_1x_calmar_ratio"], capped_oos["oos_1x_calmar_ratio"]),
+                    "oos_1x_mdd_pct": _delta(uncap_oos["oos_1x_mdd_pct"], capped_oos["oos_1x_mdd_pct"]),
+                    "oos_1x_excess_mdd_pct": _delta(uncap_oos["oos_1x_excess_mdd_pct"], capped_oos["oos_1x_excess_mdd_pct"]),
+                    "oos_1x_excess_calmar_ratio": _delta(
+                        uncap_oos["oos_1x_excess_calmar_ratio"], capped_oos["oos_1x_excess_calmar_ratio"]
+                    ),
+                    "oos_1x_excess_max_underwater_days": _delta(
+                        uncap_oos["oos_1x_excess_max_underwater_days"],
+                        capped_oos["oos_1x_excess_max_underwater_days"],
+                    ),
+                    "oos_1x_monthly_excess_win_rate_pct": _delta(
+                        uncap_oos["oos_1x_monthly_excess_win_rate_pct"],
+                        capped_oos["oos_1x_monthly_excess_win_rate_pct"],
+                    ),
                     "oos_2x_excess_ann_pct": _delta(uncap_oos["oos_2x_excess_ann_pct"], capped_oos["oos_2x_excess_ann_pct"]),
                     "oos_2x_ir": _delta(uncap_oos["oos_2x_ir"], capped_oos["oos_2x_ir"]),
                     "oos_mean_top1_industry_pct": _delta(
@@ -2342,6 +2404,8 @@ def run_multifactor_study(
                     "test_monotonicity_5": q5_te_obj.directional_monotonicity if q5_te_obj else None,
                     "valid_score_coverage": scheme_diags[sp.scheme_id]["valid_score_coverage"],
                     "filter_dropped_rate": scheme_diags[sp.scheme_id]["filter_dropped_rate"],
+                    "yearly_breakdown": [],
+                    "stress_windows": [],
                 }
             )
 

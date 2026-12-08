@@ -209,6 +209,8 @@ class BacktestMetrics:
     reject_counts_by_code: dict[str, int] = field(default_factory=dict)
     bilateral_annualized_turnover_pct: float = 0.0
     risk_free_rate_annual: float = DEFAULT_RISK_FREE_RATE_ANNUAL
+    sortino_ratio: float | None = None
+    max_underwater_days: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -224,8 +226,10 @@ class BacktestMetrics:
             "max_drawdown_end": self.max_drawdown_end,
             "annualized_volatility_pct": self.annualized_volatility_pct,
             "sharpe_ratio": self.sharpe_ratio,
+            "sortino_ratio": self.sortino_ratio,
             "risk_free_rate_annual": self.risk_free_rate_annual,
             "calmar_ratio": self.calmar_ratio,
+            "max_underwater_days": self.max_underwater_days,
             "filled_orders_count": self.filled_orders_count,
             "rejected_orders_count": self.rejected_orders_count,
             "buy_count": self.buy_count,
@@ -257,6 +261,8 @@ class BacktestMetrics:
         )
         raw_rf = data.get("risk_free_rate_annual")
         rf_annual = float(raw_rf) if raw_rf is not None else 0.0
+        raw_sortino = data.get("sortino_ratio")
+        raw_uw = data.get("max_underwater_days")
         return cls(
             trading_days=int(data["trading_days"]),
             initial_cash_cents=int(data["initial_cash_cents"]),
@@ -292,6 +298,8 @@ class BacktestMetrics:
             },
             bilateral_annualized_turnover_pct=bilateral_turn,
             risk_free_rate_annual=rf_annual,
+            sortino_ratio=float(raw_sortino) if raw_sortino is not None else None,
+            max_underwater_days=int(raw_uw) if raw_uw is not None else None,
         )
 
 
@@ -333,12 +341,14 @@ def compute_backtest_metrics(
     else:
         ann_ret = ((final_equity / initial_cash_cents) ** (TRADING_DAYS_PER_YEAR / n_days) - 1.0) * 100.0
 
-    # Max drawdown (anchored at initial_cash before day 0)
+    # Max drawdown & underwater duration (anchored at initial_cash before day 0)
     peak_eq = initial_cash_cents
     peak_day: str | None = nav_series[0].trading_day if nav_series else None
     max_dd = 0.0
     dd_start: str | None = None
     dd_end: str | None = None
+    cur_uw = 0
+    max_uw = 0
 
     daily_rets: list[float] = []
     prev_eq = initial_cash_cents
@@ -356,10 +366,15 @@ def compute_backtest_metrics(
             daily_rets.append(eq / prev_eq - 1.0)
         prev_eq = eq
 
-        if eq > peak_eq:
-            peak_eq = eq
-            peak_day = pt.trading_day
+        if eq >= peak_eq:
+            if eq > peak_eq:
+                peak_eq = eq
+                peak_day = pt.trading_day
+            cur_uw = 0
         elif peak_eq > 0:
+            cur_uw += 1
+            if cur_uw > max_uw:
+                max_uw = cur_uw
             dd = (1.0 - eq / peak_eq) * 100.0
             if dd > max_dd:
                 max_dd = dd
@@ -368,14 +383,19 @@ def compute_backtest_metrics(
 
     ann_vol = 0.0
     sharpe: float | None = None
+    sortino: float | None = None
     if len(daily_rets) >= 2:
         mean_r = sum(daily_rets) / len(daily_rets)
         var_r = sum((r - mean_r) ** 2 for r in daily_rets) / (len(daily_rets) - 1)
         std_r = math.sqrt(max(0.0, var_r))
         ann_vol = std_r * math.sqrt(TRADING_DAYS_PER_YEAR) * 100.0
+        rf_daily = (1.0 + rf_annual) ** (1.0 / TRADING_DAYS_PER_YEAR) - 1.0
         if std_r > 1e-12:
-            rf_daily = (1.0 + rf_annual) ** (1.0 / TRADING_DAYS_PER_YEAR) - 1.0
             sharpe = round(((mean_r - rf_daily) / std_r) * math.sqrt(TRADING_DAYS_PER_YEAR), 4)
+        downside_sq_sum = sum(min(0.0, r - rf_daily) ** 2 for r in daily_rets)
+        downside_std = math.sqrt(downside_sq_sum / len(daily_rets))
+        if downside_std > 1e-12:
+            sortino = round(((mean_r - rf_daily) / downside_std) * math.sqrt(TRADING_DAYS_PER_YEAR), 4)
 
     calmar: float | None = round(ann_ret / max_dd, 4) if max_dd > 1e-9 else None
 
@@ -472,6 +492,8 @@ def compute_backtest_metrics(
         reject_counts_by_code=dict(sorted(reject_counts.items())),
         bilateral_annualized_turnover_pct=bilateral_ann_turnover,
         risk_free_rate_annual=rf_annual,
+        sortino_ratio=sortino,
+        max_underwater_days=max_uw,
     )
 
 
@@ -503,6 +525,10 @@ class BenchmarkComparison:
     excess_win_rate_pct: float | None = None
     is_price_index: bool = True
     return_basis_note: str | None = None
+    excess_calmar_ratio: float | None = None
+    excess_max_underwater_days: int | None = None
+    excess_profit_loss_ratio: float | None = None
+    monthly_excess_win_rate_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -529,6 +555,10 @@ class BenchmarkComparison:
             "excess_max_drawdown_start": self.excess_max_drawdown_start,
             "excess_max_drawdown_end": self.excess_max_drawdown_end,
             "excess_win_rate_pct": self.excess_win_rate_pct,
+            "excess_calmar_ratio": self.excess_calmar_ratio,
+            "excess_max_underwater_days": self.excess_max_underwater_days,
+            "excess_profit_loss_ratio": self.excess_profit_loss_ratio,
+            "monthly_excess_win_rate_pct": self.monthly_excess_win_rate_pct,
             "is_price_index": self.is_price_index,
             "return_basis_note": self.return_basis_note,
         }
@@ -579,6 +609,24 @@ class BenchmarkComparison:
             ),
             is_price_index=bool(raw_is_price) if raw_is_price is not None else True,
             return_basis_note=data.get("return_basis_note"),
+            excess_calmar_ratio=(
+                float(data["excess_calmar_ratio"]) if data.get("excess_calmar_ratio") is not None else None
+            ),
+            excess_max_underwater_days=(
+                int(data["excess_max_underwater_days"])
+                if data.get("excess_max_underwater_days") is not None
+                else None
+            ),
+            excess_profit_loss_ratio=(
+                float(data["excess_profit_loss_ratio"])
+                if data.get("excess_profit_loss_ratio") is not None
+                else None
+            ),
+            monthly_excess_win_rate_pct=(
+                float(data["monthly_excess_win_rate_pct"])
+                if data.get("monthly_excess_win_rate_pct") is not None
+                else None
+            ),
         )
 
 
@@ -821,10 +869,34 @@ def compute_benchmark_comparisons(
         excess_max_drawdown_start: str | None = None
         excess_max_drawdown_end: str | None = None
         excess_win_rate_pct: float | None = None
+        excess_max_underwater_days: int | None = None
+        excess_profit_loss_ratio: float | None = None
+        monthly_excess_win_rate_pct: float | None = None
 
         if aligned_days >= 1:
             win_days = sum(1 for _, r_ex in aligned_excess if r_ex > 0.0)
             excess_win_rate_pct = round(win_days / aligned_days * 100.0, 4)
+
+            ex_wins = [r_ex for _, r_ex in aligned_excess if r_ex > 0.0]
+            ex_losses = [r_ex for _, r_ex in aligned_excess if r_ex < 0.0]
+            if ex_wins and ex_losses:
+                avg_ex_win = sum(ex_wins) / len(ex_wins)
+                avg_ex_loss = abs(sum(ex_losses) / len(ex_losses))
+                if avg_ex_loss > 1e-12:
+                    excess_profit_loss_ratio = round(avg_ex_win / avg_ex_loss, 4)
+
+            monthly_prods: dict[str, list[float]] = {}
+            for d, _ in aligned_excess:
+                ym = d[:7]
+                pair = monthly_prods.get(ym)
+                if pair is None:
+                    pair = [1.0, 1.0]
+                    monthly_prods[ym] = pair
+                pair[0] *= 1.0 + strat_rets_by_day[d]
+                pair[1] *= 1.0 + bench_rets_by_day[d]
+            if monthly_prods:
+                win_months = sum(1 for s_p, b_p in monthly_prods.values() if (s_p - b_p) > 1e-12)
+                monthly_excess_win_rate_pct = round(win_months / len(monthly_prods) * 100.0, 4)
 
             wealth = 1.0
             peak_wealth = 1.0
@@ -832,13 +904,22 @@ def compute_benchmark_comparisons(
             ex_max_dd = 0.0
             ex_dd_start: str | None = None
             ex_dd_end: str | None = None
+            cur_ex_uw = 0
+            max_ex_uw = 0
             for d, r_ex in aligned_excess:
                 factor = 1.0 + r_ex
                 wealth = wealth * factor if factor > 0.0 else 0.0
                 if wealth > peak_wealth:
                     peak_wealth = wealth
                     peak_day = d
+                    cur_ex_uw = 0
                 elif peak_wealth > 0.0:
+                    if wealth >= peak_wealth * (1.0 - 1e-12):
+                        cur_ex_uw = 0
+                    else:
+                        cur_ex_uw += 1
+                        if cur_ex_uw > max_ex_uw:
+                            max_ex_uw = cur_ex_uw
                     dd = (1.0 - wealth / peak_wealth) * 100.0
                     if dd > ex_max_dd:
                         ex_max_dd = dd
@@ -847,6 +928,7 @@ def compute_benchmark_comparisons(
             excess_max_drawdown_pct = round(ex_max_dd, 4)
             excess_max_drawdown_start = ex_dd_start
             excess_max_drawdown_end = ex_dd_end
+            excess_max_underwater_days = max_ex_uw
 
         if aligned_days >= 2:
             mean_ex = sum(r_ex for _, r_ex in aligned_excess) / aligned_days
@@ -858,6 +940,11 @@ def compute_benchmark_comparisons(
 
         total_ret = round(total_ret_raw, 4)
         ann_ret = round(ann_ret_raw, 4)
+        excess_ann_ret = round(strategy_metrics.annualized_return_pct - ann_ret, 4)
+        excess_calmar_ratio: float | None = None
+        if excess_max_drawdown_pct is not None and excess_max_drawdown_pct > 1e-9:
+            excess_calmar_ratio = round(excess_ann_ret / excess_max_drawdown_pct, 4)
+
         out.append(
             BenchmarkComparison(
                 board_code=code,
@@ -873,7 +960,7 @@ def compute_benchmark_comparisons(
                 annualized_volatility_pct=round(ann_vol, 4),
                 sharpe_ratio=sharpe,
                 excess_return_pct=round(strategy_metrics.total_return_pct - total_ret, 4),
-                excess_annualized_return_pct=round(strategy_metrics.annualized_return_pct - ann_ret, 4),
+                excess_annualized_return_pct=excess_ann_ret,
                 missing_reason=None,
                 aligned_days=aligned_days,
                 tracking_error_pct=tracking_error_pct,
@@ -884,6 +971,10 @@ def compute_benchmark_comparisons(
                 excess_win_rate_pct=excess_win_rate_pct,
                 is_price_index=is_price_idx,
                 return_basis_note=basis_note,
+                excess_calmar_ratio=excess_calmar_ratio,
+                excess_max_underwater_days=excess_max_underwater_days,
+                excess_profit_loss_ratio=excess_profit_loss_ratio,
+                monthly_excess_win_rate_pct=monthly_excess_win_rate_pct,
             )
         )
     return out

@@ -25,6 +25,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from backtest.data_feed import HistoryPanel, PITMemoryFetcher, load_history_panel
 from backtest.engine import run_buffered_panel_backtest
+from backtest.metrics import DEFAULT_RISK_FREE_RATE_ANNUAL
 from backtest.polars_kernel import (
     attach_daily_metrics_and_turnover_20d,
     compute_price_volume_panel,
@@ -396,6 +397,19 @@ class BufferedBacktestSummary:
     nav_curve: tuple[dict[str, Any], ...] = ()
     top_n: int | None = None
     buffer_size: int | None = None
+    max_drawdown_start: str | None = None
+    max_drawdown_end: str | None = None
+    annualized_volatility_pct: float | None = None
+    calmar_ratio: float | None = None
+    win_rate_pct: float | None = None
+    profit_loss_ratio: float | None = None
+    sortino_ratio: float | None = None
+    max_underwater_days: int | None = None
+    excess_calmar_ratio: float | None = None
+    excess_max_underwater_days: int | None = None
+    excess_profit_loss_ratio: float | None = None
+    monthly_excess_win_rate_pct: float | None = None
+    monthly_breakdown: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -409,7 +423,15 @@ class BufferedBacktestSummary:
             "total_return_pct": self.total_return_pct,
             "annualized_return_pct": self.annualized_return_pct,
             "max_drawdown_pct": self.max_drawdown_pct,
+            "max_drawdown_start": self.max_drawdown_start,
+            "max_drawdown_end": self.max_drawdown_end,
+            "annualized_volatility_pct": self.annualized_volatility_pct,
             "sharpe_ratio": self.sharpe_ratio,
+            "sortino_ratio": self.sortino_ratio,
+            "calmar_ratio": self.calmar_ratio,
+            "max_underwater_days": self.max_underwater_days,
+            "win_rate_pct": self.win_rate_pct,
+            "profit_loss_ratio": self.profit_loss_ratio,
             "annualized_turnover_pct": self.annualized_turnover_pct,
             "bilateral_annualized_turnover_pct": self.bilateral_annualized_turnover_pct,
             "filled_orders_count": self.filled_orders_count,
@@ -428,12 +450,17 @@ class BufferedBacktestSummary:
             "excess_max_drawdown_pct": self.excess_max_drawdown_pct,
             "excess_max_drawdown_start": self.excess_max_drawdown_start,
             "excess_max_drawdown_end": self.excess_max_drawdown_end,
+            "excess_calmar_ratio": self.excess_calmar_ratio,
+            "excess_max_underwater_days": self.excess_max_underwater_days,
             "excess_win_rate_pct": self.excess_win_rate_pct,
+            "excess_profit_loss_ratio": self.excess_profit_loss_ratio,
+            "monthly_excess_win_rate_pct": self.monthly_excess_win_rate_pct,
             "mean_max_industry_count": self.mean_max_industry_count,
             "p95_max_industry_count": self.p95_max_industry_count,
             "max_industry_count": self.max_industry_count,
             "mean_top1_industry_pct": self.mean_top1_industry_pct,
             "yearly_breakdown": list(self.yearly_breakdown),
+            "monthly_breakdown": list(self.monthly_breakdown),
             "nav_curve": list(self.nav_curve),
             "top_n": self.top_n,
             "buffer_size": self.buffer_size,
@@ -504,6 +531,44 @@ class BufferedBacktestSummary:
             nav_curve=tuple(dict(p) for p in (data.get("nav_curve") or ())),
             top_n=int(data["top_n"]) if data.get("top_n") is not None else None,
             buffer_size=int(data["buffer_size"]) if data.get("buffer_size") is not None else None,
+            max_drawdown_start=data.get("max_drawdown_start"),
+            max_drawdown_end=data.get("max_drawdown_end"),
+            annualized_volatility_pct=(
+                float(data["annualized_volatility_pct"])
+                if _is_finite(data.get("annualized_volatility_pct"))
+                else None
+            ),
+            calmar_ratio=float(data["calmar_ratio"]) if _is_finite(data.get("calmar_ratio")) else None,
+            win_rate_pct=float(data["win_rate_pct"]) if _is_finite(data.get("win_rate_pct")) else None,
+            profit_loss_ratio=(
+                float(data["profit_loss_ratio"]) if _is_finite(data.get("profit_loss_ratio")) else None
+            ),
+            sortino_ratio=float(data["sortino_ratio"]) if _is_finite(data.get("sortino_ratio")) else None,
+            max_underwater_days=(
+                int(data["max_underwater_days"])
+                if data.get("max_underwater_days") is not None and not isinstance(data.get("max_underwater_days"), bool)
+                else None
+            ),
+            excess_calmar_ratio=(
+                float(data["excess_calmar_ratio"]) if _is_finite(data.get("excess_calmar_ratio")) else None
+            ),
+            excess_max_underwater_days=(
+                int(data["excess_max_underwater_days"])
+                if data.get("excess_max_underwater_days") is not None
+                and not isinstance(data.get("excess_max_underwater_days"), bool)
+                else None
+            ),
+            excess_profit_loss_ratio=(
+                float(data["excess_profit_loss_ratio"])
+                if _is_finite(data.get("excess_profit_loss_ratio"))
+                else None
+            ),
+            monthly_excess_win_rate_pct=(
+                float(data["monthly_excess_win_rate_pct"])
+                if _is_finite(data.get("monthly_excess_win_rate_pct"))
+                else None
+            ),
+            monthly_breakdown=tuple(dict(r) for r in (data.get("monthly_breakdown") or ())),
         )
 
 
@@ -1756,18 +1821,156 @@ def _extract_industry_concentration(universe_df: Any, bt_res: Any, industry_col:
     return round(sum(max_counts) / len(max_counts), 2), int(p95), int(max(max_counts)), round(sum(top1_pcts) / len(top1_pcts), 1)
 
 
-def _compute_yearly_bt_excess(res: Any, panel: HistoryPanel, bench_code: str) -> tuple[dict[str, Any], ...]:
+def _extract_bench_price_maps(
+    panel: HistoryPanel,
+    bench_code: str,
+) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
     import polars as pl
 
     aux_bb = panel.aux_tables.get("board_index_bars")
     if aux_bb is None or aux_bb.height == 0:
-        return ()
+        return {}, {}, {}
     bb = aux_bb.filter(pl.col("board_code") == bench_code).sort("trade_date")
-    bench_map = {str(td): float(c) for td, c in bb.select(["trade_date", "close"]).iter_rows() if c is not None and c > 0}
+    if bb.height == 0:
+        return {}, {}, {}
+
+    cols = set(bb.columns)
+    has_prev = "prev_close" in cols
+    has_open = "open" in cols
+    sel = ["trade_date", "close"]
+    if has_prev:
+        sel.append("prev_close")
+    if has_open:
+        sel.append("open")
+
+    bench_close: dict[str, float] = {}
+    bench_prev: dict[str, float] = {}
+    bench_open: dict[str, float] = {}
+    for row in bb.select(sel).iter_rows():
+        td = str(row[0])
+        c = row[1]
+        if c is None or not math.isfinite(float(c)) or float(c) <= 0.0:
+            continue
+        bench_close[td] = float(c)
+        idx = 2
+        if has_prev:
+            pv = row[idx]
+            idx += 1
+            if pv is not None and math.isfinite(float(pv)) and float(pv) > 0.0:
+                bench_prev[td] = float(pv)
+        if has_open:
+            ov = row[idx]
+            if ov is not None and math.isfinite(float(ov)) and float(ov) > 0.0:
+                bench_open[td] = float(ov)
+    return bench_close, bench_prev, bench_open
+
+
+def _resolve_initial_bench_anchor(
+    first_day: str,
+    bench_close: Mapping[str, float],
+    bench_prev: Mapping[str, float],
+    bench_open: Mapping[str, float],
+) -> tuple[float, bool]:
+    prior_days = [td for td in bench_close if td < first_day]
+    if prior_days:
+        return bench_close[max(prior_days)], True
+    if first_day in bench_prev:
+        return bench_prev[first_day], True
+    if first_day in bench_open:
+        return bench_open[first_day], True
+    return bench_close[first_day], False
+
+
+def _compute_monthly_bt_excess(
+    res: Any,
+    panel: HistoryPanel,
+    bench_code: str,
+) -> tuple[dict[str, Any], ...]:
+    """按自然月（YYYY-MM）计算全周期策略收益、基准收益与超额收益（供热力矩阵与月度胜率使用）。"""
+    bench_close, bench_prev, bench_open = _extract_bench_price_maps(panel, bench_code)
+    if not bench_close:
+        return ()
     nav_by_day = {pt.trading_day: pt.equity_cents for pt in res.nav_series}
-    all_days = sorted(d for d in nav_by_day if d in bench_map)
+    all_days = sorted(d for d in nav_by_day if d in bench_close)
     if not all_days:
         return ()
+
+    init_bc, day0_anchored = _resolve_initial_bench_anchor(
+        all_days[0], bench_close, bench_prev, bench_open
+    )
+
+    by_month: dict[str, list[str]] = {}
+    for d in all_days:
+        by_month.setdefault(d[:7], []).append(d)
+
+    out: list[dict[str, Any]] = []
+    prev_eq = float(res.initial_cash_cents)
+    prev_bc = init_bc
+    for m_idx, ym in enumerate(sorted(by_month.keys())):
+        m_days = by_month[ym]
+        if m_idx == 0 and not day0_anchored:
+            if len(m_days) < 2:
+                prev_eq = float(nav_by_day[m_days[-1]])
+                prev_bc = bench_close[m_days[-1]]
+                continue
+            s_anchor = float(nav_by_day[m_days[0]])
+            b_anchor = bench_close[m_days[0]]
+        else:
+            s_anchor = prev_eq
+            b_anchor = prev_bc
+
+        end_eq = float(nav_by_day[m_days[-1]])
+        end_bc = bench_close[m_days[-1]]
+        if s_anchor > 0.0 and b_anchor > 0.0:
+            s_ret = (end_eq / s_anchor - 1.0) * 100.0
+            b_ret = (end_bc / b_anchor - 1.0) * 100.0
+            ex_ret = s_ret - b_ret
+            out.append(
+                {
+                    "ym": ym,
+                    "year": ym[:4],
+                    "month": int(ym[5:7]),
+                    "days": len(m_days),
+                    "strat_ret_pct": round(s_ret, 2),
+                    "bench_ret_pct": round(b_ret, 2),
+                    "excess_pct": round(ex_ret, 2),
+                }
+            )
+        prev_eq = end_eq
+        prev_bc = end_bc
+    return tuple(out)
+
+
+def _compute_yearly_bt_excess(
+    res: Any,
+    panel: HistoryPanel,
+    bench_code: str,
+    *,
+    monthly_rows: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, Any], ...]:
+    bench_close, bench_prev, bench_open = _extract_bench_price_maps(panel, bench_code)
+    if not bench_close:
+        return ()
+    nav_by_day = {pt.trading_day: pt.equity_cents for pt in res.nav_series}
+    all_days = sorted(d for d in nav_by_day if d in bench_close)
+    if not all_days:
+        return ()
+
+    eff_monthly = (
+        tuple(monthly_rows)
+        if monthly_rows is not None
+        else _compute_monthly_bt_excess(res, panel, bench_code)
+    )
+    monthly_by_year: dict[str, list[Mapping[str, Any]]] = {}
+    for mrow in eff_monthly:
+        yr_k = str(mrow.get("year") or str(mrow.get("ym") or "")[:4])
+        if yr_k:
+            monthly_by_year.setdefault(yr_k, []).append(mrow)
+
+    rf_annual = float(
+        getattr(getattr(res, "metrics", None), "risk_free_rate_annual", DEFAULT_RISK_FREE_RATE_ANNUAL)
+    )
+    rf_daily = (1.0 + rf_annual) ** (1.0 / 252.0) - 1.0
 
     years = sorted({d[:4] for d in all_days})
     out: list[dict[str, Any]] = []
@@ -1777,20 +1980,63 @@ def _compute_yearly_bt_excess(res: Any, panel: HistoryPanel, bench_code: str) ->
             continue
         prev_days = [d for d in all_days if d < yr_days[0]]
         if prev_days:
-            prev_eq, prev_bc, start_idx = nav_by_day[prev_days[-1]], bench_map[prev_days[-1]], 0
+            prev_eq = float(nav_by_day[prev_days[-1]])
+            prev_bc = bench_close[prev_days[-1]]
+            start_idx = 0
         else:
-            prev_eq, prev_bc, start_idx = res.initial_cash_cents, bench_map[yr_days[0]], 1
+            prev_eq = float(res.initial_cash_cents)
+            prev_bc, anchored = _resolve_initial_bench_anchor(
+                yr_days[0], bench_close, bench_prev, bench_open
+            )
+            start_idx = 0 if anchored else 1
 
-        s_ret = (nav_by_day[yr_days[-1]] / prev_eq - 1.0) * 100.0
-        b_ret = (bench_map[yr_days[-1]] / prev_bc - 1.0) * 100.0
+        end_eq = float(nav_by_day[yr_days[-1]])
+        s_ret = (end_eq / prev_eq - 1.0) * 100.0 if prev_eq > 0.0 else 0.0
+        b_ret = (bench_close[yr_days[-1]] / prev_bc - 1.0) * 100.0 if prev_bc > 0.0 else 0.0
+
+        strat_rets: list[float] = []
+        peak_s = prev_eq
+        strat_mdd = 0.0
+        p_s = prev_eq
+        for d in yr_days:
+            eq = float(nav_by_day[d])
+            if p_s > 0.0:
+                strat_rets.append(eq / p_s - 1.0)
+            p_s = eq
+            if eq > peak_s:
+                peak_s = eq
+            elif peak_s > 0.0:
+                dd_s = (1.0 - eq / peak_s) * 100.0
+                if dd_s > strat_mdd:
+                    strat_mdd = dd_s
+
+        ann_vol = 0.0
+        sharpe: float | None = None
+        if len(strat_rets) >= 2:
+            mean_s = sum(strat_rets) / len(strat_rets)
+            var_s = sum((x - mean_s) ** 2 for x in strat_rets) / (len(strat_rets) - 1)
+            std_s = math.sqrt(max(0.0, var_s))
+            ann_vol = std_s * math.sqrt(252.0) * 100.0
+            if std_s > 1e-12:
+                sharpe = round(((mean_s - rf_daily) / std_s) * math.sqrt(252.0), 3)
+
+        if prev_eq > 0.0 and end_eq > 0.0:
+            ann_s_ret = ((end_eq / prev_eq) ** (252.0 / len(yr_days)) - 1.0) * 100.0
+        elif end_eq <= 0.0:
+            ann_s_ret = -100.0
+        else:
+            ann_s_ret = 0.0
+        calmar = round(ann_s_ret / strat_mdd, 3) if strat_mdd > 1e-9 else None
+
         ex_rets: list[float] = []
         p_eq, p_bc = prev_eq, prev_bc
         for idx, d in enumerate(yr_days):
             if idx == 0 and start_idx == 1:
-                p_eq, p_bc = nav_by_day[d], bench_map[d]
+                p_eq, p_bc = float(nav_by_day[d]), bench_close[d]
                 continue
-            ex_rets.append((nav_by_day[d] / p_eq - 1.0) - (bench_map[d] / p_bc - 1.0))
-            p_eq, p_bc = nav_by_day[d], bench_map[d]
+            if p_eq > 0.0 and p_bc > 0.0:
+                ex_rets.append((float(nav_by_day[d]) / p_eq - 1.0) - (bench_close[d] / p_bc - 1.0))
+            p_eq, p_bc = float(nav_by_day[d]), bench_close[d]
 
         n = len(ex_rets)
         mean_ex = sum(ex_rets) / n if n else 0.0
@@ -1799,12 +2045,21 @@ def _compute_yearly_bt_excess(res: Any, panel: HistoryPanel, bench_code: str) ->
         ir = (mean_ex / std_ex) * math.sqrt(252.0) if std_ex > 1e-12 else 0.0
         wealth, peak, ex_mdd = 1.0, 1.0, 0.0
         for r_ex in ex_rets:
-            wealth *= 1.0 + r_ex
+            factor = 1.0 + r_ex
+            wealth = wealth * factor if factor > 0.0 else 0.0
             if wealth > peak:
                 peak = wealth
-            dd = (1.0 - wealth / peak) * 100.0
-            if dd > ex_mdd:
-                ex_mdd = dd
+            elif peak > 0.0:
+                dd = (1.0 - wealth / peak) * 100.0
+                if dd > ex_mdd:
+                    ex_mdd = dd
+
+        yr_months = monthly_by_year.get(yr) or []
+        mo_win_rate: float | None = None
+        if yr_months:
+            win_m = sum(1 for m in yr_months if float(m.get("excess_pct") or 0.0) > 0.0)
+            mo_win_rate = round(win_m / len(yr_months) * 100.0, 2)
+
         out.append(
             {
                 "year": yr,
@@ -1814,6 +2069,11 @@ def _compute_yearly_bt_excess(res: Any, panel: HistoryPanel, bench_code: str) ->
                 "excess_pct": round(s_ret - b_ret, 2),
                 "ir": round(ir, 3),
                 "excess_mdd_pct": round(ex_mdd, 2),
+                "strat_mdd_pct": round(strat_mdd, 2),
+                "sharpe_ratio": sharpe,
+                "annualized_volatility_pct": round(ann_vol, 2),
+                "calmar_ratio": calmar,
+                "monthly_excess_win_rate_pct": mo_win_rate,
             }
         )
     return tuple(out)
@@ -3096,9 +3356,19 @@ def run_buffered_factor_backtest(
             b_cmp = next((b for b in res.benchmarks if b.board_code == primary_bench), None)
             p_cmp = next((b for b in res.benchmarks if b.board_code != primary_bench), None)
             mean_mx, p95_mx, true_max_mx, mean_pct = _extract_industry_concentration(universe_df, res, industry_col)
+            is_full_primary_slip = (
+                win_name == "full"
+                and bool(bt_spec.slippage_multipliers)
+                and abs(float(mult) - float(bt_spec.slippage_multipliers[0])) < 1e-6
+            )
+            mo_rows = (
+                _compute_monthly_bt_excess(res, panel, primary_bench)
+                if is_full_primary_slip
+                else ()
+            )
             yr_rows = (
-                _compute_yearly_bt_excess(res, panel, primary_bench)
-                if (win_name == "full" and float(mult) == float(bt_spec.slippage_multipliers[0]))
+                _compute_yearly_bt_excess(res, panel, primary_bench, monthly_rows=mo_rows)
+                if is_full_primary_slip
                 else ()
             )
             fees_ratio_pct = (
@@ -3151,6 +3421,19 @@ def run_buffered_factor_backtest(
                     nav_curve=nav_curve,
                     top_n=bt_spec.top_n,
                     buffer_size=bt_spec.buffer_size,
+                    max_drawdown_start=m.max_drawdown_start,
+                    max_drawdown_end=m.max_drawdown_end,
+                    annualized_volatility_pct=m.annualized_volatility_pct,
+                    calmar_ratio=m.calmar_ratio,
+                    win_rate_pct=m.win_rate_pct,
+                    profit_loss_ratio=m.profit_loss_ratio,
+                    sortino_ratio=m.sortino_ratio,
+                    max_underwater_days=m.max_underwater_days,
+                    excess_calmar_ratio=b_cmp.excess_calmar_ratio if b_cmp else None,
+                    excess_max_underwater_days=b_cmp.excess_max_underwater_days if b_cmp else None,
+                    excess_profit_loss_ratio=b_cmp.excess_profit_loss_ratio if b_cmp else None,
+                    monthly_excess_win_rate_pct=b_cmp.monthly_excess_win_rate_pct if b_cmp else None,
+                    monthly_breakdown=mo_rows,
                 )
             )
     return tuple(summaries)

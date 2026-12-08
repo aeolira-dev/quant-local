@@ -738,5 +738,169 @@ class TestBenchmarkExcessMetrics(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
+class TestRiskSubMetricsMathAndEdges(unittest.TestCase):
+    """手算验证索提诺、卡玛、超额卡玛、绝对/超额最长水下天数、日超额盈亏比与月度超额胜率及边界。"""
+
+    def test_sortino_calmar_and_underwater_math_and_edge_cases(self) -> None:
+        from backtest.metrics import BacktestMetrics, DEFAULT_RISK_FREE_RATE_ANNUAL
+
+        initial_cash = 1_000_000
+        # 1) 混合涨跌 + 含未修复水下段（day0 +5%, day1 -10%, day2 +2%, day3 +1%, day4 +1%）
+        #    净值序列：1050000 -> 945000 (uw=1) -> 963900 (uw=2) -> 973539 (uw=3) -> 983274 (uw=4，截至期末未修复)
+        days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"]
+        equities = [1_050_000, 945_000, 963_900, 973_539, 983_274]
+        nav = [
+            BacktestNavPoint(d, eq, 0, eq, 0, 0, (eq / initial_cash - 1.0) * 100.0)
+            for d, eq in zip(days, equities)
+        ]
+        m = compute_backtest_metrics(initial_cash, nav, [])
+
+        rets = [
+            1_050_000 / 1_000_000 - 1.0,
+            945_000 / 1_050_000 - 1.0,
+            963_900 / 945_000 - 1.0,
+            973_539 / 963_900 - 1.0,
+            983_274 / 973_539 - 1.0,
+        ]
+        rf_daily = (1.0 + DEFAULT_RISK_FREE_RATE_ANNUAL) ** (1.0 / TRADING_DAYS_PER_YEAR) - 1.0
+        mean_r = sum(rets) / len(rets)
+        ds_std = math.sqrt(sum(min(0.0, r - rf_daily) ** 2 for r in rets) / len(rets))
+        expected_sortino = round(((mean_r - rf_daily) / ds_std) * math.sqrt(TRADING_DAYS_PER_YEAR), 4)
+
+        self.assertEqual(m.sortino_ratio, expected_sortino)
+        self.assertEqual(m.max_underwater_days, 4)
+        self.assertEqual(m.max_drawdown_pct, 10.0)
+        self.assertEqual(m.max_drawdown_start, "2026-01-05")
+        self.assertEqual(m.max_drawdown_end, "2026-01-06")
+        self.assertAlmostEqual(
+            float(m.calmar_ratio),
+            round(m.annualized_return_pct / m.max_drawdown_pct, 4),
+            places=4,
+        )
+
+        # 2) 先修复一段（2天水下），后一段更长（4天未修复）-> 取最大值 4
+        days_rec = [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+        ]
+        eq_rec = [1_100_000, 1_050_000, 1_080_000, 1_120_000, 1_100_000, 1_090_000, 1_110_000, 1_115_000]
+        nav_rec = [
+            BacktestNavPoint(d, eq, 0, eq, 0, 0, (eq / initial_cash - 1.0) * 100.0)
+            for d, eq in zip(days_rec, eq_rec)
+        ]
+        m_rec = compute_backtest_metrics(initial_cash, nav_rec, [])
+        self.assertEqual(m_rec.max_underwater_days, 4)
+
+        # 3) 每日净值严格上涨（零回撤、零下行波动）-> sortino_ratio=None, calmar_ratio=None, max_underwater_days=0
+        eq_up = [1_020_000, 1_040_400, 1_061_208, 1_082_432]
+        nav_up = [
+            BacktestNavPoint(d, eq, 0, eq, 0, 0, (eq / initial_cash - 1.0) * 100.0)
+            for d, eq in zip(days[:4], eq_up)
+        ]
+        m_up = compute_backtest_metrics(initial_cash, nav_up, [])
+        self.assertIsNone(m_up.sortino_ratio)
+        self.assertIsNone(m_up.calmar_ratio)
+        self.assertEqual(m_up.max_drawdown_pct, 0.0)
+        self.assertEqual(m_up.max_underwater_days, 0)
+
+        # 4) 旧版 BacktestMetrics JSON 缺失 sortino_ratio / max_underwater_days -> 安全反序列化为 None
+        legacy_m = m.to_dict()
+        legacy_m.pop("sortino_ratio", None)
+        legacy_m.pop("max_underwater_days", None)
+        restored = BacktestMetrics.from_dict(legacy_m)
+        self.assertIsNone(restored.sortino_ratio)
+        self.assertIsNone(restored.max_underwater_days)
+
+    def test_excess_calmar_underwater_pl_ratio_and_monthly_win_rate_exact(self) -> None:
+        initial_cash = 1_000_000
+        # 跨越 3 个自然月（2026-01 赢、2026-02 输、2026-03 赢）-> 月度超额胜率 = 2/3 = 66.6667%
+        days = [
+            "2026-01-15",  # strat +5%, bench +1% -> r_ex = +4% (peak wealth = 1.04)
+            "2026-01-16",  # strat +2%, bench +1% -> r_ex = +1% (peak wealth = 1.0504)
+            "2026-02-10",  # strat -4%, bench +2% -> r_ex = -6% (uw=1)
+            "2026-02-11",  # strat -2%, bench +1% -> r_ex = -3% (uw=2)
+            "2026-03-09",  # strat +3%, bench +1% -> r_ex = +2% (uw=3，仍未创新高)
+            "2026-03-10",  # strat +4%, bench +1% -> r_ex = +3% (uw=4，截至期末仍未创新高)
+        ]
+        strat_rets = [0.05, 0.02, -0.04, -0.02, 0.03, 0.04]
+        bench_rets = [0.01, 0.01, 0.02, 0.01, 0.01, 0.01]
+
+        nav: list[BacktestNavPoint] = []
+        eq_f = float(initial_cash)
+        for d, r in zip(days, strat_rets):
+            eq_f *= 1.0 + r
+            eq_i = int(round(eq_f))
+            nav.append(BacktestNavPoint(d, eq_i, 0, eq_i, 0, 0, (eq_i / initial_cash - 1.0) * 100.0))
+        strat_m = compute_backtest_metrics(initial_cash, nav, [])
+
+        bars: list[dict] = [{"trade_date": "2026-01-14", "close": 1000.0}]
+        px = 1000.0
+        for d, r in zip(days, bench_rets):
+            px *= 1.0 + r
+            bars.append({"trade_date": d, "close": px})
+
+        b = compute_benchmark_comparisons(
+            days,
+            strat_m,
+            {"H00852.CSI": bars},
+            benchmarks=(("H00852.CSI", "中证1000全收益"),),
+            nav_series=nav,
+        )[0]
+
+        # 月度超额胜率：2026-01 正、2026-02 负、2026-03 正 -> 2/3 = 66.6667%
+        self.assertEqual(b.monthly_excess_win_rate_pct, round(2 / 3 * 100.0, 4))
+        # 日超额盈亏比：wins=[+0.04,+0.01,+0.02,+0.03] mean=0.025；losses=[-0.06,-0.03] abs_mean=0.045
+        self.assertAlmostEqual(float(b.excess_profit_loss_ratio), round(0.025 / 0.045, 4), places=2)
+        # 超额净值 1.04 -> 1.0504 后连跌/未创新高 4 天 -> excess_max_underwater_days = 4
+        self.assertEqual(b.excess_max_underwater_days, 4)
+        # 超额卡玛 = excess_annualized_return_pct / excess_max_drawdown_pct
+        self.assertIsNotNone(b.excess_calmar_ratio)
+        self.assertAlmostEqual(
+            float(b.excess_calmar_ratio),
+            round(b.excess_annualized_return_pct / float(b.excess_max_drawdown_pct), 4),
+            places=4,
+        )
+
+        # 边界 1：零超额回撤（全正超额）-> excess_calmar_ratio=None, excess_profit_loss_ratio=None, underwater=0, monthly=100%
+        bars_flat = [{"trade_date": "2026-01-14", "close": 1000.0}] + [
+            {"trade_date": d, "close": 1000.0} for d in days[:2]
+        ]
+        nav_pos = nav[:2]
+        m_pos = compute_backtest_metrics(initial_cash, nav_pos, [])
+        b_pos = compute_benchmark_comparisons(
+            days[:2],
+            m_pos,
+            {"H00852.CSI": bars_flat},
+            benchmarks=(("H00852.CSI", "中证1000全收益"),),
+            nav_series=nav_pos,
+        )[0]
+        self.assertEqual(b_pos.excess_max_drawdown_pct, 0.0)
+        self.assertIsNone(b_pos.excess_calmar_ratio)
+        self.assertIsNone(b_pos.excess_profit_loss_ratio)
+        self.assertEqual(b_pos.excess_max_underwater_days, 0)
+        self.assertEqual(b_pos.monthly_excess_win_rate_pct, 100.0)
+
+        # 边界 2：旧版 BenchmarkComparison JSON 缺失 4 个新超额字段 -> 安全反序列化为 None
+        legacy_b = b.to_dict()
+        for k in (
+            "excess_calmar_ratio",
+            "excess_max_underwater_days",
+            "excess_profit_loss_ratio",
+            "monthly_excess_win_rate_pct",
+        ):
+            legacy_b.pop(k, None)
+        restored_b = BenchmarkComparison.from_dict(legacy_b)
+        self.assertIsNone(restored_b.excess_calmar_ratio)
+        self.assertIsNone(restored_b.excess_max_underwater_days)
+        self.assertIsNone(restored_b.excess_profit_loss_ratio)
+        self.assertIsNone(restored_b.monthly_excess_win_rate_pct)
+
+
 if __name__ == "__main__":
     unittest.main()
