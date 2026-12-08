@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import closing
 from datetime import datetime
 from html.parser import HTMLParser
 import json
@@ -595,19 +596,18 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
             # 1) 构造旧版 experiments.sqlite（不含 multifactor_studies 表），验证无损兼容建表
             db_path = experiments_db_path(settings)
             db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(db_path))
-            conn.execute(
-                "CREATE TABLE experiments ("
-                "experiment_id TEXT PRIMARY KEY, run_id TEXT, factor_id TEXT, name TEXT, "
-                "hypothesis TEXT, formula_desc TEXT, status TEXT, passed INTEGER, n_trials INTEGER, "
-                "direction INTEGER, train_rank_ic REAL, valid_rank_ic REAL, test_rank_ic REAL, "
-                "test_icir REAL, test_t_stat REAL, adjusted_p_value REAL, test_monotonicity REAL, "
-                "test_coverage REAL, max_abs_corr_with_existing REAL, oos_net_return_pct REAL, "
-                "oos_excess_return_pct REAL, rejection_reasons_json TEXT, draft_path TEXT, "
-                "artifact_rel_path TEXT, evaluated_at TEXT)"
-            )
-            conn.commit()
-            conn.close()
+            with closing(sqlite3.connect(str(db_path))) as conn:
+                with conn:
+                    conn.execute(
+                        "CREATE TABLE experiments ("
+                        "experiment_id TEXT PRIMARY KEY, run_id TEXT, factor_id TEXT, name TEXT, "
+                        "hypothesis TEXT, formula_desc TEXT, status TEXT, passed INTEGER, n_trials INTEGER, "
+                        "direction INTEGER, train_rank_ic REAL, valid_rank_ic REAL, test_rank_ic REAL, "
+                        "test_icir REAL, test_t_stat REAL, adjusted_p_value REAL, test_monotonicity REAL, "
+                        "test_coverage REAL, max_abs_corr_with_existing REAL, oos_net_return_pct REAL, "
+                        "oos_excess_return_pct REAL, rejection_reasons_json TEXT, draft_path TEXT, "
+                        "artifact_rel_path TEXT, evaluated_at TEXT)"
+                    )
 
             eval_start = days[40]
             train_end = days[105]
@@ -674,6 +674,15 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                 self.assertNotIn("nav_curve", ab)
                 for rk in required_oos_risk_keys:
                     self.assertIn(rk, ab, msg=f"ablation {ab.get('scheme_id')} 缺少 {rk}")
+                for fk in (
+                    "full_1x_total_ret_pct",
+                    "full_1x_end_nav_mult",
+                    "full_1x_ann_ret_pct",
+                    "oos_1x_total_ret_pct",
+                    "oos_2x_total_ret_pct",
+                ):
+                    self.assertIn(fk, ab, msg=f"ablation {ab.get('scheme_id')} 缺少 {fk}")
+                    self.assertIsNotNone(ab[fk], msg=f"ablation {ab.get('scheme_id')} 的 {fk} 不应为空")
                 self.assertTrue(ab.get("yearly_breakdown"), msg=f"ablation {ab.get('scheme_id')} 缺少 yearly_breakdown")
                 for yr_row in ab["yearly_breakdown"]:
                     for yk in ("strat_mdd_pct", "sharpe_ratio", "annualized_volatility_pct", "calmar_ratio", "monthly_excess_win_rate_pct"):
@@ -756,9 +765,36 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                 finder.feed(doc)
                 self.assertEqual(finder.external, [], msg=f"发现外部链接: {finder.external}")
 
-            # 核验 6 大固定板块、3.3 多方案逐年与压力区间对比矩阵、月度热力矩阵与内联 SVG
+            # 核验首屏 4 张“赚钱账本”主卡片、紧凑统计速览条、默认展开决策主屏、折叠审计抽屉、矩阵三模式切换与内联 SVG
             for sec_id in ('id="sec-1"', 'id="sec-2"', 'id="sec-3"', 'id="sec-4"', 'id="sec-5"', 'id="sec-6"'):
                 self.assertIn(sec_id, html_text)
+            for ux_marker in (
+                'id="sec-profit-overview"',
+                'class="stats-ribbon"',
+                'id="btn-toggle-all-audit"',
+                "展开全部审计细节",
+                "仅看收益与结论",
+                'data-matrix-switch="mf-scheme-matrices"',
+                'class="matrix-view mode-actual"',
+                'data-mode="actual"',
+                'data-mode="excess"',
+                'data-mode="detail"',
+                'data-bg-actual=',
+                'data-bg-excess=',
+                '<tr><th class="num">年份</th><th class="num">策略收益</th><th class="num">基准收益</th><th class="num">超额收益</th>',
+            ):
+                self.assertIn(ux_marker, html_text, msg=f"多因子报告缺失新交互/架构标记: {ux_marker}")
+            # 决策主屏（sec-5 核心收益与横评 -> sec-1 合成配方与定性）必须早于折叠审计抽屉出现，且审计抽屉默认折叠
+            pos_sec5 = html_text.index('<section id="sec-5">')
+            pos_sec1 = html_text.index('<section id="sec-1">')
+            pos_d1 = html_text.index('<details class="audit-drawer" id="sec-1-universe">')
+            pos_d6 = html_text.index('<details class="audit-drawer" id="sec-6">')
+            self.assertLess(pos_sec5, pos_sec1)
+            self.assertLess(pos_sec1, pos_d1)
+            self.assertLess(pos_d1, pos_d6)
+            for did in ("sec-1-universe", "sec-2", "sec-3-water", "sec-4", "sec-5-robust", "sec-6"):
+                self.assertIn(f'<details class="audit-drawer" id="{did}">', html_text)
+                self.assertNotIn(f'<details class="audit-drawer" id="{did}" open', html_text)
             for matrix_marker in (
                 'id="sec-3-matrix"',
                 "3.3A 全周期分年度收益与超额横向对比",
@@ -768,19 +804,20 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                 "最长水下修复交易日数",
             ):
                 self.assertIn(matrix_marker, html_text, msg=f"多因子报告缺失: {matrix_marker}")
-            # 确认全部 3 个消融方案 ID 均出现在 3.3 多方案对比矩阵区块中
+            # 确认全部 3 个消融方案 ID 均出现在 3.3 多方案对比矩阵区块中（含简化表头 data-scheme-id 属性）
             sec3_pos = html_text.index('id="sec-3-matrix"')
             sec4_pos = html_text.index('id="sec-4"')
             sec3_matrix_slice = html_text[sec3_pos:sec4_pos]
             for sid_m in ("mf_a_single", "mf_b_capped_ew", "mf_c_risk_ctrl"):
-                self.assertIn(sid_m, sec3_matrix_slice)
+                self.assertIn(f'data-scheme-id="{sid_m}"', sec3_matrix_slice)
             self.assertIn("<svg", html_text)
-            # 核验多因子总索引控件：评级卡、检索、阶段/评级下拉、重置、可排序表头（含新增风险收益列）、折叠 IS 网格、单因子互跳
+            # 核验多因子总索引控件：评级卡、检索、阶段/评级下拉、重置、可排序表头（含紧跟定性评级的 OOS 1x 年化收益）、折叠 IS 网格、单因子互跳
             for marker in (
                 'id="mf-index-search"',
                 'id="mf-index-stage"',
                 'id="mf-index-verdict"',
                 'id="mf-index-reset"',
+                'data-sort-key="oos_ann_ret"',
                 'data-sort-key="test_ic"',
                 'data-sort-key="oos_1x_excess"',
                 'data-sort-key="oos_2x_excess"',
@@ -789,11 +826,17 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                 'data-sort-key="oos_excess_mdd"',
                 'data-sort-key="oos_excess_calmar"',
                 'data-sort-key="turnover"',
+                'colspan="14"',
                 'id="sec-is-grid"',
                 'href="../reports/index.html"',
                 f'href="{html_path.name}"',
             ):
                 self.assertIn(marker, idx_text)
+            pos_v_th = idx_text.index('data-sort-key="verdict_rank"')
+            pos_a_th = idx_text.index('data-sort-key="oos_ann_ret"')
+            pos_ic_th = idx_text.index('data-sort-key="test_ic"')
+            self.assertLess(pos_v_th, pos_a_th)
+            self.assertLess(pos_a_th, pos_ic_th)
 
             # 核验单因子总索引顶栏已具备跳转到 ../multifactor_reports/index.html 的双向链接
             sf_idx = export_factor_index(settings, now=fixed_now)
@@ -1364,6 +1407,7 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                         "start_date": "2024-02-01",
                         "end_date": "2025-10-31",
                         "trading_days": 420,
+                        "total_return_pct": 26.8,
                         "annualized_return_pct": 15.2,
                         "max_drawdown_pct": 13.0,
                         "sharpe_ratio": 1.04,
@@ -1373,6 +1417,27 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                         "annualized_turnover_pct": 140.0,
                         "bilateral_annualized_turnover_pct": 280.0,
                         "mean_top1_industry_pct": 18.5,
+                        "benchmark_code": "H00852.CSI",
+                    },
+                    {
+                        "window_name": "full",
+                        "slippage_mult": 1.0,
+                        "slippage_bps": 10.0,
+                        "start_date": "2014-01-02",
+                        "end_date": "2025-10-31",
+                        "trading_days": 2800,
+                        "total_return_pct": 547.64,
+                        "annualized_return_pct": 17.68,
+                        "benchmark_total_return_pct": 10.50,
+                        "benchmark_annualized_return_pct": 0.87,
+                        "max_drawdown_pct": 46.10,
+                        "sharpe_ratio": 0.67,
+                        "excess_annualized_return_pct": 16.5,
+                        "information_ratio": 0.91,
+                        "excess_max_drawdown_pct": 21.4,
+                        "annualized_turnover_pct": 145.0,
+                        "bilateral_annualized_turnover_pct": 290.0,
+                        "mean_top1_industry_pct": 19.0,
                         "benchmark_code": "H00852.CSI",
                     },
                 ],
@@ -1408,9 +1473,10 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                 "created_at": "2025-11-01T10:00:00+08:00",
                 "elapsed_sec": 3.5,
             }
+            legacy_payload["backtests"][0]["total_return_pct"] = 33.4
             save_multifactor_study_record(settings, legacy_payload)
 
-            # 删除 6 个新增风险列模拟旧库结构
+            # 删除 10 个新增风险与绝对收益列模拟旧库结构
             db_path = experiments_db_path(settings)
             risk_cols = (
                 "oos_1x_sharpe",
@@ -1419,27 +1485,35 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                 "oos_1x_excess_mdd_pct",
                 "oos_1x_excess_calmar",
                 "oos_1x_underwater_days",
+                "oos_1x_ann_ret_pct",
+                "oos_1x_total_ret_pct",
+                "full_1x_ann_ret_pct",
+                "full_1x_total_ret_pct",
             )
-            with sqlite3.connect(str(db_path)) as conn:
-                for col in risk_cols:
-                    conn.execute(f"ALTER TABLE multifactor_studies DROP COLUMN {col}")
-                conn.commit()
+            with closing(sqlite3.connect(str(db_path))) as conn:
+                with conn:
+                    for col in risk_cols:
+                        conn.execute(f"ALTER TABLE multifactor_studies DROP COLUMN {col}")
 
             listed = list_multifactor_studies(settings)
             self.assertEqual(len(listed), 1)
             r0 = listed[0]
-            with sqlite3.connect(str(db_path)) as conn:
+            with closing(sqlite3.connect(str(db_path))) as conn:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(multifactor_studies)").fetchall()}
             for col in risk_cols:
                 self.assertIn(col, cols)
 
-            # 旧 JSON 只读回填夏普/回撤/超额回撤与比值回退的卡玛/超额卡玛
+            # 旧 JSON 只读回填夏普/回撤/超额回撤、比值回退的卡玛/超额卡玛与 4 个绝对收益列
             self.assertAlmostEqual(float(r0["oos_1x_sharpe"]), 1.25, places=4)
             self.assertAlmostEqual(float(r0["oos_1x_mdd_pct"]), 12.0, places=4)
             self.assertAlmostEqual(float(r0["oos_1x_excess_mdd_pct"]), 7.2, places=4)
             self.assertAlmostEqual(float(r0["oos_1x_calmar"]), round(18.0 / 12.0, 4), places=4)
             self.assertAlmostEqual(float(r0["oos_1x_excess_calmar"]), round(10.8 / 7.2, 4), places=4)
             self.assertIsNone(r0["oos_1x_underwater_days"])
+            self.assertAlmostEqual(float(r0["oos_1x_ann_ret_pct"]), 18.0, places=4)
+            self.assertAlmostEqual(float(r0["oos_1x_total_ret_pct"]), 33.4, places=4)
+            self.assertAlmostEqual(float(r0["full_1x_ann_ret_pct"]), 17.68, places=4)
+            self.assertAlmostEqual(float(r0["full_1x_total_ret_pct"]), 547.64, places=4)
 
             # CLI 零重算重导旧档案 + 重刷总索引
             rc = cli_main(
@@ -1460,6 +1534,12 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
             idx_html = (rep_dir / "index.html").read_text(encoding="utf-8")
             self.assertIn("历史旧版档案", rep_html)
             self.assertIn("未采集逐月超额明细", rep_html)
+            self.assertIn("+547.64%", rep_html)
+            self.assertIn("100万 → 648万", rep_html)
+            self.assertIn("按 100万 本金折算", rep_html)
+            self.assertIn("+18.00%", idx_html)
+            self.assertIn("全周期 +17.68%", idx_html)
+            self.assertIn("累计 +547.6%", idx_html)
             self.assertIn("+1.25", idx_html)
             self.assertIn("12.00%", idx_html)
             self.assertIn("7.20%", idx_html)
@@ -1468,6 +1548,60 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
             self.assertEqual(find_leaks(rep_html, ctx), [])
             self.assertEqual(find_leaks(idx_html, ctx), [])
 
+            # 验证旧版非主方案缺少全周期精确字段时由逐年 1x 收益连乘推算并标注 *年复利估算
+            est_payload = dict(legacy_payload)
+            est_payload["study_id"] = "mfstudy_20251102_100000_000002"
+            est_payload["backtest_spec"] = {"top_n": 30, "buffer_size": 20, "max_per_industry": 6, "initial_cash_yuan": 10_000_000.0}
+            est_payload["ablation_results"] = [
+                {
+                    "scheme_id": "mf_legacy_v1",
+                    "scheme_name": "历史旧版双因子",
+                    "stage": "B",
+                    "is_frozen_primary": True,
+                    "oos_1x_ann_ret_pct": 18.0,
+                    "oos_1x_excess_ann_pct": 10.8,
+                    "oos_1x_ir": 0.96,
+                    "oos_2x_excess_ann_pct": 8.0,
+                    "oos_2x_ir": 0.72,
+                    "yearly_breakdown": [
+                        {"year": "2023", "strat_ret_pct": 25.0, "bench_ret_pct": -5.0, "excess_pct": 30.0},
+                        {"year": "2024", "strat_ret_pct": 20.0, "bench_ret_pct": 4.0, "excess_pct": 16.0},
+                    ],
+                },
+                {
+                    "scheme_id": "mf_legacy_alt",
+                    "scheme_name": "历史对照方案（无全周期精确值）",
+                    "stage": "B",
+                    "is_frozen_primary": False,
+                    "oos_1x_ann_ret_pct": 12.0,
+                    "oos_1x_excess_ann_pct": 6.5,
+                    "oos_1x_ir": 0.55,
+                    "oos_2x_excess_ann_pct": 4.2,
+                    "oos_2x_ir": 0.38,
+                    "yearly_breakdown": [
+                        {"year": "2023", "strat_ret_pct": 20.0, "bench_ret_pct": -5.0, "excess_pct": 25.0},
+                        {"year": "2024", "strat_ret_pct": 10.0, "bench_ret_pct": 4.0, "excess_pct": 6.0},
+                    ],
+                },
+            ]
+            est_exp = export_multifactor_report(settings, est_payload, overwrite=True, refresh_index=False)
+            est_html = est_exp.html_path.read_text(encoding="utf-8")
+            self.assertIn("1,000万 → 6,476万", est_html)
+            self.assertIn("*年复利估算", est_html)
+            self.assertIn("+32.0%", est_html)
+            self.assertIn("终值 1.32x", est_html)
+
+            # 验证多因子未开启组合回测（--no-backtest）时优雅回退为统计预测卡，不报错
+            no_bt_payload = dict(legacy_payload)
+            no_bt_payload["study_id"] = "mfstudy_20251103_100000_000003"
+            no_bt_payload["backtests"] = []
+            no_bt_exp = export_multifactor_report(settings, no_bt_payload, overwrite=True, refresh_index=False)
+            no_bt_html = no_bt_exp.html_path.read_text(encoding="utf-8")
+            self.assertIn("未执行扣费组合回测", no_bt_html)
+            self.assertIn('id="sec-profit-overview"', no_bt_html)
+            self.assertIn("样本外综合分 RankIC", no_bt_html)
+
 
 if __name__ == "__main__":
     unittest.main()
+

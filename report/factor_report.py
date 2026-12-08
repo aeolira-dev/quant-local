@@ -44,6 +44,7 @@ _FACTOR_REPORT_REV_RE = re.compile(r"^(?P<report_id>.+?)(?:_r(?P<rev>\d+))?\.htm
 _AMOUNT_KEYS_TO_STRIP = frozenset(
     {
         "initial_cash_cents",
+        "initial_cash_yuan",
         "cash_cents",
         "market_value_cents",
         "equity_cents",
@@ -650,6 +651,66 @@ def _fmt_days(val: Any) -> str:
     return f"{iv}日" if iv is not None else "—"
 
 
+def _extract_initial_cash_wan(raw_payload: Mapping[str, Any]) -> tuple[float, bool]:
+    """从脱敏前原始研究字典提取回测本金（单位：万元）及是否为缺省折算口径。
+
+    只保留万级估算尺度（用于首页“X万 → Y万”直观展示），绝不保留原始分/元精确字段。
+    """
+    if not isinstance(raw_payload, Mapping):
+        return 100.0, True
+
+    candidates: list[Mapping[str, Any]] = []
+    bt_spec = raw_payload.get("backtest_spec")
+    if isinstance(bt_spec, Mapping):
+        candidates.append(bt_spec)
+    candidates.append(raw_payload)
+    oos_bt = raw_payload.get("oos_backtest")
+    if isinstance(oos_bt, Mapping):
+        candidates.append(oos_bt)
+    bts = raw_payload.get("backtests")
+    if isinstance(bts, Sequence) and not isinstance(bts, (str, bytes)):
+        for item in bts:
+            if isinstance(item, Mapping):
+                candidates.append(item)
+                break
+
+    for src in candidates:
+        yuan = _opt_float(src.get("initial_cash_yuan"))
+        if yuan is not None and yuan > 0.0:
+            return yuan / 10_000.0, False
+        cents = _opt_float(src.get("initial_cash_cents"))
+        if cents is not None and cents > 0.0:
+            return cents / 1_000_000.0, False
+
+    return 100.0, True
+
+
+def _fmt_wan(wan: float | None) -> str:
+    if not _is_finite(wan):
+        return "—"
+    v = float(wan)
+    if abs(v) >= 100.0 or abs(v - round(v)) < 0.05:
+        return f"{int(round(v)):,}万"
+    return f"{v:,.1f}万"
+
+
+def _calc_end_wan(initial_wan: float, total_ret_pct: Any) -> float | None:
+    tot = _opt_float(total_ret_pct)
+    if tot is None or not _is_finite(initial_wan) or initial_wan <= 0.0:
+        return None
+    return float(initial_wan) * (1.0 + tot / 100.0)
+
+
+def _fmt_drawdown_pct(val: Any, digits: int = 2) -> str:
+    num = _opt_float(val)
+    if num is None:
+        return "—"
+    mag = abs(num)
+    if mag < 1e-9:
+        return f"0.{'0' * digits}%"
+    return f"-{mag:.{digits}f}%"
+
+
 def _heatmap_cell_style(ex: float) -> str:
     if ex > 1e-9:
         alpha = min(0.42, 0.08 + min(abs(ex), 12.0) / 12.0 * 0.34)
@@ -895,6 +956,8 @@ class FactorReportView:
     limitations: tuple[str, ...]
     raw_appendix: dict[str, Any] = field(default_factory=dict)
     factor_names: dict[str, str] = field(default_factory=dict)
+    initial_cash_wan: float = 100.0
+    initial_cash_is_default: bool = True
 
 
 @dataclass(frozen=True)
@@ -952,6 +1015,10 @@ class FactorIndexRow:
     oos_1x_excess_mdd_pct: float | None = None
     oos_1x_excess_calmar: float | None = None
     oos_1x_underwater_days: int | None = None
+    oos_1x_ann_ret_pct: float | None = None
+    oos_1x_total_ret_pct: float | None = None
+    full_1x_ann_ret_pct: float | None = None
+    full_1x_total_ret_pct: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1117,6 +1184,7 @@ def build_factor_report_view_from_study(
     now: datetime | None = None,
 ) -> FactorReportView:
     """从 `SingleFactorStudyResult.to_dict()` 组装脱敏后的 `FactorReportView`。"""
+    initial_cash_wan, initial_cash_is_default = _extract_initial_cash_wan(study_dict)
     eff_ctx = ctx or build_sanitize_context(None, include_account_amounts=False)
     clean_study = sanitize_data(_strip_sensitive_keys(dict(study_dict)), eff_ctx)
     clean_compares = [
@@ -1258,6 +1326,8 @@ def build_factor_report_view_from_study(
         limitations=limitations,
         raw_appendix=clean_study,
         factor_names=factor_names,
+        initial_cash_wan=initial_cash_wan,
+        initial_cash_is_default=initial_cash_is_default,
     )
 
 
@@ -1270,6 +1340,7 @@ def build_factor_report_view_from_experiment(
     now: datetime | None = None,
 ) -> FactorReportView:
     """从自动挖掘档案 `FactorEvaluationResult.to_dict()` 组装脱敏后的 `FactorReportView`（缺失项如实标未采集）。"""
+    initial_cash_wan, initial_cash_is_default = _extract_initial_cash_wan(exp_dict)
     eff_ctx = ctx or build_sanitize_context(None, include_account_amounts=False)
     clean_exp = sanitize_data(_strip_sensitive_keys(dict(exp_dict)), eff_ctx)
 
@@ -1508,6 +1579,8 @@ def build_factor_report_view_from_experiment(
         limitations=limitations,
         raw_appendix=clean_exp,
         factor_names=factor_names,
+        initial_cash_wan=initial_cash_wan,
+        initial_cash_is_default=initial_cash_is_default,
     )
 
 
@@ -2085,81 +2158,115 @@ def _render_sec5_quantiles_and_nav(view: FactorReportView) -> str:
     return "".join(parts)
 
 
-def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
+def _render_sec6_core_profit_and_curves(view: FactorReportView) -> str:
+    """默认展开第 1 节：实战净值曲线、IS/OOS/全周期收益风控表、逐年盈亏与 12×12 月度热力图。"""
     parts: list[str] = [
-        '<p class="lead">真实撮合终极验真：严格计入印花税、佣金、1 倍 / 2 倍双边滑点、A股 T+1、主板 100 股 / 科创板 200 股整手、'
+        '<p class="lead">真实撮合验真结果：严格计入印花税、佣金、1 倍 / 2 倍双边滑点、A股 T+1、主板 100 股 / 科创板 200 股整手、'
         '涨跌停拒单与跨日顺延卖出，并对标含分红再投资的中证 1000 全收益基准（H00852.CSI）。</p>'
     ]
 
-    # 信号自相关与纯信号换手卡
-    st = view.signal_turnover
-    if isinstance(st, dict) and st:
-        ac = st.get("rank_autocorr") or {}
-        parts.append(
-            '<div class="env-grid">'
-            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_1"), 3))}</div><div class="k">纯信号隔 1 日截面秩自相关（越接近 1 越稳定）</div></div>'
-            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_5"), 3))}</div><div class="k">纯信号隔 5 日截面秩自相关</div></div>'
-            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_20"), 3))}</div><div class="k">纯信号隔 20 日截面秩自相关</div></div>'
-            f'<div class="env"><div class="v">{_esc(_fmt_num(st.get("mean_top_n_daily_turnover_pct"), 1, suffix="%"))}</div><div class="k">无缓冲每日持股 {int(st.get("top_n_ref") or 50)} 只纯信号单边替换率</div></div>'
-            '</div>'
-        )
-
     if not view.backtests:
-        parts.append('<div class="empty">本次运行未包含扣费组合回测结果（研究时未开启组合回测或档案未采集）。</div>')
+        parts.append(
+            '<div class="empty">本次运行未包含扣费组合回测结果（研究时未开启组合回测或档案未采集）；'
+            '统计预测与分组明细保留在下方折叠审计抽屉中，绝不填零或编造收益。</div>'
+        )
         return "".join(parts)
 
-    # 样本外 1 倍滑点风险收益与业绩归因摘要卡（无样本外时回退全周期/首条）
-    bt_focus = _pick_bt(view, "oos", 1.0) or _pick_bt(view, "full", 1.0) or view.backtests[0]
-    focus_win_lbl = _fmt_split(bt_focus.get("window_name"))
-    focus_calmar = _resolve_calmar(
-        bt_focus.get("annualized_return_pct"),
-        bt_focus.get("max_drawdown_pct"),
-        bt_focus.get("calmar_ratio"),
-    )
-    focus_ex_calmar = _resolve_calmar(
-        bt_focus.get("excess_annualized_return_pct"),
-        bt_focus.get("excess_max_drawdown_pct"),
-        bt_focus.get("excess_calmar_ratio"),
-    )
-    focus_rej_rate = _compute_reject_rate_pct(bt_focus)
-    focus_dd_s = str(bt_focus.get("max_drawdown_start") or "").strip()
-    focus_dd_e = str(bt_focus.get("max_drawdown_end") or "").strip()
-    focus_dd_rng = f"{focus_dd_s} 至 {focus_dd_e}" if (focus_dd_s or focus_dd_e) else "起止日未采集"
-    focus_ex_dd_s = str(bt_focus.get("excess_max_drawdown_start") or "").strip()
-    focus_ex_dd_e = str(bt_focus.get("excess_max_drawdown_end") or "").strip()
-    focus_ex_dd_rng = f"{focus_ex_dd_s} 至 {focus_ex_dd_e}" if (focus_ex_dd_s or focus_ex_dd_e) else "起止日未采集"
-    parts.append(
-        f'<h3>6.1 样本内 / 样本外 / 全周期扣费回测与双倍滑点压测</h3>'
-        f'<p class="small muted">以下风险收益归因卡聚焦 <b>{_esc(focus_win_lbl)} · 1 倍滑点</b>（{_esc(bt_focus.get("start_date"))} 至 {_esc(bt_focus.get("end_date"))}）：</p>'
-        '<div class="kpi-grid">'
-        f'<div class="env gold"><div class="v">{_fmt_pct_span(bt_focus.get("total_return_pct"))}</div>'
-        f'<div class="kpi-sub">累计超额 {_fmt_pct_span(bt_focus.get("excess_total_return_pct"))}</div>'
-        '<div class="k">累计收益与累计超额</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(bt_focus.get("sharpe_ratio"), 2, signed=True))}</div>'
-        f'<div class="kpi-sub">索提诺 {_esc(_fmt_num(bt_focus.get("sortino_ratio"), 2, signed=True))} · 卡玛 {_esc(_fmt_num(focus_calmar, 2, signed=True))}</div>'
-        '<div class="k">夏普 / 索提诺 / 卡玛（无风险 2%）</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(bt_focus.get("annualized_volatility_pct"), 2, suffix="%"))}</div>'
-        f'<div class="kpi-sub">跟踪误差 {_esc(_fmt_num(bt_focus.get("tracking_error_pct"), 2, suffix="%"))}</div>'
-        '<div class="k">年化波动率与跟踪误差</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(bt_focus.get("max_drawdown_pct"), 2, suffix="%"))}</div>'
-        f'<div class="kpi-sub">{_esc(focus_dd_rng)}</div>'
-        '<div class="k">最大回撤（含起止日）</div></div>'
-        f'<div class="env gold"><div class="v">{_esc(_fmt_num(bt_focus.get("excess_max_drawdown_pct"), 2, suffix="%"))}</div>'
-        f'<div class="kpi-sub">超额卡玛 {_esc(_fmt_num(focus_ex_calmar, 2, signed=True))} · {_esc(focus_ex_dd_rng)}</div>'
-        '<div class="k">超额最大回撤与超额卡玛</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_days(bt_focus.get("max_underwater_days")))} / {_esc(_fmt_days(bt_focus.get("excess_max_underwater_days")))}</div>'
-        '<div class="kpi-sub">绝对净值 / 相对超额净值</div>'
-        '<div class="k">最长水下修复交易日数</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(bt_focus.get("monthly_excess_win_rate_pct"), 1, suffix="%"))}</div>'
-        f'<div class="kpi-sub">日超额胜率 {_esc(_fmt_num(bt_focus.get("excess_win_rate_pct"), 1, suffix="%"))} · 日超额盈亏比 {_esc(_fmt_num(bt_focus.get("excess_profit_loss_ratio"), 2))}</div>'
-        '<div class="k">月度 / 逐日超额胜率与盈亏比</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(bt_focus.get("win_rate_pct"), 1, suffix="%"))}</div>'
-        f'<div class="kpi-sub">交易盈亏比 {_esc(_fmt_num(bt_focus.get("profit_loss_ratio"), 2))} · 费率 {_esc(_fmt_num(bt_focus.get("total_fees_ratio_pct"), 2, suffix="%"))} · 拒单率 {_esc(_fmt_num(focus_rej_rate, 2, suffix="%"))}</div>'
-        '<div class="k">平仓交易胜率、费率占比与拒单率</div></div>'
-        '</div>'
-    )
+    full_1x = _pick_bt(view, "full", 1.0) or _pick_bt(view, "oos", 1.0) or view.backtests[0]
+    full_2x = _pick_bt(view, "full", 2.0) or _pick_bt(view, "oos", 2.0)
 
-    # 汇总表（补齐全部风险收益与业绩归因字段）
+    # 1.1 净值与超额曲线图置顶（y_floor=0.0 禁止净值 Y 轴出现负数）
+    curve_1x = full_1x.get("nav_curve") or []
+    curve_2x = (full_2x.get("nav_curve") or []) if full_2x else []
+    regions = _split_regions_from_dict(view.split)
+    if len(curve_1x) >= 2:
+        win_cn = _fmt_split(full_1x.get("window_name"))
+        nav_series = [
+            {
+                "label": f"组合净值（{win_cn} · 1 倍滑点）",
+                "color": "#e11d48",
+                "stroke_width": 2.3,
+                "points": [(str(p["d"]), float(p["nav"])) for p in curve_1x if _is_finite(p.get("nav"))],
+            },
+            {
+                "label": f"基准净值（{full_1x.get('benchmark_code', '基准')}）",
+                "color": "#475569",
+                "dashed": True,
+                "stroke_width": 1.8,
+                "points": [(str(p["d"]), float(p["bench"])) for p in curve_1x if _is_finite(p.get("bench"))],
+            },
+        ]
+        if len(curve_2x) >= 2:
+            nav_series.append(
+                {
+                    "label": "组合净值（2 倍滑点压测）",
+                    "color": "#d97706",
+                    "stroke_width": 1.8,
+                    "points": [(str(p["d"]), float(p["nav"])) for p in curve_2x if _is_finite(p.get("nav"))],
+                }
+            )
+        parts.append(
+            render_line_chart_svg(
+                nav_series,
+                height=300,
+                title=f"图 1A：纯多头扣费归一化净值对比 {full_1x.get('benchmark_code', '基准')} 曲线（初始 1.00）",
+                y_format="{:.2f}",
+                ref_line=1.0,
+                ref_label="初始净值 1.00",
+                y_floor=0.0,
+                regions=regions,
+            )
+        )
+        ex_pts_1x = [(str(p["d"]), float(p["excess"])) for p in curve_1x if _is_finite(p.get("excess"))]
+        if len(ex_pts_1x) >= 2:
+            ex_series = [
+                {
+                    "label": "相对全收益超额净值（1 倍滑点）",
+                    "color": "#e11d48",
+                    "fill_rgba": "rgba(225,29,72,0.09)",
+                    "stroke_width": 2.3,
+                    "points": ex_pts_1x,
+                }
+            ]
+            ex_pts_2x = [(str(p["d"]), float(p["excess"])) for p in curve_2x if _is_finite(p.get("excess"))]
+            if len(ex_pts_2x) >= 2:
+                ex_series.append(
+                    {
+                        "label": "相对全收益超额净值（2 倍滑点）",
+                        "color": "#2563eb",
+                        "dashed": True,
+                        "stroke_width": 1.9,
+                        "points": ex_pts_2x,
+                    }
+                )
+            parts.append(
+                render_line_chart_svg(
+                    ex_series,
+                    height=240,
+                    title="图 1B：相对全收益基准累计超额净值曲线（检验 1 倍 / 2 倍滑点超额持续性）",
+                    y_format="{:.2f}",
+                    ref_line=1.0,
+                    ref_label="超额基准 1.00",
+                    y_floor=0.0,
+                    regions=regions,
+                )
+            )
+    else:
+        parts.append('<div class="empty">该档案未留存回测归一化净值曲线（如早期档案或简化挖掘记录）。</div>')
+
+    # 全收益 vs 价格指数分红差说明
+    if full_1x.get("price_benchmark_code") and _is_finite(full_1x.get("price_benchmark_annualized_return_pct")) and _is_finite(full_1x.get("benchmark_annualized_return_pct")):
+        tr_ann = float(full_1x["benchmark_annualized_return_pct"])
+        px_ann = float(full_1x["price_benchmark_annualized_return_pct"])
+        div_diff = tr_ann - px_ann
+        parts.append(
+            f'<p class="notice-bar"><strong>全收益基准核对</strong>：主对标 <code>{_esc(full_1x["benchmark_code"])}</code> '
+            f'年化 {tr_ann:+.2f}% 对比不含分红价格指数 <code>{_esc(full_1x["price_benchmark_code"])}</code> 年化 {px_ann:+.2f}%'
+            f'（年化分红再投资差 <b>{div_diff:+.2f}%</b>，严禁用价格指数虚增超额）。</p>'
+        )
+
+    # 1.2 样本内 / 样本外 / 全周期收益风险总表
+    parts.append('<h3>1.1 样本内 / 样本外 / 全周期收益与风控总表</h3>')
     bt_rows: list[str] = []
     for bt in view.backtests:
         win_lbl = _fmt_split(bt.get("window_name"))
@@ -2199,8 +2306,8 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
         bt_rows.append(
             f'<tr><td><b>{_esc(win_lbl)}</b><div class="sub-note">{_esc(bt.get("start_date"))} 至 {_esc(bt.get("end_date"))}</div></td>'
             f'<td class="num">{slip_mult_s} 倍（{slip_bps_s}{_term("bp")}）</td>'
-            f'<td class="num">{_fmt_pct_span(bt.get("annualized_return_pct"))}'
-            f'<div class="sub-note">累计 {_fmt_pct_span(bt.get("total_return_pct"))}</div></td>'
+            f'<td class="num"><b>{_fmt_pct_span(bt.get("total_return_pct"))}</b>'
+            f'<div class="sub-note">年化 {_fmt_pct_span(bt.get("annualized_return_pct"))}</div></td>'
             f'<td class="num">{_esc(_fmt_num(bt.get("sharpe_ratio"), 2, signed=True))}'
             f'<div class="sub-note">索提诺 {_esc(_fmt_num(bt.get("sortino_ratio"), 2, signed=True))} · 波动 {_esc(_fmt_num(bt.get("annualized_volatility_pct"), 1, suffix="%"))}</div></td>'
             f'<td class="num">{_esc(_fmt_num(bt.get("max_drawdown_pct"), 2, suffix="%"))}{dd_range}'
@@ -2219,7 +2326,7 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
         )
     parts.append(
         '<div class="table-wrap"><table><thead><tr><th>回测窗口</th><th class="num">滑点压测</th>'
-        '<th class="num">年化 / 累计收益</th><th class="num">夏普 / 索提诺 / 波动</th>'
+        '<th class="num">累计 / 年化收益</th><th class="num">夏普 / 索提诺 / 波动</th>'
         '<th class="num">最大回撤 / 卡玛 / 水下</th><th class="num">年化 / 累计超额</th>'
         '<th class="num">超额信息比率 / 跟踪误差</th><th class="num">超额最大回撤 / 超额卡玛</th>'
         '<th class="num">超额胜率（月/日）与盈亏比</th><th class="num">换手 / 费率 / 交易胜率与拒单</th>'
@@ -2227,117 +2334,76 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
         f'<tbody>{"".join(bt_rows)}</tbody></table></div>'
     )
 
-    # 若样本外回测起点早于第 1.2 节统计样本外起点（含隔离带缓冲），显式说明原因避免误解
+    # 若样本外回测起点早于统计样本外起点（含隔离带缓冲），显式说明原因避免误解
     test_split_start = str((view.split.get("test") or {}).get("start_date") or "")
     oos_bt_ref = _pick_bt(view, "oos", 1.0) or _pick_bt(view, "oos", 2.0)
     oos_bt_start = str(oos_bt_ref.get("start_date") or "") if oos_bt_ref else ""
     if test_split_start and oos_bt_start and oos_bt_start < test_split_start:
         parts.append(
             f'<p class="small muted">口径说明：样本外扣费回测自 <b>{_esc(oos_bt_start)}</b> 起无缝衔接验证集之后（涵盖验证集与测试集之间的隔离带缓冲期），'
-            f'比第 1.2 节统计样本外起点（<b>{_esc(test_split_start)}</b>）提前数个交易日，目的是完整经历跨期行情、避免跳过隔离带窗口；'
+            f'比统计样本外起点（<b>{_esc(test_split_start)}</b>）提前数个交易日，目的是完整经历跨期行情、避免跳过隔离带窗口；'
             '因因子方向仅由训练集盲定，不存在未来信息泄漏。</p>'
         )
 
-    # 全收益 vs 价格指数分红差说明
-    full_1x = _pick_bt(view, "full", 1.0) or _pick_bt(view, "oos", 1.0) or view.backtests[0]
-    full_2x = _pick_bt(view, "full", 2.0) or _pick_bt(view, "oos", 2.0)
-    if full_1x.get("price_benchmark_code") and _is_finite(full_1x.get("price_benchmark_annualized_return_pct")) and _is_finite(full_1x.get("benchmark_annualized_return_pct")):
-        tr_ann = float(full_1x["benchmark_annualized_return_pct"])
-        px_ann = float(full_1x["price_benchmark_annualized_return_pct"])
-        div_diff = tr_ann - px_ann
-        parts.append(
-            f'<p class="notice-bar"><strong>全收益基准核对</strong>：主对标 <code>{_esc(full_1x["benchmark_code"])}</code> '
-            f'年化 {tr_ann:+.2f}% 对比不含分红价格指数 <code>{_esc(full_1x["price_benchmark_code"])}</code> 年化 {px_ann:+.2f}%'
-            f'（年化分红再投资差 <b>{div_diff:+.2f}%</b>，严禁用价格指数虚增超额）。</p>'
-        )
+    # 样本外 1 倍滑点细项风控归因（可折叠但默认收纳关键风控数值）
+    bt_focus = _pick_bt(view, "oos", 1.0) or _pick_bt(view, "full", 1.0) or view.backtests[0]
+    focus_win_lbl = _fmt_split(bt_focus.get("window_name"))
+    focus_calmar = _resolve_calmar(
+        bt_focus.get("annualized_return_pct"),
+        bt_focus.get("max_drawdown_pct"),
+        bt_focus.get("calmar_ratio"),
+    )
+    focus_ex_calmar = _resolve_calmar(
+        bt_focus.get("excess_annualized_return_pct"),
+        bt_focus.get("excess_max_drawdown_pct"),
+        bt_focus.get("excess_calmar_ratio"),
+    )
+    focus_rej_rate = _compute_reject_rate_pct(bt_focus)
+    focus_dd_s = str(bt_focus.get("max_drawdown_start") or "").strip()
+    focus_dd_e = str(bt_focus.get("max_drawdown_end") or "").strip()
+    focus_dd_rng = f"{focus_dd_s} 至 {focus_dd_e}" if (focus_dd_s or focus_dd_e) else "起止日未采集"
+    focus_ex_dd_s = str(bt_focus.get("excess_max_drawdown_start") or "").strip()
+    focus_ex_dd_e = str(bt_focus.get("excess_max_drawdown_end") or "").strip()
+    focus_ex_dd_rng = f"{focus_ex_dd_s} 至 {focus_ex_dd_e}" if (focus_ex_dd_s or focus_ex_dd_e) else "起止日未采集"
+    parts.append(
+        '<details class="archive audit-drawer">'
+        f'<summary>{_esc(focus_win_lbl)} · 1 倍滑点详细风控归因卡（索提诺 / 卡玛 / 水下天数 / 胜率盈亏比 · 点击展开）</summary>'
+        '<div class="archive-body">'
+        '<div class="kpi-grid">'
+        f'<div class="env gold"><div class="v">{_fmt_pct_span(bt_focus.get("total_return_pct"))}</div>'
+        f'<div class="kpi-sub">累计超额 {_fmt_pct_span(bt_focus.get("excess_total_return_pct"))}</div>'
+        '<div class="k">累计收益与累计超额</div></div>'
+        f'<div class="env"><div class="v">{_esc(_fmt_num(bt_focus.get("sharpe_ratio"), 2, signed=True))}</div>'
+        f'<div class="kpi-sub">索提诺 {_esc(_fmt_num(bt_focus.get("sortino_ratio"), 2, signed=True))} · 卡玛 {_esc(_fmt_num(focus_calmar, 2, signed=True))}</div>'
+        '<div class="k">夏普 / 索提诺 / 卡玛（无风险 2%）</div></div>'
+        f'<div class="env"><div class="v">{_esc(_fmt_num(bt_focus.get("annualized_volatility_pct"), 2, suffix="%"))}</div>'
+        f'<div class="kpi-sub">跟踪误差 {_esc(_fmt_num(bt_focus.get("tracking_error_pct"), 2, suffix="%"))}</div>'
+        '<div class="k">年化波动率与跟踪误差</div></div>'
+        f'<div class="env"><div class="v">{_esc(_fmt_num(bt_focus.get("max_drawdown_pct"), 2, suffix="%"))}</div>'
+        f'<div class="kpi-sub">{_esc(focus_dd_rng)}</div>'
+        '<div class="k">最大回撤（含起止日）</div></div>'
+        f'<div class="env gold"><div class="v">{_esc(_fmt_num(bt_focus.get("excess_max_drawdown_pct"), 2, suffix="%"))}</div>'
+        f'<div class="kpi-sub">超额卡玛 {_esc(_fmt_num(focus_ex_calmar, 2, signed=True))} · {_esc(focus_ex_dd_rng)}</div>'
+        '<div class="k">超额最大回撤与超额卡玛</div></div>'
+        f'<div class="env"><div class="v">{_esc(_fmt_days(bt_focus.get("max_underwater_days")))} / {_esc(_fmt_days(bt_focus.get("excess_max_underwater_days")))}</div>'
+        '<div class="kpi-sub">绝对净值 / 相对超额净值</div>'
+        '<div class="k">最长水下修复交易日数</div></div>'
+        f'<div class="env"><div class="v">{_esc(_fmt_num(bt_focus.get("monthly_excess_win_rate_pct"), 1, suffix="%"))}</div>'
+        f'<div class="kpi-sub">日超额胜率 {_esc(_fmt_num(bt_focus.get("excess_win_rate_pct"), 1, suffix="%"))} · 日超额盈亏比 {_esc(_fmt_num(bt_focus.get("excess_profit_loss_ratio"), 2))}</div>'
+        '<div class="k">月度 / 逐日超额胜率与盈亏比</div></div>'
+        f'<div class="env"><div class="v">{_esc(_fmt_num(bt_focus.get("win_rate_pct"), 1, suffix="%"))}</div>'
+        f'<div class="kpi-sub">交易盈亏比 {_esc(_fmt_num(bt_focus.get("profit_loss_ratio"), 2))} · 费率 {_esc(_fmt_num(bt_focus.get("total_fees_ratio_pct"), 2, suffix="%"))} · 拒单率 {_esc(_fmt_num(focus_rej_rate, 2, suffix="%"))}</div>'
+        '<div class="k">平仓交易胜率、费率占比与拒单率</div></div>'
+        '</div></div></details>'
+    )
 
-    # 净值与超额曲线图（y_floor=0.0 禁止净值 Y 轴出现负数）
-    curve_1x = full_1x.get("nav_curve") or []
-    curve_2x = (full_2x.get("nav_curve") or []) if full_2x else []
-    regions = _split_regions_from_dict(view.split)
-    if len(curve_1x) >= 2:
-        win_cn = _fmt_split(full_1x.get("window_name"))
-        nav_series = [
-            {
-                "label": f"组合净值（{win_cn} · 1 倍滑点）",
-                "color": "#e11d48",
-                "stroke_width": 2.3,
-                "points": [(str(p["d"]), float(p["nav"])) for p in curve_1x if _is_finite(p.get("nav"))],
-            },
-            {
-                "label": f"基准净值（{full_1x.get('benchmark_code', '基准')}）",
-                "color": "#475569",
-                "dashed": True,
-                "stroke_width": 1.8,
-                "points": [(str(p["d"]), float(p["bench"])) for p in curve_1x if _is_finite(p.get("bench"))],
-            },
-        ]
-        if len(curve_2x) >= 2:
-            nav_series.append(
-                {
-                    "label": "组合净值（2 倍滑点压测）",
-                    "color": "#d97706",
-                    "stroke_width": 1.8,
-                    "points": [(str(p["d"]), float(p["nav"])) for p in curve_2x if _is_finite(p.get("nav"))],
-                }
-            )
-        parts.append(
-            render_line_chart_svg(
-                nav_series,
-                height=300,
-                title=f"图 6A：纯多头扣费归一化净值对比 {full_1x.get('benchmark_code', '基准')} 曲线（初始 1.00）",
-                y_format="{:.2f}",
-                ref_line=1.0,
-                ref_label="初始净值 1.00",
-                y_floor=0.0,
-                regions=regions,
-            )
-        )
-        ex_pts_1x = [(str(p["d"]), float(p["excess"])) for p in curve_1x if _is_finite(p.get("excess"))]
-        if len(ex_pts_1x) >= 2:
-            ex_series = [
-                {
-                    "label": "相对全收益超额净值（1 倍滑点）",
-                    "color": "#e11d48",
-                    "fill_rgba": "rgba(225,29,72,0.09)",
-                    "stroke_width": 2.3,
-                    "points": ex_pts_1x,
-                }
-            ]
-            ex_pts_2x = [(str(p["d"]), float(p["excess"])) for p in curve_2x if _is_finite(p.get("excess"))]
-            if len(ex_pts_2x) >= 2:
-                ex_series.append(
-                    {
-                        "label": "相对全收益超额净值（2 倍滑点）",
-                        "color": "#2563eb",
-                        "dashed": True,
-                        "stroke_width": 1.9,
-                        "points": ex_pts_2x,
-                    }
-                )
-            parts.append(
-                render_line_chart_svg(
-                    ex_series,
-                    height=250,
-                    title="图 6B：相对全收益基准累计超额净值曲线（检验 1 倍 / 2 倍滑点超额持续性）",
-                    y_format="{:.2f}",
-                    ref_line=1.0,
-                    ref_label="超额基准 1.00",
-                    y_floor=0.0,
-                    regions=regions,
-                )
-            )
-    else:
-        parts.append('<div class="empty">该档案未留存回测归一化净值曲线（如早期档案或简化挖掘记录）。</div>')
-
-    # 分年超额与风控拆解
+    # 1.3 逐年盈亏与风控拆解（前 4 列固定为：年份 | 策略收益 | 基准收益 | 超额收益）
     yr_bt = full_1x.get("yearly_breakdown") or []
     if yr_bt:
-        parts.append('<h3>6.2 全周期分年度扣费超额与风控拆解（1 倍滑点）</h3>')
+        parts.append('<h3>1.2 逐年盈亏与风控拆解（全周期 1 倍滑点）</h3>')
         yrows = "".join(
             f'<tr><td class="num"><b>{_esc(r["year"])}</b></td>'
-            f'<td class="num">{int(r.get("days") or 0)}</td>'
-            f'<td class="num">{_fmt_pct_span(r.get("strat_ret_pct"))}</td>'
+            f'<td class="num"><b>{_fmt_pct_span(r.get("strat_ret_pct"))}</b></td>'
             f'<td class="num">{_fmt_pct_span(r.get("bench_ret_pct"))}</td>'
             f'<td class="num"><b>{_fmt_pct_span(r.get("excess_pct"))}</b></td>'
             f'<td class="num">{_esc(_fmt_num(r.get("strat_mdd_pct"), 2, suffix="%"))}'
@@ -2346,26 +2412,45 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
             f'<td class="num">{_esc(_fmt_num(r.get("annualized_volatility_pct"), 1, suffix="%"))}</td>'
             f'<td class="num">{_esc(_fmt_num(r.get("ir"), 3, signed=True))}</td>'
             f'<td class="num">{_esc(_fmt_num(r.get("excess_mdd_pct"), 2, suffix="%"))}</td>'
-            f'<td class="num">{_esc(_fmt_num(r.get("monthly_excess_win_rate_pct"), 1, suffix="%"))}</td></tr>'
+            f'<td class="num">{_esc(_fmt_num(r.get("monthly_excess_win_rate_pct"), 1, suffix="%"))}</td>'
+            f'<td class="num">{int(r.get("days") or 0)}</td></tr>'
             for r in yr_bt
         )
         parts.append(
-            '<div class="table-wrap"><table><thead><tr><th class="num">年份</th><th class="num">交易日</th>'
+            '<div class="table-wrap"><table><thead><tr><th class="num">年份</th>'
             '<th class="num">策略收益</th><th class="num">基准收益</th><th class="num">超额收益</th>'
             '<th class="num">当年绝对最大回撤</th><th class="num">当年夏普</th><th class="num">当年波动率</th>'
             '<th class="num">年度超额信息比率</th><th class="num">年度超额最大回撤</th>'
-            '<th class="num">月度超额胜率</th></tr></thead>'
+            '<th class="num">月度超额胜率</th><th class="num">交易日</th></tr></thead>'
             f'<tbody>{yrows}</tbody></table></div>'
         )
 
-    # 年度 × 月度超额收益热力矩阵（旧档案缺月度数据时优雅标未采集）
+    # 1.4 年度 × 月度超额收益热力矩阵（旧档案缺月度数据时优雅标未采集）
     mo_bt = full_1x.get("monthly_breakdown") or []
     parts.append(_render_monthly_excess_heatmap(mo_bt, yr_bt))
+    return "".join(parts)
 
-    # 拒单原因分类统计（只显示中文说明，英文枚举仅留悬停提示，严禁重复打印）
-    rej_map = full_1x.get("rejected_by_reason") or {}
-    if rej_map:
-        parts.append('<h3>6.3 真实交易约束与拒单原因拆解</h3>')
+
+def _render_sec6_audit_execution(view: FactorReportView) -> str:
+    """折叠审计抽屉：纯信号换手、拒单原因拆解与同初池随机选股对照基线。"""
+    parts: list[str] = []
+    st = view.signal_turnover
+    if isinstance(st, dict) and st:
+        ac = st.get("rank_autocorr") or {}
+        parts.append(
+            '<h3>信号衰减与无缓冲纯信号换手</h3>'
+            '<div class="env-grid">'
+            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_1"), 3))}</div><div class="k">纯信号隔 1 日截面秩自相关（越接近 1 越稳定）</div></div>'
+            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_5"), 3))}</div><div class="k">纯信号隔 5 日截面秩自相关</div></div>'
+            f'<div class="env"><div class="v">{_esc(_fmt_num(ac.get("lag_20"), 3))}</div><div class="k">纯信号隔 20 日截面秩自相关</div></div>'
+            f'<div class="env"><div class="v">{_esc(_fmt_num(st.get("mean_top_n_daily_turnover_pct"), 1, suffix="%"))}</div><div class="k">无缓冲每日持股 {int(st.get("top_n_ref") or 50)} 只纯信号单边替换率</div></div>'
+            '</div>'
+        )
+
+    full_1x = (_pick_bt(view, "full", 1.0) or _pick_bt(view, "oos", 1.0) or view.backtests[0]) if view.backtests else None
+    rej_map = (full_1x.get("rejected_by_reason") or {}) if full_1x else {}
+    if rej_map and full_1x is not None:
+        parts.append('<h3>真实交易约束与拒单原因拆解</h3>')
         rrows = "".join(
             f'<tr><td title="{_esc(k)}"><b>{_esc(_reject_reason_label(k))}</b></td><td class="num">{int(v):,}</td></tr>'
             for k, v in rej_map.items()
@@ -2377,10 +2462,9 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
             f'<p class="small muted">全周期累计成交 {int(full_1x.get("filled_orders_count") or 0):,} 笔、风控拒单 {int(full_1x.get("rejected_orders_count") or 0):,} 笔（拒单率 {_fmt_num(full_rej_rate, 2, suffix="%")}），总费用占初始资金 {_fmt_num(full_1x.get("total_fees_ratio_pct"), 2, suffix="%")}。</p>'
         )
 
-    # 可选随机选股对照基线
     rb = view.random_baseline
     if isinstance(rb, dict) and rb.get("metrics"):
-        parts.append('<h3>6.4 固定风控下的随机选股对照基线</h3>')
+        parts.append('<h3>固定风控下的随机选股对照基线</h3>')
         m_map = rb["metrics"]
         rb_rows = []
         for mk, mlbl in (
@@ -2407,6 +2491,49 @@ def _render_sec6_backtest_and_turnover(view: FactorReportView) -> str:
             '<th class="num">单侧经验 p 值</th></tr></thead>'
             f'<tbody>{"".join(rb_rows)}</tbody></table></div>'
         )
+
+    if not parts:
+        parts.append('<div class="empty">本次研究未采集拒单明细或随机选股对照数据。</div>')
+    return "".join(parts)
+
+
+def _render_verdict_summary_section(view: FactorReportView) -> str:
+    """默认展开第 2 节：最终定性、核心硬伤与关键结论简明收口。"""
+    v_cls = VERDICT_META.get(view.verdict, ("", "", "b-watch"))[2]
+    parts: list[str] = []
+    if view.gate_checks:
+        req_pass, req_total, req_fail, opt_total, _ = _count_gates(view.gate_checks)
+        fail_part = f"，未通过 <b>{req_fail}</b> 项" if req_fail > 0 else ""
+        opt_part = f"（另含 <b>{opt_total}</b> 项参考项）" if opt_total > 0 else ""
+        parts.append(
+            f'<p class="lead"><span class="badge {v_cls}">{_esc(view.verdict_label)}</span> '
+            f'· 核心必过项 <b>{req_pass}/{req_total}</b> 通过{fail_part}{opt_part} · '
+            '<a href="#sec-8">查看完整闸门核验清单 →</a></p>'
+        )
+    else:
+        parts.append(
+            f'<p class="lead"><span class="badge {v_cls}">{_esc(view.verdict_label)}</span></p>'
+        )
+    parts.append(f'<div class="cond"><div class="t">综合结论</div><div>{_esc(view.verdict_summary)}</div></div>')
+
+    failed = [
+        _polish_gate_reason(c, view.factor_names)
+        for c in view.gate_checks
+        if c.get("required", True) and not c.get("passed")
+    ]
+    if failed or view.warnings:
+        items = [f"<li><b>未过必过项</b>：{_esc(x)}</li>" for x in failed]
+        items.extend(f"<li><b>运行告警</b>：{_esc(w)}</li>" for w in view.warnings)
+        parts.append(f'<h3>核心硬伤与风险提醒</h3><ul class="bullet-list">{"".join(items)}</ul>')
+
+    if view.limitations:
+        lim_preview = "".join(f"<li>{_esc(_polish_limitation_text(x))}</li>" for x in view.limitations[:3])
+        more_hint = (
+            f' <span class="small muted">（共 {len(view.limitations)} 条，完整边界见下方 <a href="#sec-8">审计 8</a>）</span>'
+            if len(view.limitations) > 3
+            else ""
+        )
+        parts.append(f'<h3>主要验证边界{more_hint}</h3><ul class="bullet-list">{lim_preview}</ul>')
     return "".join(parts)
 
 
@@ -2636,7 +2763,7 @@ _CSS = """
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);line-height:1.7;font-size:14.2px;padding:0 0 56px}
 .wrap{max-width:1280px;margin:0 auto;padding:24px 18px 0}
-header.hero{background:linear-gradient(135deg,#0f172a 0%,#1e293b 55%,#7f1d1d 100%);color:#fff;border-radius:16px;padding:28px 30px;box-shadow:0 10px 28px rgba(15,23,42,.18);margin-bottom:18px}
+header.hero{background:linear-gradient(135deg,#0f172a 0%,#1e293b 55%,#7f1d1d 100%);color:#fff;border-radius:16px;padding:26px 28px;box-shadow:0 10px 28px rgba(15,23,42,.18);margin-bottom:16px}
 header.hero.v-pass{background:linear-gradient(135deg,#0f172a 0%,#064e3b 100%)}
 header.hero.v-filter{background:linear-gradient(135deg,#0f172a 0%,#78350f 100%)}
 header.hero.v-watch{background:linear-gradient(135deg,#0f172a 0%,#1e3a8a 100%)}
@@ -2646,21 +2773,51 @@ header.hero h1{margin:8px 0 6px;font-size:24px;font-weight:800;color:#fff;line-h
 header.hero .meta{font-size:13px;color:#cbd5e1;margin-top:8px;line-height:1.85}
 header.hero .meta b{color:#fff}
 header.hero code{background:rgba(255,255,255,.12);color:#fef3c7;border:1px solid rgba(255,255,255,.18)}
-.hero-verdict{margin-top:16px;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.26);border-radius:12px;padding:14px 18px;font-size:14px;line-height:1.75;color:#f8fafc}
-.hero-verdict .v-title{color:#fde68a;font-weight:800;font-size:15.5px;margin-bottom:6px}
+.hero-verdict{margin-top:14px;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.26);border-radius:12px;padding:13px 16px;font-size:14px;line-height:1.7;color:#f8fafc}
+.hero-verdict .v-title{color:#fde68a;font-weight:800;font-size:15.5px;margin-bottom:5px}
 .hero-flaws{margin-top:12px;background:rgba(220,38,38,.22);border:1px solid rgba(252,165,165,.45);border-radius:10px;padding:10px 14px;font-size:13px;color:#fee2e2}
 .hero-flaws b{color:#fecaca}
 .hero-flaws ul{margin:4px 0 0 18px}
 .pill{display:inline-block;font-size:11.5px;font-weight:700;padding:2px 9px;border-radius:999px}
 .pill-safe{background:rgba(255,255,255,.16);color:#fef3c7}
 .pill-verdict{background:#fef08a;color:#111827}
-.jump-links{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 18px}
-.jump-links a{border:1px solid var(--line);background:#fff;color:var(--ink2);border-radius:7px;padding:6px 12px;font-size:12.5px;text-decoration:none;font-weight:600}
+.profit-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 12px}
+.profit-card{background:var(--card);border:1px solid var(--line);border-top:3px solid #cbd5e1;border-radius:12px;padding:15px 16px;box-shadow:0 2px 8px rgba(15,23,42,.04);display:flex;flex-direction:column;justify-content:space-between}
+.profit-card.accent{border-top-color:#e11d48;background:linear-gradient(180deg,#fffdfd,#ffffff)}
+.profit-card.gold-top{border-top-color:#d97706;background:linear-gradient(180deg,#fffdf5,#ffffff)}
+.profit-card.blue-top{border-top-color:#2563eb;background:linear-gradient(180deg,#f8fbff,#ffffff)}
+.profit-card .pc-k{font-size:12px;font-weight:700;color:var(--ink3);margin-bottom:6px;line-height:1.4}
+.profit-card .pc-v{font-size:25px;font-weight:800;letter-spacing:-.4px;line-height:1.2;color:var(--ink);display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.profit-card .pc-v .pc-sub-badge{font-size:12.2px;font-weight:700;padding:2px 7px;border-radius:5px;background:#f1f5f9;color:var(--ink2)}
+.profit-card .pc-sub{font-size:12.2px;color:var(--ink2);margin-top:8px;line-height:1.55;overflow-wrap:anywhere}
+.profit-card .pc-sub2{font-size:11.6px;color:var(--ink3);margin-top:3px;line-height:1.45;overflow-wrap:anywhere}
+.stats-ribbon{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:0 0 14px}
+.sr-item{flex:1 1 155px;min-width:140px;padding:4px 10px;border-right:1px solid #eef2f7;display:flex;flex-direction:column;justify-content:center}
+.sr-item:last-child{border-right:none}
+.sr-k{font-size:11.3px;color:var(--ink3);line-height:1.35}
+.sr-v{font-size:13.2px;font-weight:700;color:var(--ink);margin-top:2px;line-height:1.35;overflow-wrap:anywhere}
+.sr-sub{font-size:11.2px;color:var(--ink3);margin-top:1px;line-height:1.35;overflow-wrap:anywhere}
+.jump-bar{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 0 16px}
+.jump-links{display:flex;gap:7px;flex-wrap:wrap;flex:1 1 auto}
+.jump-links a{border:1px solid var(--line);background:#fff;color:var(--ink2);border-radius:7px;padding:5px 11px;font-size:12.3px;text-decoration:none;font-weight:600}
+.jump-links a.primary-jump{background:#0f172a;color:#fff;border-color:#0f172a}
+.jump-links a.primary-jump:hover{background:#1e293b;color:#fff}
 .jump-links a:hover{border-color:#94a3b8;color:var(--ink)}
-section{background:var(--card);border:1px solid var(--line);border-radius:11px;padding:22px 24px;margin-bottom:18px}
+.btn-toggle-audit{flex:0 0 auto;font:inherit;font-size:12.4px;font-weight:700;padding:6px 13px;border-radius:7px;border:1px solid #94a3b8;background:#f8fafc;color:var(--ink);cursor:pointer;white-space:nowrap}
+.btn-toggle-audit:hover{background:#e2e8f0;border-color:#64748b}
+.audit-group-title{font-size:13px;font-weight:800;color:var(--ink3);letter-spacing:.6px;margin:22px 0 10px;padding-left:4px;display:flex;align-items:center;gap:8px}
+.audit-group-title::after{content:"";flex:1;height:1px;background:var(--line)}
+details.audit-drawer{border:1px solid var(--line);border-radius:10px;margin:0 0 10px;background:var(--card);box-shadow:0 1px 3px rgba(15,23,42,.03)}
+details.audit-drawer>summary{cursor:pointer;padding:12px 18px;font-size:14px;font-weight:700;color:var(--ink);list-style:none;display:flex;align-items:center;gap:10px}
+details.audit-drawer>summary::-webkit-details-marker{display:none}
+details.audit-drawer>summary::before{content:"▸";display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;font-size:12px;color:var(--ink3);transition:transform .15s}
+details.audit-drawer[open]>summary::before{transform:rotate(90deg);color:var(--ink)}
+details.audit-drawer>summary .drawer-tag{margin-left:auto;font-size:11.5px;font-weight:600;color:var(--ink3);background:#f1f5f9;padding:2px 8px;border-radius:999px}
+details.audit-drawer .drawer-body{padding:4px 22px 20px;border-top:1px solid #eef2f7}
+section{background:var(--card);border:1px solid var(--line);border-radius:11px;padding:22px 24px;margin-bottom:16px}
 section h2{font-size:18px;font-weight:800;margin-bottom:10px;display:flex;align-items:center;gap:10px;color:var(--ink)}
 section h2 .num{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:6px;background:var(--ink);color:#fff;font-size:13px;font-weight:700;flex:0 0 auto}
-section h3{font-size:15px;font-weight:700;margin:18px 0 9px;color:var(--ink)}
+section h3,details.audit-drawer h3{font-size:15px;font-weight:700;margin:16px 0 8px;color:var(--ink)}
 h4{font-size:13.5px;font-weight:700;margin:14px 0 8px;color:var(--ink2)}
 .lead{color:var(--ink3);font-size:13.3px;margin-bottom:12px}
 p{margin-bottom:10px}
@@ -2743,14 +2900,14 @@ th[aria-sort="ascending"] .sort-ind,th[aria-sort="descending"] .sort-ind{color:v
 .btn-reset:hover{background:#e2e8f0}
 .count-pill{color:var(--ink3);margin-left:auto}
 [hidden]{display:none!important}
-.archive{border:1px solid var(--line);border-radius:9px;margin:18px 0 0;background:#fff}
+.archive{border:1px solid var(--line);border-radius:9px;margin:14px 0 0;background:#fff}
 summary{cursor:pointer;padding:12px 16px;font-size:13.5px;font-weight:700;color:var(--ink)}
 .archive-body{padding:0 16px 16px}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;font:11.8px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#f8fafc;padding:12px;border-radius:6px;border:1px solid var(--line);margin-top:6px;max-height:460px;overflow:auto}
-footer{text-align:center;font-size:12px;color:var(--ink3);padding:20px 14px 0;border-top:1px solid var(--line);margin-top:14px;line-height:1.8}
-@media(max-width:960px){.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:640px){.wrap{padding:14px 10px 0}header.hero{padding:20px 16px}section{padding:16px 12px}.kpi-grid{grid-template-columns:1fr}.toolbar input{min-width:0;width:100%}.count-pill{margin-left:0}}
-@media print{body{background:#fff;padding:0}.wrap{max-width:none;padding:0}header.hero{box-shadow:none;print-color-adjust:exact;-webkit-print-color-adjust:exact}.top-nav,.toolbar,.jump-links{display:none!important}.table-wrap{overflow:visible}thead{display:table-header-group}tr{break-inside:avoid}pre{max-height:none;overflow:visible}[hidden]{display:revert!important}}
+footer{text-align:center;font-size:12px;color:var(--ink3);padding:20px 14px 0;border-top:1px solid var(--line);margin-top:18px;line-height:1.8}
+@media(max-width:960px){.kpi-grid,.profit-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:640px){.wrap{padding:14px 10px 0}header.hero{padding:20px 16px}section{padding:16px 12px}.kpi-grid,.profit-grid{grid-template-columns:1fr}.sr-item{border-right:none;border-bottom:1px solid #eef2f7}.sr-item:last-child{border-bottom:none}.toolbar input{min-width:0;width:100%}.count-pill{margin-left:0}}
+@media print{body{background:#fff;padding:0}.wrap{max-width:none;padding:0}header.hero{box-shadow:none;print-color-adjust:exact;-webkit-print-color-adjust:exact}.top-nav,.toolbar,.jump-bar{display:none!important}.table-wrap{overflow:visible}thead{display:table-header-group}tr{break-inside:avoid}pre{max-height:none;overflow:visible}[hidden]{display:revert!important}}
 """.strip()
 
 _SCRIPT = """
@@ -2784,6 +2941,53 @@ _SCRIPT = """
     if (resetBtn) resetBtn.addEventListener('click', () => { input.value = ''; if (statusSel) statusSel.value = ''; apply(); });
     apply();
   }
+
+  const toggleAllBtn = document.getElementById('btn-toggle-all-audit');
+  const drawers = Array.from(document.querySelectorAll('details.audit-drawer'));
+  const syncToggleLabel = () => {
+    if (!toggleAllBtn) return;
+    const allOpen = drawers.length > 0 && drawers.every((d) => d.open);
+    toggleAllBtn.dataset.expanded = allOpen ? 'true' : 'false';
+    toggleAllBtn.textContent = allOpen ? '仅看收益与结论' : '展开全部审计细节';
+  };
+  if (toggleAllBtn && drawers.length) {
+    toggleAllBtn.addEventListener('click', () => {
+      const nextOpen = toggleAllBtn.dataset.expanded !== 'true';
+      for (const d of drawers) d.open = nextOpen;
+      syncToggleLabel();
+    });
+    for (const d of drawers) d.addEventListener('toggle', syncToggleLabel);
+    syncToggleLabel();
+  }
+
+  const openAndScroll = (hashId) => {
+    if (!hashId) return;
+    const target = document.getElementById(hashId);
+    if (!target) return;
+    if (target.tagName === 'DETAILS') target.open = true;
+    let cur = target.parentElement;
+    while (cur) {
+      if (cur.tagName === 'DETAILS') cur.open = true;
+      cur = cur.parentElement;
+    }
+    syncToggleLabel();
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+  for (const a of document.querySelectorAll('a[href^="#"]')) {
+    a.addEventListener('click', (ev) => {
+      const href = a.getAttribute('href') || '';
+      const id = href.slice(1);
+      if (!id) return;
+      const target = document.getElementById(id);
+      if (!target) return;
+      ev.preventDefault();
+      openAndScroll(id);
+      if (history.replaceState) history.replaceState(null, '', '#' + id);
+    });
+  }
+  if (window.location.hash && window.location.hash.length > 1) {
+    openAndScroll(decodeURIComponent(window.location.hash.slice(1)));
+  }
 })();
 """.strip()
 
@@ -2805,10 +3009,11 @@ def render_factor_report_html(view: FactorReportView) -> str:
         li = "".join(f"<li>{_esc(x)}</li>" for x in flaws[:8])
         flaws_html = f'<div class="hero-flaws"><b>核心硬伤与风险告警（置顶曝光，共 {len(flaws)} 条）</b><ul>{li}</ul></div>'
 
-    # 顶部 8 张对称核心指标卡（4×2，一指标一主位，1 倍与 2 倍滑点完全对称）
     te_pt = _pick_split_pt(view, "test")
     q5_te = (view.quantiles_5.get("test") or {}) if isinstance(view.quantiles_5, dict) else {}
     q5_obj = q5_te.get(str(view.primary_horizon)) or (q5_te[sorted(q5_te.keys(), key=lambda x: int(x))[-1]] if q5_te else None)
+    full_1x = _pick_bt(view, "full", 1.0)
+    full_2x = _pick_bt(view, "full", 2.0)
     oos_1x = _pick_bt(view, "oos", 1.0)
     oos_2x = _pick_bt(view, "oos", 2.0)
 
@@ -2871,55 +3076,197 @@ def render_factor_report_html(view: FactorReportView) -> str:
         corr_pool_lbl = "样本内相关性排重"
         corr_target_s = "暂无对照因子"
 
-    kpis_html = (
-        '<div class="kpi-grid">'
-        # 第一行：统计预测与结构质量（4 卡）
-        f'<div class="env gold"><div class="v">{_esc(_fmt_num(te_ic, 4, signed=True))}</div>'
-        f'<div class="kpi-sub">持有 {_esc(h_cn)} · {_esc(entry_cn)}</div>'
-        f'<div class="k">样本外 {_term("RankIC")}（排序相关）</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(te_icir, 3, signed=True))}</div>'
-        f'<div class="kpi-sub">同向胜率 {_esc(_fmt_ratio_pct(te_win))}</div>'
-        f'<div class="k">样本外 {_term("ICIR")}（预测稳定度）</div></div>'
-        f'<div class="env"><div class="v">{_esc(t_main)}</div>'
-        f'<div class="kpi-sub">{t_sub}</div>'
-        f'<div class="k">自相关校正显著性 · 累计第 {view.n_trials} 次试错</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(mono5, 3, signed=True))}</div>'
-        f'<div class="kpi-sub">{_esc(_fmt_dir(view.direction, short=True))}</div>'
-        '<div class="k">样本外五分组同向单调性</div></div>'
-        # 第二行：实战扣费回测、换手与相关性（4 卡，1 倍/2 倍滑点完全对称）
-        f'<div class="env gold"><div class="v">{_fmt_pct_span(ex1_val)}</div>'
-        f'<div class="kpi-sub">超额信息比率 {_esc(_fmt_num(ir1_val, 3, signed=True))}</div>'
-        f'<div class="k">样本外 1 倍滑点（{bps1_s}{_term("bp")}）{ex1_kind}</div></div>'
-        f'<div class="env gold"><div class="v">{_fmt_pct_span(ex2_val)}</div>'
-        f'<div class="kpi-sub">超额信息比率 {_esc(_fmt_num(ir2_val, 3, signed=True))}</div>'
-        f'<div class="k">样本外 2 倍滑点（{bps2_s}{_term("bp")}）年化超额</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(oos_1x.get("annualized_turnover_pct") if oos_1x else None, 1, suffix="%"))}</div>'
-        f'<div class="kpi-sub">双边年化换手 {_esc(_fmt_num(oos_1x.get("bilateral_annualized_turnover_pct") if oos_1x else None, 1, suffix="%"))}</div>'
-        '<div class="k">样本外单边年化换手率</div></div>'
-        f'<div class="env"><div class="v">{_esc(corr_val_s)}</div>'
-        f'<div class="kpi-sub">{_esc(corr_target_s)}</div>'
-        f'<div class="k">{_esc(corr_pool_lbl)}</div></div>'
-        '</div>'
+    init_wan = view.initial_cash_wan
+    init_wan_s = _fmt_wan(init_wan)
+    default_wan_note = f"（按 {init_wan_s} 本金折算）" if view.initial_cash_is_default else ""
+
+    if view.backtests:
+        # 4 张“人话赚钱账本”主卡片
+        p_bt = full_1x or oos_1x or view.backtests[0]
+        p_bt_2x = full_2x if full_1x is not None else oos_2x
+        has_full = full_1x is not None
+        p_label_prefix = "全周期" if has_full else _fmt_split(p_bt.get("window_name"))
+
+        p_tot = _opt_float(p_bt.get("total_return_pct"))
+        p_ann = _opt_float(p_bt.get("annualized_return_pct"))
+        p_bench_tot = _opt_float(p_bt.get("benchmark_total_return_pct"))
+        p_bench_ann = _opt_float(p_bt.get("benchmark_annualized_return_pct"))
+        p_end_wan = _calc_end_wan(init_wan, p_tot)
+        p_bench_end_wan = _calc_end_wan(init_wan, p_bench_tot)
+        p_2x_tot = _opt_float(p_bt_2x.get("total_return_pct")) if p_bt_2x else None
+
+        c1_sub1_parts: list[str] = []
+        if p_end_wan is not None:
+            c1_sub1_parts.append(f"<b>{_esc(init_wan_s)} → {_esc(_fmt_wan(p_end_wan))}</b>{_esc(default_wan_note)}")
+        if p_bench_tot is not None:
+            b_wan_txt = f"（{_fmt_wan(p_bench_end_wan)}）" if p_bench_end_wan is not None else ""
+            c1_sub1_parts.append(f"同期基准 {_fmt_pct_span(p_bench_tot)}{_esc(b_wan_txt)}")
+        c1_sub2 = (
+            f"2x 严苛滑点 {_fmt_pct_span(p_2x_tot)}（{_esc(_fmt_wan(_calc_end_wan(init_wan, p_2x_tot)))}）"
+            if p_2x_tot is not None
+            else f"{_esc(p_bt.get('start_date') or '')} 至 {_esc(p_bt.get('end_date') or '')}"
+        )
+
+        p_mdd = _opt_float(p_bt.get("max_drawdown_pct"))
+        p_sharpe = _opt_float(p_bt.get("sharpe_ratio"))
+        p_calmar = _resolve_calmar(p_ann, p_mdd, p_bt.get("calmar_ratio"))
+        c2_sub1 = (
+            f"最大回撤 <b>{_esc(_fmt_drawdown_pct(p_mdd))}</b> · 夏普 <b>{_esc(_fmt_num(p_sharpe, 2, signed=True))}</b>"
+        )
+        c2_sub2_parts: list[str] = []
+        if p_bench_ann is not None:
+            c2_sub2_parts.append(f"基准年化 {_fmt_pct_span(p_bench_ann)}")
+        if p_calmar is not None:
+            c2_sub2_parts.append(f"卡玛 {_esc(_fmt_num(p_calmar, 2, signed=True))}")
+        c2_sub2 = " · ".join(c2_sub2_parts) or f"{_esc(p_bt.get('start_date') or '')} 至 {_esc(p_bt.get('end_date') or '')}"
+
+        if oos_1x is not None:
+            o_tot = _opt_float(oos_1x.get("total_return_pct"))
+            o_ann = _opt_float(oos_1x.get("annualized_return_pct"))
+            o_bench_tot = _opt_float(oos_1x.get("benchmark_total_return_pct"))
+            o_end_wan = _calc_end_wan(init_wan, o_tot)
+            c3_val = _fmt_pct_span(o_tot)
+            c3_sub1_parts: list[str] = []
+            if o_end_wan is not None:
+                c3_sub1_parts.append(f"<b>{_esc(init_wan_s)} → {_esc(_fmt_wan(o_end_wan))}</b>")
+            if o_ann is not None:
+                c3_sub1_parts.append(f"样本外年化 {_fmt_pct_span(o_ann)}")
+            c3_sub1 = " · ".join(c3_sub1_parts) or "—"
+            c3_sub2_parts: list[str] = []
+            if o_bench_tot is not None:
+                c3_sub2_parts.append(f"同期基准 {_fmt_pct_span(o_bench_tot)}")
+            if oos_2x and _is_finite(oos_2x.get("total_return_pct")):
+                c3_sub2_parts.append(f"2x 累计 {_fmt_pct_span(oos_2x.get('total_return_pct'))}")
+            c3_sub2 = " · ".join(c3_sub2_parts) or f"{_esc(oos_1x.get('start_date') or '')} 至 {_esc(oos_1x.get('end_date') or '')}"
+            c3_label = f"样本外累计收益（样本外 1x · {oos_1x.get('start_date') or ''} 至 {oos_1x.get('end_date') or ''}）"
+        else:
+            c3_val = '<span class="muted">—</span>'
+            c3_sub1 = "未采集样本外窗口回测"
+            c3_sub2 = ""
+            c3_label = "近 3 年样本外累计收益（样本外 1x）"
+
+        c4_badge = f'<span class="pc-sub-badge">2x {_fmt_pct_span(ex2_val)}</span>' if ex2_val is not None else ""
+        c4_ir_parts = [f"超额信息比率 {_esc(_fmt_num(ir1_val, 3, signed=True))}"]
+        if ir2_val is not None:
+            c4_ir_parts.append(f"2x 超额信息比率 {_esc(_fmt_num(ir2_val, 3, signed=True))}")
+        o_mdd = _opt_float(oos_1x.get("max_drawdown_pct")) if oos_1x else None
+        o_ex_mdd = _opt_float(oos_1x.get("excess_max_drawdown_pct")) if oos_1x else None
+        c4_sub2 = f"最大回撤 <b>{_esc(_fmt_drawdown_pct(o_mdd))}</b> · 超额回撤 <b>{_esc(_fmt_drawdown_pct(o_ex_mdd))}</b>"
+
+        kpis_html = (
+            '<div class="profit-grid" id="sec-profit-overview">'
+            '<div class="profit-card accent">'
+            f'<div class="pc-k">{_esc(p_label_prefix)}累计收益（1x 正常滑点）</div>'
+            f'<div class="pc-v">{_fmt_pct_span(p_tot)}</div>'
+            f'<div class="pc-sub">{" · ".join(c1_sub1_parts) if c1_sub1_parts else "—"}</div>'
+            f'<div class="pc-sub2">{c1_sub2}</div>'
+            '</div>'
+            '<div class="profit-card gold-top">'
+            f'<div class="pc-k">{_esc(p_label_prefix)}年化收益 &amp; 最大回撤</div>'
+            f'<div class="pc-v">{_fmt_pct_span(p_ann)}</div>'
+            f'<div class="pc-sub">{c2_sub1}</div>'
+            f'<div class="pc-sub2">{c2_sub2}</div>'
+            '</div>'
+            '<div class="profit-card blue-top">'
+            f'<div class="pc-k">{_esc(c3_label)}</div>'
+            f'<div class="pc-v">{c3_val}</div>'
+            f'<div class="pc-sub">{c3_sub1}</div>'
+            f'<div class="pc-sub2">{c3_sub2}</div>'
+            '</div>'
+            '<div class="profit-card gold-top">'
+            f'<div class="pc-k">样本外超额与风控（1x {bps1_s}{_term("bp")} / 2x {bps2_s}{_term("bp")}）</div>'
+            f'<div class="pc-v">{_esc(ex1_kind)} {_fmt_pct_span(ex1_val)} {c4_badge}</div>'
+            f'<div class="pc-sub">{" · ".join(c4_ir_parts)}</div>'
+            f'<div class="pc-sub2">{c4_sub2}</div>'
+            '</div>'
+            '</div>'
+            '<div class="stats-ribbon" aria-label="统计与纪律速览">'
+            f'<div class="sr-item"><div class="sr-k">样本外 {_term("RankIC")}（{_esc(h_cn)}）</div>'
+            f'<div class="sr-v">{_esc(_fmt_num(te_ic, 4, signed=True))}</div>'
+            f'<div class="sr-sub">{_esc(entry_cn)}</div></div>'
+            f'<div class="sr-item"><div class="sr-k">样本外 {_term("ICIR")}</div>'
+            f'<div class="sr-v">{_esc(_fmt_num(te_icir, 3, signed=True))}</div>'
+            f'<div class="sr-sub">同向胜率 {_esc(_fmt_ratio_pct(te_win))}</div></div>'
+            f'<div class="sr-item"><div class="sr-k">校正显著性（第 {view.n_trials} 次试错）</div>'
+            f'<div class="sr-v">{_esc(t_main)} {t_sub}</div>'
+            f'<div class="sr-sub">校正 p 值 {_esc(_fmt_p_value(view.adjusted_p_value))}</div></div>'
+            f'<div class="sr-item"><div class="sr-k">五分组同向单调性</div>'
+            f'<div class="sr-v">{_esc(_fmt_num(mono5, 3, signed=True))}</div>'
+            f'<div class="sr-sub">{_esc(_fmt_dir(view.direction, short=True))}</div></div>'
+            f'<div class="sr-item"><div class="sr-k">单 / 双边年化换手</div>'
+            f'<div class="sr-v">{_esc(_fmt_num(oos_1x.get("annualized_turnover_pct") if oos_1x else None, 1, suffix="%"))} / '
+            f'{_esc(_fmt_num(oos_1x.get("bilateral_annualized_turnover_pct") if oos_1x else None, 1, suffix="%"))}</div>'
+            f'<div class="sr-sub">样本外 1 倍滑点</div></div>'
+            f'<div class="sr-item"><div class="sr-k">{_esc(corr_pool_lbl)}</div>'
+            f'<div class="sr-v">{_esc(corr_val_s)}</div>'
+            f'<div class="sr-sub">{_esc(corr_target_s)}</div></div>'
+            '</div>'
+        )
+    else:
+        # 未执行扣费回测时优雅回退：提示未跑回测，将 4 张统计预测卡顶上
+        kpis_html = (
+            '<div class="notice-bar"><strong>未执行扣费组合回测</strong>：本次研究未运行扣费撮合回测，以下置顶展示样本外统计预测核心指标，不编造或填零组合收益。</div>'
+            '<div class="profit-grid" id="sec-profit-overview">'
+            '<div class="profit-card gold-top">'
+            f'<div class="pc-k">样本外 {_term("RankIC")}（排序相关）</div>'
+            f'<div class="pc-v">{_esc(_fmt_num(te_ic, 4, signed=True))}</div>'
+            f'<div class="pc-sub">持有 {_esc(h_cn)} · {_esc(entry_cn)}</div></div>'
+            '<div class="profit-card blue-top">'
+            f'<div class="pc-k">样本外 {_term("ICIR")}（预测稳定度）</div>'
+            f'<div class="pc-v">{_esc(_fmt_num(te_icir, 3, signed=True))}</div>'
+            f'<div class="pc-sub">同向胜率 {_esc(_fmt_ratio_pct(te_win))}</div></div>'
+            '<div class="profit-card">'
+            f'<div class="pc-k">自相关校正显著性 · 第 {view.n_trials} 次试错</div>'
+            f'<div class="pc-v">{_esc(t_main)}</div>'
+            f'<div class="pc-sub">{t_sub} · 校正 p 值 {_esc(_fmt_p_value(view.adjusted_p_value))}</div></div>'
+            '<div class="profit-card">'
+            '<div class="pc-k">样本外五分组同向单调性</div>'
+            f'<div class="pc-v">{_esc(_fmt_num(mono5, 3, signed=True))}</div>'
+            f'<div class="pc-sub">{_esc(_fmt_dir(view.direction, short=True))}</div></div>'
+            '</div>'
+            '<div class="stats-ribbon" aria-label="统计与纪律速览">'
+            f'<div class="sr-item"><div class="sr-k">{_esc(corr_pool_lbl)}</div>'
+            f'<div class="sr-v">{_esc(corr_val_s)}</div>'
+            f'<div class="sr-sub">{_esc(corr_target_s)}</div></div>'
+            f'<div class="sr-item"><div class="sr-k">样本外有效覆盖率</div>'
+            f'<div class="sr-v">{_esc(_fmt_ratio_pct(view.clean_coverage_by_split.get("test") or view.raw_coverage_by_split.get("test")))}</div>'
+            '<div class="sr-sub">经标准初池清洗口径</div></div>'
+            '</div>'
+        )
+
+    # 默认展开的决策主视图（2 节：5 秒看完核心收益、曲线、逐年盈亏与定性结论）
+    primary_sections = (
+        ("sec-6", "1", "实战收益曲线与逐年盈亏", _render_sec6_core_profit_and_curves(view)),
+        ("sec-verdict-summary", "2", "最终定性、核心硬伤与关键结论", _render_verdict_summary_section(view)),
     )
 
-    chapters = (
-        ("sec-1", "1", "因子定义、初池口径与防泄漏审计", _render_sec1_definition_and_pit(view)),
-        ("sec-2", "2", "数据覆盖率与截面预处理诊断（去极值与行业市值中性化）", _render_sec2_quality_and_preprocess(view)),
-        ("sec-3", "3", "样本内外预测力、衰减剖面与累计 RankIC 图表", _render_sec3_ic_and_decay(view)),
-        ("sec-4", "4", "分年度 RankIC / ICIR 稳定性拆解", _render_sec4_yearly_ic(view)),
-        ("sec-5", "5", "五分组 / 十分组单调性与分组净值图表", _render_sec5_quantiles_and_nav(view)),
-        ("sec-6", "6", "纯多头扣费实战回测、换手率与摩擦压测", _render_sec6_backtest_and_turnover(view)),
-        ("sec-7", "7", "参数邻域对比与相关性排重", _render_sec7_neighborhood_and_corr(view)),
-        ("sec-8", "8", "闸门核验清单、最终定性与局限性", _render_sec8_verdict_and_limitations(view)),
+    # 默认折叠的研究过程与审计证据抽屉（零数据丢失，全部原图表与表格完整保留）
+    audit_drawers = (
+        ("sec-1", "审计 1：因子定义、初池口径与防泄漏审计", "PIT 口径", _render_sec1_definition_and_pit(view)),
+        ("sec-2", "审计 2：数据覆盖率与截面预处理诊断（去极值与行业市值中性化）", "质量诊断", _render_sec2_quality_and_preprocess(view)),
+        ("sec-3", "审计 3：样本内外预测力、衰减剖面与累计 RankIC 图表", "IC 衰减", _render_sec3_ic_and_decay(view)),
+        ("sec-4", "审计 4：分年度 RankIC / ICIR 稳定性拆解", "分年 IC", _render_sec4_yearly_ic(view)),
+        ("sec-5", "审计 5：五分组 / 十分组单调性与分组净值图表", "分层检验", _render_sec5_quantiles_and_nav(view)),
+        ("sec-6-audit", "审计 6：纯信号换手、风控拒单原因与随机选股对照基线", "撮合与基线", _render_sec6_audit_execution(view)),
+        ("sec-7", "审计 7：参数邻域对比与相关性排重", "防过拟合", _render_sec7_neighborhood_and_corr(view)),
+        ("sec-8", "审计 8：完整闸门核验清单与验证边界", "门禁全表", _render_sec8_verdict_and_limitations(view)),
     )
 
-    jump_links = "".join(
-        f'<a href="#{cid}">{num}. {_esc(ctitle)}</a>' for cid, num, ctitle, _ in chapters
-    ) + '<a href="#sec-glossary">指标口径速查</a><a href="#sec-appendix">原始档案附录</a>'
+    jump_links = (
+        "".join(f'<a class="primary-jump" href="#{cid}">{num}. {_esc(ctitle)}</a>' for cid, num, ctitle, _ in primary_sections)
+        + "".join(f'<a href="#{cid}">{_esc(tag)}</a>' for cid, _, tag, _ in audit_drawers)
+        + '<a href="#sec-glossary">指标口径速查</a><a href="#sec-appendix">原始档案附录</a>'
+    )
 
-    sections_html = "".join(
+    primary_html = "".join(
         f'<section id="{cid}"><h2><span class="num">{num}</span>{_esc(ctitle)}</h2>{body}</section>'
-        for cid, num, ctitle, body in chapters
+        for cid, num, ctitle, body in primary_sections
+    )
+    drawers_html = "".join(
+        f'<details class="audit-drawer" id="{cid}">'
+        f'<summary>{_esc(ctitle)}<span class="drawer-tag">{_esc(tag)} · 点击展开</span></summary>'
+        f'<div class="drawer-body">{body}</div></details>'
+        for cid, ctitle, tag, body in audit_drawers
     )
 
     # 附录隐藏过长的点位数组（仅保留核心结构与点位计数），避免折叠区把 HTML 撑大 2 倍
@@ -2944,7 +3291,11 @@ def render_factor_report_html(view: FactorReportView) -> str:
         appendix_slim["backtests"] = bt_slim
 
     appendix_json = json.dumps(appendix_slim, ensure_ascii=False, indent=2)
-    glossary_html = _render_glossary_details()
+    glossary_html = _render_glossary_details().replace(
+        '<details class="archive" id="sec-glossary">',
+        '<details class="archive audit-drawer" id="sec-glossary">',
+        1,
+    )
     appendix_html = (
         '<details class="archive" id="sec-appendix">'
         f'<summary>完整原始研究档案与参数附录（默认折叠 · 已脱敏 · 档案号 {_esc(view.report_id)} · 点击展开）</summary>'
@@ -2986,8 +3337,13 @@ def render_factor_report_html(view: FactorReportView) -> str:
         f'{flaws_html}\n'
         "</header>\n"
         f"{kpis_html}\n"
-        f'<nav class="jump-links" aria-label="章节导航">{jump_links}</nav>\n'
-        f"{sections_html}\n"
+        '<div class="jump-bar">'
+        f'<nav class="jump-links" aria-label="章节导航">{jump_links}</nav>'
+        '<button type="button" class="btn-toggle-audit" id="btn-toggle-all-audit" data-expanded="false">展开全部审计细节</button>'
+        '</div>\n'
+        f"{primary_html}\n"
+        '<div class="audit-group-title">研究过程与审计证据（默认折叠 · 零数据删减 · 点击单项或右上角按钮展开）</div>\n'
+        f"{drawers_html}\n"
         f"{glossary_html}\n"
         f"{appendix_html}\n"
         "<footer>"
@@ -3308,6 +3664,10 @@ def build_factor_index_view(
             oos_1x_ex_mdd = _opt_float(latest.get("oos_1x_excess_mdd_pct"))
             oos_1x_ex_calmar = _resolve_calmar(oos_1x_ex, oos_1x_ex_mdd, latest.get("oos_1x_excess_calmar"))
             oos_1x_uw = _opt_int(latest.get("oos_1x_underwater_days"))
+            oos_1x_ann_ret = _opt_float(latest.get("oos_1x_ann_ret_pct"))
+            oos_1x_tot_ret = _opt_float(latest.get("oos_1x_total_ret_pct"))
+            full_1x_ann_ret = _opt_float(latest.get("full_1x_ann_ret_pct"))
+            full_1x_tot_ret = _opt_float(latest.get("full_1x_total_ret_pct"))
             report_filename = (
                 _match_study_report_filename(latest_sid, exact_map, all_html_names)
                 if latest_sid
@@ -3337,6 +3697,10 @@ def build_factor_index_view(
             oos_1x_ex_mdd = None
             oos_1x_ex_calmar = None
             oos_1x_uw = None
+            oos_1x_ann_ret = None
+            oos_1x_tot_ret = None
+            full_1x_ann_ret = None
+            full_1x_tot_ret = None
             report_filename = None
 
         verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
@@ -3378,6 +3742,10 @@ def build_factor_index_view(
                 oos_1x_excess_mdd_pct=oos_1x_ex_mdd,
                 oos_1x_excess_calmar=oos_1x_ex_calmar,
                 oos_1x_underwater_days=oos_1x_uw,
+                oos_1x_ann_ret_pct=oos_1x_ann_ret,
+                oos_1x_total_ret_pct=oos_1x_tot_ret,
+                full_1x_ann_ret_pct=full_1x_ann_ret,
+                full_1x_total_ret_pct=full_1x_tot_ret,
             )
         )
 
@@ -3605,6 +3973,25 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         verdict_cell = (
             f'<td><span class="badge {v_cls}" title="{_esc(row.verdict_label)}">{_esc(v_short)}</span></td>'
         )
+        ann_sub_parts: list[str] = []
+        if row.full_1x_ann_ret_pct is not None:
+            ann_sub_parts.append(f"全周期 {row.full_1x_ann_ret_pct:+.2f}%")
+        if row.full_1x_total_ret_pct is not None:
+            ann_sub_parts.append(f"累计 {row.full_1x_total_ret_pct:+.1f}%")
+        elif row.oos_1x_total_ret_pct is not None:
+            ann_sub_parts.append(f"OOS累计 {row.oos_1x_total_ret_pct:+.1f}%")
+        ann_tip_parts: list[str] = []
+        if row.oos_1x_ann_ret_pct is not None:
+            ann_tip_parts.append(f"OOS 1x 年化 {row.oos_1x_ann_ret_pct:+.2f}%")
+        if row.oos_1x_total_ret_pct is not None:
+            ann_tip_parts.append(f"OOS 1x 累计 {row.oos_1x_total_ret_pct:+.2f}%")
+        if row.full_1x_ann_ret_pct is not None:
+            ann_tip_parts.append(f"全周期 1x 年化 {row.full_1x_ann_ret_pct:+.2f}%")
+        if row.full_1x_total_ret_pct is not None:
+            ann_tip_parts.append(f"全周期 1x 累计 {row.full_1x_total_ret_pct:+.2f}%")
+        ann_sub_html = f'<div class="sub-note">{_esc(" · ".join(ann_sub_parts))}</div>' if ann_sub_parts else ""
+        ann_title_attr = f' title="{_esc(" ｜ ".join(ann_tip_parts))}"' if ann_tip_parts else ""
+        ann_ret_cell = f'<td class="num"{ann_title_attr}><b>{_fmt_pct_span(row.oos_1x_ann_ret_pct, 2)}</b>{ann_sub_html}</td>'
         if row.direction is not None:
             dir_sub = "高值做多" if row.direction >= 0 else "低值做多"
             dir_cell = f'<td class="num"><b>{row.direction:+d}</b><div class="sub-note">{dir_sub}</div></td>'
@@ -3683,6 +4070,7 @@ def render_factor_index_html(view: FactorIndexView) -> str:
             )
             if part
         )
+        sort_oos_ann_ret = f"{row.oos_1x_ann_ret_pct:.8f}" if row.oos_1x_ann_ret_pct is not None else ""
         sort_abs_ic = f"{abs(row.test_rank_ic):.8f}" if row.test_rank_ic is not None else ""
         sort_abs_t = f"{abs(row.test_t_nw):.8f}" if row.test_t_nw is not None else ""
         sort_oos_ex = f"{row.oos_1x_excess_ann_pct:.8f}" if row.oos_1x_excess_ann_pct is not None else ""
@@ -3701,6 +4089,7 @@ def render_factor_index_html(view: FactorIndexView) -> str:
             f'data-tested="{"tested" if row.tested else "untested"}" '
             f'data-sort-factor_id="{_esc(row.factor_id)}" '
             f'data-sort-verdict_rank="{v_rank}" '
+            f'data-sort-oos_ann_ret="{sort_oos_ann_ret}" '
             f'data-sort-abs_ic="{sort_abs_ic}" '
             f'data-sort-abs_t_nw="{sort_abs_t}" '
             f'data-sort-oos_excess="{sort_oos_ex}" '
@@ -3712,14 +4101,14 @@ def render_factor_index_html(view: FactorIndexView) -> str:
             f'data-sort-oos_turnover="{sort_oos_to}" '
             f'data-sort-tested_at="{_esc(row.latest_created_at)}" '
             f'data-sort-study_count="{row.study_count}">'
-            f'{factor_cell}{source_cell}{verdict_cell}{dir_cell}{ic_cell}{t_cell}{ex1_cell}{ex2_cell}'
+            f'{factor_cell}{source_cell}{verdict_cell}{ann_ret_cell}{dir_cell}{ic_cell}{t_cell}{ex1_cell}{ex2_cell}'
             f'{sharpe_cell}{mdd_cell}{ex_mdd_cell}{ex_calmar_cell}{to_cell}{time_cell}{rep_cell}'
             "</tr>"
         )
 
     tr_list.append(
         '<tr id="index-empty-row" hidden>'
-        '<td colspan="15"><div class="empty">当前筛选条件下无匹配因子，可点击“清空筛选”恢复全部列表。</div></td>'
+        '<td colspan="16"><div class="empty">当前筛选条件下无匹配因子，可点击“清空筛选”恢复全部列表。</div></td>'
         "</tr>"
     )
 
@@ -3766,7 +4155,7 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         f"{summary_cards_html}\n"
         '<section id="sec-factor-index">\n'
         '  <h2><span class="num">1</span>全部因子研究状态与复盘报告总表</h2>\n'
-        '  <p class="lead">按因子聚合展示最新一次七步单因子研究的核心样本外（测试集）指标与定性评级；'
+        '  <p class="lead">按因子聚合展示最新一次七步单因子研究的核心收益、样本外（测试集）指标与定性评级；'
         '已注册但尚未回测的因子明确标注为“未测试”，已从注册表移除的历史研究保留标注为“已归档/未注册”。点击表头可按指标排序。</p>\n'
         '  <div class="toolbar">\n'
         '    <label class="filter-lbl" for="index-search">检索</label>\n'
@@ -3800,6 +4189,7 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         '        <th class="sortable" tabindex="0" aria-sort="none" data-sort-key="factor_id" data-sort-type="str" data-default-dir="asc">因子 <span class="sort-ind">↕</span></th>\n'
         '        <th>来源</th>\n'
         '        <th class="sortable" tabindex="0" aria-sort="none" data-sort-key="verdict_rank" data-sort-type="num" data-default-dir="asc">定性评级 <span class="sort-ind">↕</span></th>\n'
+        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="oos_ann_ret" data-sort-type="num" data-default-dir="desc" title="点击按 OOS 1 倍滑点实际年化收益排序（副行展示全周期年化与累计收益）">OOS 1x 年化收益 <span class="sort-ind">↕</span></th>\n'
         '        <th class="num">方向</th>\n'
         f'        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="abs_ic" data-sort-type="num" data-default-dir="desc" title="点击按样本外 |RankIC| 排序">样本外 {_term("RankIC")}（20日） <span class="sort-ind">↕</span></th>\n'
         '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="abs_t_nw" data-sort-type="num" data-default-dir="desc" title="点击按样本外校正 |t| 排序">样本外校正 t 值 <span class="sort-ind">↕</span></th>\n'

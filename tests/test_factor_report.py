@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ast
+from contextlib import closing
 from datetime import date, datetime
 from html.parser import HTMLParser
 import json
 from pathlib import Path
+import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1597,13 +1600,13 @@ class TestFactorReportReadabilityUpgrade(unittest.TestCase):
 
             # 模拟历史旧表结构（移除 oos_2x_ir 列，验证无损 ALTER TABLE 迁移 + 只读回读 JSON 补全）
             db_path = root / "data" / "research" / "experiments.sqlite"
-            with sqlite3.connect(db_path) as conn:
-                conn.execute("ALTER TABLE factor_studies DROP COLUMN oos_2x_ir")
-                conn.commit()
+            with closing(sqlite3.connect(db_path)) as conn:
+                with conn:
+                    conn.execute("ALTER TABLE factor_studies DROP COLUMN oos_2x_ir")
             rows = list_factor_studies(settings)
             self.assertEqual(len(rows), 1)
             self.assertAlmostEqual(float(rows[0]["oos_2x_ir"]), 0.496, places=4)
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(factor_studies)").fetchall()}
             self.assertIn("oos_2x_ir", cols)
 
@@ -1782,8 +1785,6 @@ class TestFactorAttributionMigrationAndHeatmap(unittest.TestCase):
             self.assertEqual(find_leaks(idx_html, ctx), [])
 
     def test_legacy_sqlite_6col_migration_json_backfill_and_zero_recompute_reexport(self) -> None:
-        import sqlite3
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "priv_legacy_6col_ws"
             init_workspace(root)
@@ -1801,9 +1802,30 @@ class TestFactorAttributionMigrationAndHeatmap(unittest.TestCase):
                 oos_2x_excess=7.2,
             )
             legacy_payload["backtests"][0]["excess_max_drawdown_pct"] = 8.0
+            legacy_payload["backtests"][0]["total_return_pct"] = 22.0
+            legacy_payload["backtests"].append(
+                {
+                    "window_name": "full",
+                    "start_date": "2014-01-02",
+                    "end_date": "2025-10-31",
+                    "slippage_mult": 1.0,
+                    "slippage_bps": 10.0,
+                    "total_return_pct": 312.5,
+                    "annualized_return_pct": 13.4,
+                    "benchmark_total_return_pct": 18.2,
+                    "benchmark_annualized_return_pct": 1.5,
+                    "excess_annualized_return_pct": 11.1,
+                    "excess_total_return_pct": 250.0,
+                    "information_ratio": 0.85,
+                    "sharpe_ratio": 0.78,
+                    "max_drawdown_pct": 36.5,
+                    "excess_max_drawdown_pct": 14.2,
+                    "annualized_turnover_pct": 180.0,
+                }
+            )
             save_factor_study_record(settings, legacy_payload)
 
-            # 模拟历史旧表：移除 6 个新增风险列，验证自动 ALTER TABLE 无损迁移 + 只读回读 JSON 补全
+            # 模拟历史旧表：移除 10 个新增风险与绝对收益列，验证自动 ALTER TABLE 无损迁移 + 只读回读 JSON 补全
             db_path = root / "data" / "research" / "experiments.sqlite"
             risk_cols = (
                 "oos_1x_sharpe",
@@ -1812,28 +1834,36 @@ class TestFactorAttributionMigrationAndHeatmap(unittest.TestCase):
                 "oos_1x_excess_mdd_pct",
                 "oos_1x_excess_calmar",
                 "oos_1x_underwater_days",
+                "oos_1x_ann_ret_pct",
+                "oos_1x_total_ret_pct",
+                "full_1x_ann_ret_pct",
+                "full_1x_total_ret_pct",
             )
-            with sqlite3.connect(db_path) as conn:
-                for col in risk_cols:
-                    conn.execute(f"ALTER TABLE factor_studies DROP COLUMN {col}")
-                conn.commit()
+            with closing(sqlite3.connect(db_path)) as conn:
+                with conn:
+                    for col in risk_cols:
+                        conn.execute(f"ALTER TABLE factor_studies DROP COLUMN {col}")
 
             rows = list_factor_studies(settings)
             self.assertEqual(len(rows), 1)
             r0 = rows[0]
             # SQLite 列已自动补齐
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(factor_studies)").fetchall()}
             for col in risk_cols:
                 self.assertIn(col, cols)
 
-            # 从旧 JSON 只读回填夏普、回撤、超额回撤，以及回退比值算出的卡玛/超额卡玛
+            # 从旧 JSON 只读回填夏普、回撤、超额回撤、卡玛/超额卡玛与 4 个绝对收益列
             self.assertAlmostEqual(float(r0["oos_1x_sharpe"]), 1.05, places=4)
             self.assertAlmostEqual(float(r0["oos_1x_mdd_pct"]), 12.0, places=4)
             self.assertAlmostEqual(float(r0["oos_1x_excess_mdd_pct"]), 8.0, places=4)
             self.assertAlmostEqual(float(r0["oos_1x_calmar"]), round(14.0 / 12.0, 4), places=4)
             self.assertAlmostEqual(float(r0["oos_1x_excess_calmar"]), round(9.6 / 8.0, 4), places=4)
             self.assertIsNone(r0["oos_1x_underwater_days"])
+            self.assertAlmostEqual(float(r0["oos_1x_ann_ret_pct"]), 14.0, places=4)
+            self.assertAlmostEqual(float(r0["oos_1x_total_ret_pct"]), 22.0, places=4)
+            self.assertAlmostEqual(float(r0["full_1x_ann_ret_pct"]), 13.4, places=4)
+            self.assertAlmostEqual(float(r0["full_1x_total_ret_pct"]), 312.5, places=4)
 
             # 零重算 CLI 重导旧档案 + 重刷总索引
             rc = cli_main(
@@ -1852,15 +1882,158 @@ class TestFactorAttributionMigrationAndHeatmap(unittest.TestCase):
             rep_dir = root / "data" / "research" / "reports"
             rep_html = (rep_dir / "study_20251101_093000_000001.html").read_text(encoding="utf-8")
             idx_html = (rep_dir / "index.html").read_text(encoding="utf-8")
-            # 旧档案无月度明细时优雅提示，不报错
+            # 旧档案无月度明细时优雅提示，不报错；旧档案未记录初始资金时按默认 100 万折算并注明
             self.assertIn("未采集逐月超额明细", rep_html)
-            # 总索引页已补显旧档案回填的夏普、回撤、超额回撤与超额卡玛
+            self.assertIn("按 100万 本金折算", rep_html)
+            self.assertIn("100万 → 412万", rep_html)
+            # 总索引页已补显旧档案回填的绝对收益与风险指标
+            self.assertIn("+14.00%", idx_html)
+            self.assertIn("全周期 +13.40%", idx_html)
+            self.assertIn("累计 +312.5%", idx_html)
             self.assertIn("+1.05", idx_html)
             self.assertIn("12.00%", idx_html)
             self.assertIn("8.00%", idx_html)
             self.assertIn("+1.20", idx_html)
 
+    def test_profit_overview_layout_audit_drawers_no_backtest_fallback_and_handle_close(self) -> None:
+        import research.store as store_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_ux_layout_ws"
+            init_workspace(root)
+            settings = load_settings(root)
+
+            # 1) 验证 research/store.py 所有数据库读写均确定性关闭 sqlite3 连接（防 Windows WinError 32）
+            orig_connect = store_mod.sqlite3.connect
+            tracked: list[tuple[sqlite3.Connection, list[bool]]] = []
+
+            class _TrackedConn:
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+                    self._closed = [False]
+                    tracked.append((inner, self._closed))
+
+                def close(self) -> None:
+                    self._closed[0] = True
+                    self._inner.close()
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._inner.__exit__(exc_type, exc, tb)
+
+                def __getattr__(self, name: str):
+                    return getattr(self._inner, name)
+
+                def __setattr__(self, name: str, value) -> None:
+                    if name in ("_inner", "_closed"):
+                        object.__setattr__(self, name, value)
+                    else:
+                        setattr(self._inner, name, value)
+
+            def _wrapped_connect(*args, **kwargs):
+                return _TrackedConn(orig_connect(*args, **kwargs))
+
+            payload = TestFactorIndexPage._make_study_payload(
+                "study_20261207_190000_000001",
+                "turnover_mean_20d",
+                "20日平均换手率",
+                verdict="pass",
+                direction=-1,
+                oos_1x_excess=14.02,
+                oos_1x_ir=0.907,
+                oos_2x_excess=11.56,
+            )
+            payload["backtest_spec"] = {"initial_cash_yuan": 10_000_000.0, "top_n": 50}
+            payload["backtests"][0]["total_return_pct"] = 51.03
+            payload["backtests"][0]["annualized_return_pct"] = 15.93
+            payload["backtests"].append(
+                {
+                    "window_name": "full",
+                    "start_date": "2015-01-05",
+                    "end_date": "2026-11-27",
+                    "slippage_mult": 1.0,
+                    "slippage_bps": 10.0,
+                    "total_return_pct": 547.64,
+                    "annualized_return_pct": 17.68,
+                    "benchmark_total_return_pct": 10.50,
+                    "benchmark_annualized_return_pct": 0.87,
+                    "excess_annualized_return_pct": 16.6,
+                    "excess_total_return_pct": 486.1,
+                    "information_ratio": 0.92,
+                    "sharpe_ratio": 0.67,
+                    "max_drawdown_pct": 46.10,
+                    "excess_max_drawdown_pct": 19.23,
+                    "annualized_turnover_pct": 160.0,
+                    "yearly_breakdown": [
+                        {"year": "2024", "days": 240, "strat_ret_pct": 22.5, "bench_ret_pct": 5.2, "excess_pct": 17.3, "ir": 1.1, "excess_mdd_pct": 6.4},
+                        {"year": "2025", "days": 242, "strat_ret_pct": 18.4, "bench_ret_pct": 3.1, "excess_pct": 15.3, "ir": 0.95, "excess_mdd_pct": 5.8},
+                    ],
+                }
+            )
+            with mock.patch.object(store_mod.sqlite3, "connect", side_effect=_wrapped_connect):
+                save_factor_study_record(settings, payload)
+                listed = list_factor_studies(settings)
+                self.assertEqual(len(listed), 1)
+                loaded = load_factor_study(settings, payload["study_id"])
+                self.assertIsNotNone(loaded)
+            self.assertGreaterEqual(len(tracked), 3)
+            self.assertTrue(all(flag[0] for _, flag in tracked), "存在未关闭的 sqlite3 连接句柄")
+
+            # 2) 验证首屏 4 张“赚钱账本”主卡片 + 统计速览条 + 默认展开决策页 + 默认折叠审计抽屉 + 逐年表前 4 列顺序
+            exported = export_factor_report(settings, payload, overwrite=True)
+            html = exported.html_path.read_text(encoding="utf-8")
+            self.assertIn('id="sec-profit-overview"', html)
+            self.assertIn("1,000万 → 6,476万", html)
+            self.assertNotIn("按 100万 本金折算", html)
+            self.assertIn('class="stats-ribbon"', html)
+            self.assertIn('id="btn-toggle-all-audit"', html)
+            self.assertIn("展开全部审计细节", html)
+            self.assertIn("仅看收益与结论", html)
+
+            # 决策主屏（第 1 节实战收益 + 第 2 节定性结论）必须早于折叠审计抽屉出现，且审计抽屉默认折叠（无 open 属性）
+            pos_sec6 = html.index('<section id="sec-6">')
+            pos_verdict = html.index('<section id="sec-verdict-summary">')
+            pos_drawer1 = html.index('<details class="audit-drawer" id="sec-1">')
+            pos_drawer8 = html.index('<details class="audit-drawer" id="sec-8">')
+            self.assertLess(pos_sec6, pos_verdict)
+            self.assertLess(pos_verdict, pos_drawer1)
+            self.assertLess(pos_drawer1, pos_drawer8)
+            for did in ("sec-1", "sec-2", "sec-3", "sec-4", "sec-5", "sec-6-audit", "sec-7", "sec-8"):
+                self.assertIn(f'<details class="audit-drawer" id="{did}">', html)
+                self.assertNotIn(f'<details class="audit-drawer" id="{did}" open', html)
+
+            # 逐年表前 4 列严格为：年份 | 策略收益 | 基准收益 | 超额收益
+            self.assertIn(
+                '<tr><th class="num">年份</th><th class="num">策略收益</th><th class="num">基准收益</th><th class="num">超额收益</th>',
+                html,
+            )
+
+            # 3) 验证总索引页绝对收益列紧跟“定性评级”且可排序，colspan=16
+            idx_html = (exported.html_path.parent / "index.html").read_text(encoding="utf-8")
+            pos_verdict_th = idx_html.index('data-sort-key="verdict_rank"')
+            pos_ann_th = idx_html.index('data-sort-key="oos_ann_ret"')
+            pos_ic_th = idx_html.index('data-sort-key="abs_ic"')
+            self.assertLess(pos_verdict_th, pos_ann_th)
+            self.assertLess(pos_ann_th, pos_ic_th)
+            self.assertIn('colspan="16"', idx_html)
+            self.assertIn("OOS 1x 年化收益", idx_html)
+
+            # 4) 验证未执行扣费回测（--no-backtest）时优雅回退为统计预测卡，不报错不空白
+            no_bt_payload = dict(payload)
+            no_bt_payload["study_id"] = "study_20261207_190000_000002"
+            no_bt_payload["backtests"] = []
+            no_bt_exp = export_factor_report(settings, no_bt_payload, overwrite=True, refresh_index=False)
+            no_bt_html = no_bt_exp.html_path.read_text(encoding="utf-8")
+            self.assertIn("未执行扣费组合回测", no_bt_html)
+            self.assertIn('id="sec-profit-overview"', no_bt_html)
+            self.assertIn("样本外 ", no_bt_html)
+            self.assertNotIn("1,000万 →", no_bt_html)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

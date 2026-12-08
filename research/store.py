@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import contextmanager
 import importlib.util
 import json
 import math
@@ -19,7 +19,7 @@ import re
 import sqlite3
 import sys
 import time as time_mod
-from typing import Any
+from typing import Any, Iterator
 
 from core.config import SOURCE_ROOT, Settings
 from core.market import SHANGHAI, now_shanghai
@@ -41,6 +41,10 @@ _OOS_RISK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("oos_1x_excess_mdd_pct", "REAL"),
     ("oos_1x_excess_calmar", "REAL"),
     ("oos_1x_underwater_days", "INTEGER"),
+    ("oos_1x_ann_ret_pct", "REAL"),
+    ("oos_1x_total_ret_pct", "REAL"),
+    ("full_1x_ann_ret_pct", "REAL"),
+    ("full_1x_total_ret_pct", "REAL"),
 )
 
 
@@ -67,14 +71,16 @@ def _opt_int(val: Any) -> int | None:
 def _extract_oos_risk_fields(
     oos_1x: dict[str, Any] | None,
     oos_2x: dict[str, Any] | None,
+    full_1x: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """从 OOS 1x/2x 回测摘要字典提取风险收益索引列（兼容旧版 JSON 缺 calmar/excess_calmar 字段）。"""
+    """从 OOS 1x/2x 及 Full 1x 回测摘要字典提取风险与绝对收益索引列（兼容旧版 JSON 缺字段）。"""
     sharpe = _opt_float(oos_1x.get("sharpe_ratio")) if oos_1x else None
     mdd = _opt_float(oos_1x.get("max_drawdown_pct")) if oos_1x else None
     ex_mdd = _opt_float(oos_1x.get("excess_max_drawdown_pct")) if oos_1x else None
     calmar = _opt_float(oos_1x.get("calmar_ratio")) if oos_1x else None
+    ann_ret = _opt_float(oos_1x.get("annualized_return_pct")) if oos_1x else None
+    tot_ret = _opt_float(oos_1x.get("total_return_pct")) if oos_1x else None
     if calmar is None and oos_1x is not None:
-        ann_ret = _opt_float(oos_1x.get("annualized_return_pct"))
         if ann_ret is not None and mdd is not None and mdd > 1e-9:
             calmar = round(ann_ret / mdd, 4)
     ex_calmar = _opt_float(oos_1x.get("excess_calmar_ratio")) if oos_1x else None
@@ -84,6 +90,8 @@ def _extract_oos_risk_fields(
             ex_calmar = round(ex_ann / ex_mdd, 4)
     uw_days = _opt_int(oos_1x.get("max_underwater_days")) if oos_1x else None
     oos_2x_ir = _opt_float(oos_2x.get("information_ratio")) if oos_2x else None
+    full_ann_ret = _opt_float(full_1x.get("annualized_return_pct")) if full_1x else None
+    full_tot_ret = _opt_float(full_1x.get("total_return_pct")) if full_1x else None
     return {
         "oos_1x_sharpe": sharpe,
         "oos_1x_calmar": calmar,
@@ -92,6 +100,10 @@ def _extract_oos_risk_fields(
         "oos_1x_excess_calmar": ex_calmar,
         "oos_1x_underwater_days": uw_days,
         "oos_2x_ir": oos_2x_ir,
+        "oos_1x_ann_ret_pct": ann_ret,
+        "oos_1x_total_ret_pct": tot_ret,
+        "full_1x_ann_ret_pct": full_ann_ret,
+        "full_1x_total_ret_pct": full_tot_ret,
     }
 
 
@@ -233,184 +245,207 @@ def _connect(settings: Settings) -> sqlite3.Connection:
     db_file.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_file), timeout=10)
     conn.row_factory = sqlite3.Row
-    with conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS mining_runs ("
-            "run_id TEXT PRIMARY KEY, "
-            "started_at TEXT NOT NULL, "
-            "finished_at TEXT NOT NULL, "
-            "elapsed_sec REAL NOT NULL, "
-            "forward_horizon INTEGER NOT NULL, "
-            "embargo_days INTEGER NOT NULL, "
-            "train_start TEXT NOT NULL, "
-            "train_end TEXT NOT NULL, "
-            "valid_start TEXT NOT NULL, "
-            "valid_end TEXT NOT NULL, "
-            "test_start TEXT NOT NULL, "
-            "test_end TEXT NOT NULL, "
-            "total_trials INTEGER NOT NULL, "
-            "passed_count INTEGER NOT NULL, "
-            "rejected_count INTEGER NOT NULL, "
-            "error_count INTEGER NOT NULL, "
-            "summary_json TEXT NOT NULL)"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS experiments ("
-            "experiment_id TEXT PRIMARY KEY, "
-            "run_id TEXT, "
-            "factor_id TEXT NOT NULL, "
-            "name TEXT NOT NULL, "
-            "hypothesis TEXT NOT NULL, "
-            "formula_desc TEXT NOT NULL, "
-            "status TEXT NOT NULL, "
-            "passed INTEGER NOT NULL, "
-            "n_trials INTEGER NOT NULL, "
-            "direction INTEGER NOT NULL, "
-            "train_rank_ic REAL, "
-            "valid_rank_ic REAL, "
-            "test_rank_ic REAL, "
-            "test_icir REAL, "
-            "test_t_stat REAL, "
-            "adjusted_p_value REAL, "
-            "test_monotonicity REAL, "
-            "test_coverage REAL, "
-            "max_abs_corr_with_existing REAL, "
-            "oos_net_return_pct REAL, "
-            "oos_excess_return_pct REAL, "
-            "rejection_reasons_json TEXT NOT NULL, "
-            "draft_path TEXT, "
-            "artifact_rel_path TEXT NOT NULL, "
-            "evaluated_at TEXT NOT NULL)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_experiments_factor_id ON experiments (factor_id)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_experiments_run_id ON experiments (run_id)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_experiments_status ON experiments (status)"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS factor_studies ("
-            "study_id TEXT PRIMARY KEY, "
-            "factor_id TEXT NOT NULL, "
-            "factor_name TEXT NOT NULL, "
-            "evaluated_col TEXT NOT NULL, "
-            "direction INTEGER NOT NULL, "
-            "preprocessed INTEGER NOT NULL, "
-            "verdict TEXT NOT NULL, "
-            "passed INTEGER NOT NULL, "
-            "n_trials INTEGER NOT NULL, "
-            "train_start TEXT NOT NULL, "
-            "train_end TEXT NOT NULL, "
-            "valid_start TEXT NOT NULL, "
-            "valid_end TEXT NOT NULL, "
-            "test_start TEXT NOT NULL, "
-            "test_end TEXT NOT NULL, "
-            "test_rank_ic REAL, "
-            "test_icir REAL, "
-            "test_t_nw REAL, "
-            "test_monotonicity_5 REAL, "
-            "oos_1x_excess_ann_pct REAL, "
-            "oos_1x_ir REAL, "
-            "oos_2x_excess_ann_pct REAL, "
-            "oos_2x_ir REAL, "
-            "oos_1x_turnover_pct REAL, "
-            "oos_1x_sharpe REAL, "
-            "oos_1x_calmar REAL, "
-            "oos_1x_mdd_pct REAL, "
-            "oos_1x_excess_mdd_pct REAL, "
-            "oos_1x_excess_calmar REAL, "
-            "oos_1x_underwater_days INTEGER, "
-            "max_abs_corr_with_anchors REAL, "
-            "most_correlated_factor TEXT, "
-            "artifact_rel_path TEXT NOT NULL, "
-            "created_at TEXT NOT NULL, "
-            "elapsed_sec REAL NOT NULL)"
-        )
-        fs_cols = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(factor_studies)").fetchall()
-        }
-        if "oos_2x_ir" not in fs_cols:
-            conn.execute("ALTER TABLE factor_studies ADD COLUMN oos_2x_ir REAL")
-        for col_name, col_type in _OOS_RISK_COLUMNS:
-            if col_name not in fs_cols:
-                conn.execute(f"ALTER TABLE factor_studies ADD COLUMN {col_name} {col_type}")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_factor_studies_factor_id ON factor_studies (factor_id)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_factor_studies_verdict ON factor_studies (verdict)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_factor_studies_created_at ON factor_studies (created_at)"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS multifactor_studies ("
-            "study_id TEXT PRIMARY KEY, "
-            "scheme_id TEXT NOT NULL, "
-            "scheme_name TEXT NOT NULL, "
-            "stage TEXT NOT NULL, "
-            "scoring_method TEXT NOT NULL, "
-            "components_json TEXT NOT NULL, "
-            "top_n INTEGER NOT NULL, "
-            "buffer_size INTEGER NOT NULL, "
-            "rebalance_every_n_days INTEGER NOT NULL, "
-            "max_per_industry INTEGER NOT NULL, "
-            "is_frozen_primary INTEGER NOT NULL, "
-            "verdict TEXT NOT NULL, "
-            "passed INTEGER NOT NULL, "
-            "n_trials INTEGER NOT NULL, "
-            "train_start TEXT NOT NULL, "
-            "train_end TEXT NOT NULL, "
-            "valid_start TEXT NOT NULL, "
-            "valid_end TEXT NOT NULL, "
-            "test_start TEXT NOT NULL, "
-            "test_end TEXT NOT NULL, "
-            "test_rank_ic REAL, "
-            "test_icir REAL, "
-            "test_t_nw REAL, "
-            "test_monotonicity_5 REAL, "
-            "is_2x_excess_ann_pct REAL, "
-            "is_2x_ir REAL, "
-            "oos_1x_excess_ann_pct REAL, "
-            "oos_1x_ir REAL, "
-            "oos_2x_excess_ann_pct REAL, "
-            "oos_2x_ir REAL, "
-            "oos_bilateral_turnover_pct REAL, "
-            "mean_top1_industry_pct REAL, "
-            "oos_1x_sharpe REAL, "
-            "oos_1x_calmar REAL, "
-            "oos_1x_mdd_pct REAL, "
-            "oos_1x_excess_mdd_pct REAL, "
-            "oos_1x_excess_calmar REAL, "
-            "oos_1x_underwater_days INTEGER, "
-            "artifact_rel_path TEXT NOT NULL, "
-            "created_at TEXT NOT NULL, "
-            "elapsed_sec REAL NOT NULL)"
-        )
-        mf_cols = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(multifactor_studies)").fetchall()
-        }
-        for col_name, col_type in _OOS_RISK_COLUMNS:
-            if col_name not in mf_cols:
-                conn.execute(f"ALTER TABLE multifactor_studies ADD COLUMN {col_name} {col_type}")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_scheme_id ON multifactor_studies (scheme_id)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_stage ON multifactor_studies (stage)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_verdict ON multifactor_studies (verdict)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_created_at ON multifactor_studies (created_at)"
-        )
+    try:
+        with conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS mining_runs ("
+                "run_id TEXT PRIMARY KEY, "
+                "started_at TEXT NOT NULL, "
+                "finished_at TEXT NOT NULL, "
+                "elapsed_sec REAL NOT NULL, "
+                "forward_horizon INTEGER NOT NULL, "
+                "embargo_days INTEGER NOT NULL, "
+                "train_start TEXT NOT NULL, "
+                "train_end TEXT NOT NULL, "
+                "valid_start TEXT NOT NULL, "
+                "valid_end TEXT NOT NULL, "
+                "test_start TEXT NOT NULL, "
+                "test_end TEXT NOT NULL, "
+                "total_trials INTEGER NOT NULL, "
+                "passed_count INTEGER NOT NULL, "
+                "rejected_count INTEGER NOT NULL, "
+                "error_count INTEGER NOT NULL, "
+                "summary_json TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS experiments ("
+                "experiment_id TEXT PRIMARY KEY, "
+                "run_id TEXT, "
+                "factor_id TEXT NOT NULL, "
+                "name TEXT NOT NULL, "
+                "hypothesis TEXT NOT NULL, "
+                "formula_desc TEXT NOT NULL, "
+                "status TEXT NOT NULL, "
+                "passed INTEGER NOT NULL, "
+                "n_trials INTEGER NOT NULL, "
+                "direction INTEGER NOT NULL, "
+                "train_rank_ic REAL, "
+                "valid_rank_ic REAL, "
+                "test_rank_ic REAL, "
+                "test_icir REAL, "
+                "test_t_stat REAL, "
+                "adjusted_p_value REAL, "
+                "test_monotonicity REAL, "
+                "test_coverage REAL, "
+                "max_abs_corr_with_existing REAL, "
+                "oos_net_return_pct REAL, "
+                "oos_excess_return_pct REAL, "
+                "rejection_reasons_json TEXT NOT NULL, "
+                "draft_path TEXT, "
+                "artifact_rel_path TEXT NOT NULL, "
+                "evaluated_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_experiments_factor_id ON experiments (factor_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_experiments_run_id ON experiments (run_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_experiments_status ON experiments (status)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS factor_studies ("
+                "study_id TEXT PRIMARY KEY, "
+                "factor_id TEXT NOT NULL, "
+                "factor_name TEXT NOT NULL, "
+                "evaluated_col TEXT NOT NULL, "
+                "direction INTEGER NOT NULL, "
+                "preprocessed INTEGER NOT NULL, "
+                "verdict TEXT NOT NULL, "
+                "passed INTEGER NOT NULL, "
+                "n_trials INTEGER NOT NULL, "
+                "train_start TEXT NOT NULL, "
+                "train_end TEXT NOT NULL, "
+                "valid_start TEXT NOT NULL, "
+                "valid_end TEXT NOT NULL, "
+                "test_start TEXT NOT NULL, "
+                "test_end TEXT NOT NULL, "
+                "test_rank_ic REAL, "
+                "test_icir REAL, "
+                "test_t_nw REAL, "
+                "test_monotonicity_5 REAL, "
+                "oos_1x_excess_ann_pct REAL, "
+                "oos_1x_ir REAL, "
+                "oos_2x_excess_ann_pct REAL, "
+                "oos_2x_ir REAL, "
+                "oos_1x_turnover_pct REAL, "
+                "oos_1x_sharpe REAL, "
+                "oos_1x_calmar REAL, "
+                "oos_1x_mdd_pct REAL, "
+                "oos_1x_excess_mdd_pct REAL, "
+                "oos_1x_excess_calmar REAL, "
+                "oos_1x_underwater_days INTEGER, "
+                "oos_1x_ann_ret_pct REAL, "
+                "oos_1x_total_ret_pct REAL, "
+                "full_1x_ann_ret_pct REAL, "
+                "full_1x_total_ret_pct REAL, "
+                "max_abs_corr_with_anchors REAL, "
+                "most_correlated_factor TEXT, "
+                "artifact_rel_path TEXT NOT NULL, "
+                "created_at TEXT NOT NULL, "
+                "elapsed_sec REAL NOT NULL)"
+            )
+            fs_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(factor_studies)").fetchall()
+            }
+            if "oos_2x_ir" not in fs_cols:
+                conn.execute("ALTER TABLE factor_studies ADD COLUMN oos_2x_ir REAL")
+            for col_name, col_type in _OOS_RISK_COLUMNS:
+                if col_name not in fs_cols:
+                    conn.execute(f"ALTER TABLE factor_studies ADD COLUMN {col_name} {col_type}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_factor_studies_factor_id ON factor_studies (factor_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_factor_studies_verdict ON factor_studies (verdict)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_factor_studies_created_at ON factor_studies (created_at)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS multifactor_studies ("
+                "study_id TEXT PRIMARY KEY, "
+                "scheme_id TEXT NOT NULL, "
+                "scheme_name TEXT NOT NULL, "
+                "stage TEXT NOT NULL, "
+                "scoring_method TEXT NOT NULL, "
+                "components_json TEXT NOT NULL, "
+                "top_n INTEGER NOT NULL, "
+                "buffer_size INTEGER NOT NULL, "
+                "rebalance_every_n_days INTEGER NOT NULL, "
+                "max_per_industry INTEGER NOT NULL, "
+                "is_frozen_primary INTEGER NOT NULL, "
+                "verdict TEXT NOT NULL, "
+                "passed INTEGER NOT NULL, "
+                "n_trials INTEGER NOT NULL, "
+                "train_start TEXT NOT NULL, "
+                "train_end TEXT NOT NULL, "
+                "valid_start TEXT NOT NULL, "
+                "valid_end TEXT NOT NULL, "
+                "test_start TEXT NOT NULL, "
+                "test_end TEXT NOT NULL, "
+                "test_rank_ic REAL, "
+                "test_icir REAL, "
+                "test_t_nw REAL, "
+                "test_monotonicity_5 REAL, "
+                "is_2x_excess_ann_pct REAL, "
+                "is_2x_ir REAL, "
+                "oos_1x_excess_ann_pct REAL, "
+                "oos_1x_ir REAL, "
+                "oos_2x_excess_ann_pct REAL, "
+                "oos_2x_ir REAL, "
+                "oos_bilateral_turnover_pct REAL, "
+                "mean_top1_industry_pct REAL, "
+                "oos_1x_sharpe REAL, "
+                "oos_1x_calmar REAL, "
+                "oos_1x_mdd_pct REAL, "
+                "oos_1x_excess_mdd_pct REAL, "
+                "oos_1x_excess_calmar REAL, "
+                "oos_1x_underwater_days INTEGER, "
+                "oos_1x_ann_ret_pct REAL, "
+                "oos_1x_total_ret_pct REAL, "
+                "full_1x_ann_ret_pct REAL, "
+                "full_1x_total_ret_pct REAL, "
+                "artifact_rel_path TEXT NOT NULL, "
+                "created_at TEXT NOT NULL, "
+                "elapsed_sec REAL NOT NULL)"
+            )
+            mf_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(multifactor_studies)").fetchall()
+            }
+            for col_name, col_type in _OOS_RISK_COLUMNS:
+                if col_name not in mf_cols:
+                    conn.execute(f"ALTER TABLE multifactor_studies ADD COLUMN {col_name} {col_type}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_scheme_id ON multifactor_studies (scheme_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_stage ON multifactor_studies (stage)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_verdict ON multifactor_studies (verdict)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_multifactor_studies_created_at ON multifactor_studies (created_at)"
+            )
+    except Exception:
+        conn.close()
+        raise
     return conn
+
+
+@contextmanager
+def _db_session(settings: Settings) -> Iterator[sqlite3.Connection]:
+    """带事务提交/回滚及强制 `conn.close()` 的 SQLite 会话上下文（防止 Windows 文件锁与 ResourceWarning）。"""
+    conn = _connect(settings)
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def _atomic_write_text(settings: Settings, target: Path, content: str) -> Path:
@@ -469,44 +504,43 @@ def save_experiment(
     )
 
     try:
-        with closing(_connect(settings)) as conn:
-            with conn:
-                conn.execute(
-                    "INSERT INTO experiments ("
-                    "experiment_id, run_id, factor_id, name, hypothesis, formula_desc, status, passed, "
-                    "n_trials, direction, train_rank_ic, valid_rank_ic, test_rank_ic, test_icir, "
-                    "test_t_stat, adjusted_p_value, test_monotonicity, test_coverage, "
-                    "max_abs_corr_with_existing, oos_net_return_pct, oos_excess_return_pct, "
-                    "rejection_reasons_json, draft_path, artifact_rel_path, evaluated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        exp_id,
-                        run_id,
-                        result.factor_id,
-                        result.name,
-                        result.hypothesis,
-                        result.formula_desc,
-                        result.status,
-                        1 if result.passed else 0,
-                        result.n_trials,
-                        result.direction,
-                        tr.rank_ic_mean if tr else None,
-                        va.rank_ic_mean if va else None,
-                        te.rank_ic_mean if te else None,
-                        te.icir if te else None,
-                        te.rank_ic_t_stat if te else None,
-                        result.adjusted_p_value,
-                        te.directional_monotonicity if te else None,
-                        te.coverage_ratio if te else None,
-                        result.max_abs_corr_with_existing,
-                        bt.total_return_pct if bt else None,
-                        bt.excess_return_pct if bt else None,
-                        json.dumps(result.rejection_reasons, ensure_ascii=False),
-                        result.draft_path,
-                        rel_path,
-                        eval_iso,
-                    ),
-                )
+        with _db_session(settings) as conn:
+            conn.execute(
+                "INSERT INTO experiments ("
+                "experiment_id, run_id, factor_id, name, hypothesis, formula_desc, status, passed, "
+                "n_trials, direction, train_rank_ic, valid_rank_ic, test_rank_ic, test_icir, "
+                "test_t_stat, adjusted_p_value, test_monotonicity, test_coverage, "
+                "max_abs_corr_with_existing, oos_net_return_pct, oos_excess_return_pct, "
+                "rejection_reasons_json, draft_path, artifact_rel_path, evaluated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    exp_id,
+                    run_id,
+                    result.factor_id,
+                    result.name,
+                    result.hypothesis,
+                    result.formula_desc,
+                    result.status,
+                    1 if result.passed else 0,
+                    result.n_trials,
+                    result.direction,
+                    tr.rank_ic_mean if tr else None,
+                    va.rank_ic_mean if va else None,
+                    te.rank_ic_mean if te else None,
+                    te.icir if te else None,
+                    te.rank_ic_t_stat if te else None,
+                    result.adjusted_p_value,
+                    te.directional_monotonicity if te else None,
+                    te.coverage_ratio if te else None,
+                    result.max_abs_corr_with_existing,
+                    bt.total_return_pct if bt else None,
+                    bt.excess_return_pct if bt else None,
+                    json.dumps(result.rejection_reasons, ensure_ascii=False),
+                    result.draft_path,
+                    rel_path,
+                    eval_iso,
+                ),
+            )
     except Exception:
         try:
             artifact_file.unlink()
@@ -556,34 +590,33 @@ def save_mining_run(settings: Settings, run_result: MiningRunResult) -> Path:
         "coverage_warnings": list(run_result.coverage_warnings),
     }
     try:
-        with closing(_connect(settings)) as conn:
-            with conn:
-                conn.execute(
-                    "INSERT INTO mining_runs ("
-                    "run_id, started_at, finished_at, elapsed_sec, forward_horizon, embargo_days, "
-                    "train_start, train_end, valid_start, valid_end, test_start, test_end, "
-                    "total_trials, passed_count, rejected_count, error_count, summary_json"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        run_id,
-                        started_iso,
-                        finished_iso,
-                        run_result.elapsed_sec,
-                        sp.forward_horizon,
-                        sp.embargo_days,
-                        sp.train.start_date,
-                        sp.train.end_date,
-                        sp.valid.start_date,
-                        sp.valid.end_date,
-                        sp.test.start_date,
-                        sp.test.end_date,
-                        run_result.total_trials,
-                        run_result.passed_count,
-                        run_result.rejected_count,
-                        run_result.error_count,
-                        json.dumps(compact_summary, ensure_ascii=False),
-                    ),
-                )
+        with _db_session(settings) as conn:
+            conn.execute(
+                "INSERT INTO mining_runs ("
+                "run_id, started_at, finished_at, elapsed_sec, forward_horizon, embargo_days, "
+                "train_start, train_end, valid_start, valid_end, test_start, test_end, "
+                "total_trials, passed_count, rejected_count, error_count, summary_json"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    started_iso,
+                    finished_iso,
+                    run_result.elapsed_sec,
+                    sp.forward_horizon,
+                    sp.embargo_days,
+                    sp.train.start_date,
+                    sp.train.end_date,
+                    sp.valid.start_date,
+                    sp.valid.end_date,
+                    sp.test.start_date,
+                    sp.test.end_date,
+                    run_result.total_trials,
+                    run_result.passed_count,
+                    run_result.rejected_count,
+                    run_result.error_count,
+                    json.dumps(compact_summary, ensure_ascii=False),
+                ),
+            )
     except Exception:
         try:
             summary_file.unlink()
@@ -618,7 +651,7 @@ def list_experiments(
         clauses.append("factor_id = ?")
         args.append(factor_id)
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    with closing(_connect(settings)) as conn:
+    with _db_session(settings) as conn:
         rows = conn.execute(
             f"SELECT * FROM experiments {where_sql} ORDER BY evaluated_at DESC, experiment_id DESC",
             tuple(args),
@@ -673,7 +706,7 @@ def list_mining_runs(settings: Settings) -> list[dict[str, Any]]:
     db_file = experiments_db_path(settings)
     if not db_file.is_file():
         return []
-    with closing(_connect(settings)) as conn:
+    with _db_session(settings) as conn:
         rows = conn.execute(
             "SELECT * FROM mining_runs ORDER BY started_at DESC, run_id DESC"
         ).fetchall()
@@ -843,15 +876,19 @@ def _extract_study_index_fields(payload: dict[str, Any], rel_path: str) -> dict[
 
     oos_1x: dict[str, Any] | None = None
     oos_2x: dict[str, Any] | None = None
+    full_1x: dict[str, Any] | None = None
     for bt in payload.get("backtests") or []:
         if not isinstance(bt, dict):
             continue
-        if str(bt.get("window_name") or "") == "oos":
-            mult = float(bt.get("slippage_mult") or 1.0)
+        wn = str(bt.get("window_name") or "")
+        mult = float(bt.get("slippage_mult") or 1.0)
+        if wn == "oos":
             if abs(mult - 1.0) < 1e-6 and oos_1x is None:
                 oos_1x = bt
             elif abs(mult - 2.0) < 1e-6 and oos_2x is None:
                 oos_2x = bt
+        elif wn == "full" and abs(mult - 1.0) < 1e-6 and full_1x is None:
+            full_1x = bt
 
     corr_info = payload.get("correlations") if isinstance(payload.get("correlations"), dict) else {}
     max_corr = corr_info.get("max_abs_corr_with_anchors")
@@ -860,7 +897,7 @@ def _extract_study_index_fields(payload: dict[str, Any], rel_path: str) -> dict[
         max_corr = corr_info.get("max_abs_corr_with_styles")
         most_corr = corr_info.get("most_correlated_style")
 
-    oos_risk = _extract_oos_risk_fields(oos_1x, oos_2x)
+    oos_risk = _extract_oos_risk_fields(oos_1x, oos_2x, full_1x)
     return {
         "study_id": study_id,
         "factor_id": factor_id,
@@ -892,6 +929,10 @@ def _extract_study_index_fields(payload: dict[str, Any], rel_path: str) -> dict[
         "oos_1x_excess_mdd_pct": oos_risk["oos_1x_excess_mdd_pct"],
         "oos_1x_excess_calmar": oos_risk["oos_1x_excess_calmar"],
         "oos_1x_underwater_days": oos_risk["oos_1x_underwater_days"],
+        "oos_1x_ann_ret_pct": oos_risk["oos_1x_ann_ret_pct"],
+        "oos_1x_total_ret_pct": oos_risk["oos_1x_total_ret_pct"],
+        "full_1x_ann_ret_pct": oos_risk["full_1x_ann_ret_pct"],
+        "full_1x_total_ret_pct": oos_risk["full_1x_total_ret_pct"],
         "max_abs_corr_with_anchors": max_corr,
         "most_correlated_factor": most_corr,
         "artifact_rel_path": rel_path,
@@ -907,7 +948,7 @@ def count_total_trials(settings: Settings) -> int:
     db_study_ids: set[str] = set()
     db_mf_ids: set[str] = set()
     if db_file.is_file():
-        with closing(_connect(settings)) as conn:
+        with _db_session(settings) as conn:
             row_e = conn.execute("SELECT COUNT(*) AS c FROM experiments").fetchone()
             exp_cnt = int(row_e["c"]) if row_e else 0
             rows_s = conn.execute("SELECT study_id FROM factor_studies").fetchall()
@@ -967,57 +1008,61 @@ def save_factor_study_record(settings: Settings, payload: dict[str, Any]) -> Pat
     rel_path = f"factor_studies/{artifact_file.name}"
     idx = _extract_study_index_fields(payload, rel_path)
     try:
-        with closing(_connect(settings)) as conn:
-            with conn:
-                conn.execute(
-                    "INSERT INTO factor_studies ("
-                    "study_id, factor_id, factor_name, evaluated_col, direction, preprocessed, "
-                    "verdict, passed, n_trials, train_start, train_end, valid_start, valid_end, "
-                    "test_start, test_end, test_rank_ic, test_icir, test_t_nw, test_monotonicity_5, "
-                    "oos_1x_excess_ann_pct, oos_1x_ir, oos_2x_excess_ann_pct, oos_2x_ir, "
-                    "oos_1x_turnover_pct, oos_1x_sharpe, oos_1x_calmar, oos_1x_mdd_pct, "
-                    "oos_1x_excess_mdd_pct, oos_1x_excess_calmar, oos_1x_underwater_days, "
-                    "max_abs_corr_with_anchors, most_correlated_factor, "
-                    "artifact_rel_path, created_at, elapsed_sec"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        idx["study_id"],
-                        idx["factor_id"],
-                        idx["factor_name"],
-                        idx["evaluated_col"],
-                        idx["direction"],
-                        1 if idx["preprocessed"] else 0,
-                        idx["verdict"],
-                        1 if idx["passed"] else 0,
-                        idx["n_trials"],
-                        idx["train_start"],
-                        idx["train_end"],
-                        idx["valid_start"],
-                        idx["valid_end"],
-                        idx["test_start"],
-                        idx["test_end"],
-                        idx["test_rank_ic"],
-                        idx["test_icir"],
-                        idx["test_t_nw"],
-                        idx["test_monotonicity_5"],
-                        idx["oos_1x_excess_ann_pct"],
-                        idx["oos_1x_ir"],
-                        idx["oos_2x_excess_ann_pct"],
-                        idx["oos_2x_ir"],
-                        idx["oos_1x_turnover_pct"],
-                        idx["oos_1x_sharpe"],
-                        idx["oos_1x_calmar"],
-                        idx["oos_1x_mdd_pct"],
-                        idx["oos_1x_excess_mdd_pct"],
-                        idx["oos_1x_excess_calmar"],
-                        idx["oos_1x_underwater_days"],
-                        idx["max_abs_corr_with_anchors"],
-                        idx["most_correlated_factor"],
-                        idx["artifact_rel_path"],
-                        idx["created_at"],
-                        idx["elapsed_sec"],
-                    ),
-                )
+        with _db_session(settings) as conn:
+            conn.execute(
+                "INSERT INTO factor_studies ("
+                "study_id, factor_id, factor_name, evaluated_col, direction, preprocessed, "
+                "verdict, passed, n_trials, train_start, train_end, valid_start, valid_end, "
+                "test_start, test_end, test_rank_ic, test_icir, test_t_nw, test_monotonicity_5, "
+                "oos_1x_excess_ann_pct, oos_1x_ir, oos_2x_excess_ann_pct, oos_2x_ir, "
+                "oos_1x_turnover_pct, oos_1x_sharpe, oos_1x_calmar, oos_1x_mdd_pct, "
+                "oos_1x_excess_mdd_pct, oos_1x_excess_calmar, oos_1x_underwater_days, "
+                "oos_1x_ann_ret_pct, oos_1x_total_ret_pct, full_1x_ann_ret_pct, full_1x_total_ret_pct, "
+                "max_abs_corr_with_anchors, most_correlated_factor, "
+                "artifact_rel_path, created_at, elapsed_sec"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    idx["study_id"],
+                    idx["factor_id"],
+                    idx["factor_name"],
+                    idx["evaluated_col"],
+                    idx["direction"],
+                    1 if idx["preprocessed"] else 0,
+                    idx["verdict"],
+                    1 if idx["passed"] else 0,
+                    idx["n_trials"],
+                    idx["train_start"],
+                    idx["train_end"],
+                    idx["valid_start"],
+                    idx["valid_end"],
+                    idx["test_start"],
+                    idx["test_end"],
+                    idx["test_rank_ic"],
+                    idx["test_icir"],
+                    idx["test_t_nw"],
+                    idx["test_monotonicity_5"],
+                    idx["oos_1x_excess_ann_pct"],
+                    idx["oos_1x_ir"],
+                    idx["oos_2x_excess_ann_pct"],
+                    idx["oos_2x_ir"],
+                    idx["oos_1x_turnover_pct"],
+                    idx["oos_1x_sharpe"],
+                    idx["oos_1x_calmar"],
+                    idx["oos_1x_mdd_pct"],
+                    idx["oos_1x_excess_mdd_pct"],
+                    idx["oos_1x_excess_calmar"],
+                    idx["oos_1x_underwater_days"],
+                    idx["oos_1x_ann_ret_pct"],
+                    idx["oos_1x_total_ret_pct"],
+                    idx["full_1x_ann_ret_pct"],
+                    idx["full_1x_total_ret_pct"],
+                    idx["max_abs_corr_with_anchors"],
+                    idx["most_correlated_factor"],
+                    idx["artifact_rel_path"],
+                    idx["created_at"],
+                    idx["elapsed_sec"],
+                ),
+            )
     except Exception:
         try:
             artifact_file.unlink()
@@ -1029,7 +1074,7 @@ def save_factor_study_record(settings: Settings, payload: dict[str, Any]) -> Pat
 
 
 def _read_oos_backfill_from_artifact(settings: Settings, rel_path: str) -> dict[str, Any]:
-    """只读读取历史研究档案 JSON，回填旧 SQLite 行中缺失的 OOS 风险收益列（绝不写库或重算）。"""
+    """只读读取历史研究档案 JSON，回填旧 SQLite 行中缺失的 OOS/Full 收益与风险列（绝不写库或重算）。"""
     empty: dict[str, Any] = {
         "oos_1x_sharpe": None,
         "oos_1x_calmar": None,
@@ -1038,6 +1083,10 @@ def _read_oos_backfill_from_artifact(settings: Settings, rel_path: str) -> dict[
         "oos_1x_excess_calmar": None,
         "oos_1x_underwater_days": None,
         "oos_2x_ir": None,
+        "oos_1x_ann_ret_pct": None,
+        "oos_1x_total_ret_pct": None,
+        "full_1x_ann_ret_pct": None,
+        "full_1x_total_ret_pct": None,
     }
     if not rel_path:
         return empty
@@ -1048,17 +1097,20 @@ def _read_oos_backfill_from_artifact(settings: Settings, rel_path: str) -> dict[
         data = json.loads(candidate.read_text(encoding="utf-8"))
         oos_1x: dict[str, Any] | None = None
         oos_2x: dict[str, Any] | None = None
+        full_1x: dict[str, Any] | None = None
         for bt in data.get("backtests") or ():
             if not isinstance(bt, dict):
                 continue
-            if str(bt.get("window_name") or "") != "oos":
-                continue
+            wn = str(bt.get("window_name") or "")
             mult = float(bt.get("slippage_mult") or 1.0)
-            if abs(mult - 1.0) < 1e-6 and oos_1x is None:
-                oos_1x = bt
-            elif abs(mult - 2.0) < 1e-6 and oos_2x is None:
-                oos_2x = bt
-        return _extract_oos_risk_fields(oos_1x, oos_2x)
+            if wn == "oos":
+                if abs(mult - 1.0) < 1e-6 and oos_1x is None:
+                    oos_1x = bt
+                elif abs(mult - 2.0) < 1e-6 and oos_2x is None:
+                    oos_2x = bt
+            elif wn == "full" and abs(mult - 1.0) < 1e-6 and full_1x is None:
+                full_1x = bt
+        return _extract_oos_risk_fields(oos_1x, oos_2x, full_1x)
     except (OSError, ValueError, TypeError, ResearchIsolationError):
         return empty
 
@@ -1089,7 +1141,7 @@ def list_factor_studies(
             clauses.append("verdict = ?")
             args.append(verdict)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with closing(_connect(settings)) as conn:
+        with _db_session(settings) as conn:
             rows = conn.execute(
                 f"SELECT * FROM factor_studies {where_sql} ORDER BY created_at DESC, study_id DESC",
                 tuple(args),
@@ -1105,13 +1157,18 @@ def list_factor_studies(
             oos_1x_ex_mdd = r["oos_1x_excess_mdd_pct"] if "oos_1x_excess_mdd_pct" in r_keys else None
             oos_1x_ex_calmar = r["oos_1x_excess_calmar"] if "oos_1x_excess_calmar" in r_keys else None
             oos_1x_uw = r["oos_1x_underwater_days"] if "oos_1x_underwater_days" in r_keys else None
+            oos_1x_ann_ret = r["oos_1x_ann_ret_pct"] if "oos_1x_ann_ret_pct" in r_keys else None
+            oos_1x_tot_ret = r["oos_1x_total_ret_pct"] if "oos_1x_total_ret_pct" in r_keys else None
+            full_1x_ann_ret = r["full_1x_ann_ret_pct"] if "full_1x_ann_ret_pct" in r_keys else None
+            full_1x_tot_ret = r["full_1x_total_ret_pct"] if "full_1x_total_ret_pct" in r_keys else None
 
             has_oos_bt = any(
                 r[k] is not None
                 for k in ("oos_1x_excess_ann_pct", "oos_1x_ir", "oos_2x_excess_ann_pct", "oos_1x_turnover_pct")
             )
             needs_backfill = has_oos_bt and (
-                oos_1x_mdd is None
+                oos_1x_ann_ret is None
+                or oos_1x_mdd is None
                 or oos_1x_sharpe is None
                 or (oos_1x_ex_mdd is None and r["oos_1x_excess_ann_pct"] is not None)
                 or (oos_2x_ir_val is None and r["oos_2x_excess_ann_pct"] is not None)
@@ -1134,6 +1191,14 @@ def list_factor_studies(
                     oos_1x_ex_calmar = bf["oos_1x_excess_calmar"]
                 if oos_1x_uw is None:
                     oos_1x_uw = bf["oos_1x_underwater_days"]
+                if oos_1x_ann_ret is None:
+                    oos_1x_ann_ret = bf["oos_1x_ann_ret_pct"]
+                if oos_1x_tot_ret is None:
+                    oos_1x_tot_ret = bf["oos_1x_total_ret_pct"]
+                if full_1x_ann_ret is None:
+                    full_1x_ann_ret = bf["full_1x_ann_ret_pct"]
+                if full_1x_tot_ret is None:
+                    full_1x_tot_ret = bf["full_1x_total_ret_pct"]
 
             by_id[sid] = {
                 "study_id": sid,
@@ -1166,6 +1231,10 @@ def list_factor_studies(
                 "oos_1x_excess_mdd_pct": oos_1x_ex_mdd,
                 "oos_1x_excess_calmar": oos_1x_ex_calmar,
                 "oos_1x_underwater_days": oos_1x_uw,
+                "oos_1x_ann_ret_pct": oos_1x_ann_ret,
+                "oos_1x_total_ret_pct": oos_1x_tot_ret,
+                "full_1x_ann_ret_pct": full_1x_ann_ret,
+                "full_1x_total_ret_pct": full_1x_tot_ret,
                 "max_abs_corr_with_anchors": r["max_abs_corr_with_anchors"],
                 "most_correlated_factor": r["most_correlated_factor"],
                 "artifact_rel_path": rel_p,
@@ -1206,7 +1275,7 @@ def load_factor_study(settings: Settings, study_id: str) -> dict[str, Any]:
 
     db_file = experiments_db_path(settings)
     if db_file.is_file():
-        with closing(_connect(settings)) as conn:
+        with _db_session(settings) as conn:
             row = conn.execute(
                 "SELECT artifact_rel_path FROM factor_studies WHERE study_id = ?",
                 (sid,),
@@ -1350,6 +1419,7 @@ def _extract_multifactor_study_index_fields(
     is_2x: dict[str, Any] | None = None
     oos_1x: dict[str, Any] | None = None
     oos_2x: dict[str, Any] | None = None
+    full_1x: dict[str, Any] | None = None
     for bt in payload.get("backtests") or ():
         if not isinstance(bt, dict):
             continue
@@ -1362,8 +1432,10 @@ def _extract_multifactor_study_index_fields(
                 oos_1x = bt
             elif abs(mult - 2.0) < 1e-6 and oos_2x is None:
                 oos_2x = bt
+        elif wn == "full" and abs(mult - 1.0) < 1e-6 and full_1x is None:
+            full_1x = bt
 
-    oos_risk = _extract_oos_risk_fields(oos_1x, oos_2x)
+    oos_risk = _extract_oos_risk_fields(oos_1x, oos_2x, full_1x)
     return {
         "study_id": study_id,
         "scheme_id": scheme_id,
@@ -1409,6 +1481,10 @@ def _extract_multifactor_study_index_fields(
         "oos_1x_excess_mdd_pct": oos_risk["oos_1x_excess_mdd_pct"],
         "oos_1x_excess_calmar": oos_risk["oos_1x_excess_calmar"],
         "oos_1x_underwater_days": oos_risk["oos_1x_underwater_days"],
+        "oos_1x_ann_ret_pct": oos_risk["oos_1x_ann_ret_pct"],
+        "oos_1x_total_ret_pct": oos_risk["oos_1x_total_ret_pct"],
+        "full_1x_ann_ret_pct": oos_risk["full_1x_ann_ret_pct"],
+        "full_1x_total_ret_pct": oos_risk["full_1x_total_ret_pct"],
         "artifact_rel_path": rel_path,
         "created_at": str(payload.get("created_at") or ""),
         "elapsed_sec": float(payload.get("elapsed_sec") or 0.0),
@@ -1441,64 +1517,68 @@ def save_multifactor_study_record(settings: Settings, payload: dict[str, Any]) -
     rel_path = f"multifactor_studies/{artifact_file.name}"
     idx = _extract_multifactor_study_index_fields(payload, rel_path)
     try:
-        with closing(_connect(settings)) as conn:
-            with conn:
-                conn.execute(
-                    "INSERT INTO multifactor_studies ("
-                    "study_id, scheme_id, scheme_name, stage, scoring_method, components_json, "
-                    "top_n, buffer_size, rebalance_every_n_days, max_per_industry, is_frozen_primary, "
-                    "verdict, passed, n_trials, train_start, train_end, valid_start, valid_end, "
-                    "test_start, test_end, test_rank_ic, test_icir, test_t_nw, test_monotonicity_5, "
-                    "is_2x_excess_ann_pct, is_2x_ir, oos_1x_excess_ann_pct, oos_1x_ir, "
-                    "oos_2x_excess_ann_pct, oos_2x_ir, oos_bilateral_turnover_pct, mean_top1_industry_pct, "
-                    "oos_1x_sharpe, oos_1x_calmar, oos_1x_mdd_pct, oos_1x_excess_mdd_pct, "
-                    "oos_1x_excess_calmar, oos_1x_underwater_days, "
-                    "artifact_rel_path, created_at, elapsed_sec"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        idx["study_id"],
-                        idx["scheme_id"],
-                        idx["scheme_name"],
-                        idx["stage"],
-                        idx["scoring_method"],
-                        json.dumps(idx["components"], ensure_ascii=False),
-                        idx["top_n"],
-                        idx["buffer_size"],
-                        idx["rebalance_every_n_days"],
-                        idx["max_per_industry"],
-                        1 if idx["is_frozen_primary"] else 0,
-                        idx["verdict"],
-                        1 if idx["passed"] else 0,
-                        idx["n_trials"],
-                        idx["train_start"],
-                        idx["train_end"],
-                        idx["valid_start"],
-                        idx["valid_end"],
-                        idx["test_start"],
-                        idx["test_end"],
-                        idx["test_rank_ic"],
-                        idx["test_icir"],
-                        idx["test_t_nw"],
-                        idx["test_monotonicity_5"],
-                        idx["is_2x_excess_ann_pct"],
-                        idx["is_2x_ir"],
-                        idx["oos_1x_excess_ann_pct"],
-                        idx["oos_1x_ir"],
-                        idx["oos_2x_excess_ann_pct"],
-                        idx["oos_2x_ir"],
-                        idx["oos_bilateral_turnover_pct"],
-                        idx["mean_top1_industry_pct"],
-                        idx["oos_1x_sharpe"],
-                        idx["oos_1x_calmar"],
-                        idx["oos_1x_mdd_pct"],
-                        idx["oos_1x_excess_mdd_pct"],
-                        idx["oos_1x_excess_calmar"],
-                        idx["oos_1x_underwater_days"],
-                        idx["artifact_rel_path"],
-                        idx["created_at"],
-                        idx["elapsed_sec"],
-                    ),
-                )
+        with _db_session(settings) as conn:
+            conn.execute(
+                "INSERT INTO multifactor_studies ("
+                "study_id, scheme_id, scheme_name, stage, scoring_method, components_json, "
+                "top_n, buffer_size, rebalance_every_n_days, max_per_industry, is_frozen_primary, "
+                "verdict, passed, n_trials, train_start, train_end, valid_start, valid_end, "
+                "test_start, test_end, test_rank_ic, test_icir, test_t_nw, test_monotonicity_5, "
+                "is_2x_excess_ann_pct, is_2x_ir, oos_1x_excess_ann_pct, oos_1x_ir, "
+                "oos_2x_excess_ann_pct, oos_2x_ir, oos_bilateral_turnover_pct, mean_top1_industry_pct, "
+                "oos_1x_sharpe, oos_1x_calmar, oos_1x_mdd_pct, oos_1x_excess_mdd_pct, "
+                "oos_1x_excess_calmar, oos_1x_underwater_days, "
+                "oos_1x_ann_ret_pct, oos_1x_total_ret_pct, full_1x_ann_ret_pct, full_1x_total_ret_pct, "
+                "artifact_rel_path, created_at, elapsed_sec"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    idx["study_id"],
+                    idx["scheme_id"],
+                    idx["scheme_name"],
+                    idx["stage"],
+                    idx["scoring_method"],
+                    json.dumps(idx["components"], ensure_ascii=False),
+                    idx["top_n"],
+                    idx["buffer_size"],
+                    idx["rebalance_every_n_days"],
+                    idx["max_per_industry"],
+                    1 if idx["is_frozen_primary"] else 0,
+                    idx["verdict"],
+                    1 if idx["passed"] else 0,
+                    idx["n_trials"],
+                    idx["train_start"],
+                    idx["train_end"],
+                    idx["valid_start"],
+                    idx["valid_end"],
+                    idx["test_start"],
+                    idx["test_end"],
+                    idx["test_rank_ic"],
+                    idx["test_icir"],
+                    idx["test_t_nw"],
+                    idx["test_monotonicity_5"],
+                    idx["is_2x_excess_ann_pct"],
+                    idx["is_2x_ir"],
+                    idx["oos_1x_excess_ann_pct"],
+                    idx["oos_1x_ir"],
+                    idx["oos_2x_excess_ann_pct"],
+                    idx["oos_2x_ir"],
+                    idx["oos_bilateral_turnover_pct"],
+                    idx["mean_top1_industry_pct"],
+                    idx["oos_1x_sharpe"],
+                    idx["oos_1x_calmar"],
+                    idx["oos_1x_mdd_pct"],
+                    idx["oos_1x_excess_mdd_pct"],
+                    idx["oos_1x_excess_calmar"],
+                    idx["oos_1x_underwater_days"],
+                    idx["oos_1x_ann_ret_pct"],
+                    idx["oos_1x_total_ret_pct"],
+                    idx["full_1x_ann_ret_pct"],
+                    idx["full_1x_total_ret_pct"],
+                    idx["artifact_rel_path"],
+                    idx["created_at"],
+                    idx["elapsed_sec"],
+                ),
+            )
     except Exception:
         try:
             artifact_file.unlink()
@@ -1535,7 +1615,7 @@ def list_multifactor_studies(
             clauses.append("verdict = ?")
             args.append(verdict)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with closing(_connect(settings)) as conn:
+        with _db_session(settings) as conn:
             rows = conn.execute(
                 f"SELECT * FROM multifactor_studies {where_sql} ORDER BY created_at DESC, study_id DESC",
                 tuple(args),
@@ -1551,13 +1631,18 @@ def list_multifactor_studies(
             oos_1x_ex_mdd = r["oos_1x_excess_mdd_pct"] if "oos_1x_excess_mdd_pct" in r_keys else None
             oos_1x_ex_calmar = r["oos_1x_excess_calmar"] if "oos_1x_excess_calmar" in r_keys else None
             oos_1x_uw = r["oos_1x_underwater_days"] if "oos_1x_underwater_days" in r_keys else None
+            oos_1x_ann_ret = r["oos_1x_ann_ret_pct"] if "oos_1x_ann_ret_pct" in r_keys else None
+            oos_1x_tot_ret = r["oos_1x_total_ret_pct"] if "oos_1x_total_ret_pct" in r_keys else None
+            full_1x_ann_ret = r["full_1x_ann_ret_pct"] if "full_1x_ann_ret_pct" in r_keys else None
+            full_1x_tot_ret = r["full_1x_total_ret_pct"] if "full_1x_total_ret_pct" in r_keys else None
 
             has_oos_bt = any(
                 r[k] is not None
                 for k in ("oos_1x_excess_ann_pct", "oos_1x_ir", "oos_2x_excess_ann_pct", "oos_bilateral_turnover_pct")
             )
             needs_backfill = has_oos_bt and (
-                oos_1x_mdd is None
+                oos_1x_ann_ret is None
+                or oos_1x_mdd is None
                 or oos_1x_sharpe is None
                 or (oos_1x_ex_mdd is None and r["oos_1x_excess_ann_pct"] is not None)
                 or (oos_2x_ir_val is None and r["oos_2x_excess_ann_pct"] is not None)
@@ -1580,6 +1665,14 @@ def list_multifactor_studies(
                     oos_1x_ex_calmar = bf["oos_1x_excess_calmar"]
                 if oos_1x_uw is None:
                     oos_1x_uw = bf["oos_1x_underwater_days"]
+                if oos_1x_ann_ret is None:
+                    oos_1x_ann_ret = bf["oos_1x_ann_ret_pct"]
+                if oos_1x_tot_ret is None:
+                    oos_1x_tot_ret = bf["oos_1x_total_ret_pct"]
+                if full_1x_ann_ret is None:
+                    full_1x_ann_ret = bf["full_1x_ann_ret_pct"]
+                if full_1x_tot_ret is None:
+                    full_1x_tot_ret = bf["full_1x_total_ret_pct"]
 
             try:
                 comps = json.loads(str(r["components_json"] or "[]"))
@@ -1624,6 +1717,10 @@ def list_multifactor_studies(
                 "oos_1x_excess_mdd_pct": oos_1x_ex_mdd,
                 "oos_1x_excess_calmar": oos_1x_ex_calmar,
                 "oos_1x_underwater_days": oos_1x_uw,
+                "oos_1x_ann_ret_pct": oos_1x_ann_ret,
+                "oos_1x_total_ret_pct": oos_1x_tot_ret,
+                "full_1x_ann_ret_pct": full_1x_ann_ret,
+                "full_1x_total_ret_pct": full_1x_tot_ret,
                 "artifact_rel_path": rel_p,
                 "created_at": str(r["created_at"]),
                 "elapsed_sec": float(r["elapsed_sec"]),
@@ -1664,7 +1761,7 @@ def load_multifactor_study(settings: Settings, study_id: str) -> dict[str, Any]:
 
     db_file = experiments_db_path(settings)
     if db_file.is_file():
-        with closing(_connect(settings)) as conn:
+        with _db_session(settings) as conn:
             row = conn.execute(
                 "SELECT artifact_rel_path FROM multifactor_studies WHERE study_id = ?",
                 (sid,),

@@ -1548,7 +1548,11 @@ def _summarize_bt_pair(
 ) -> dict[str, Any]:
     b1 = _pick_summary(summaries, window_name, 1.0)
     b2 = _pick_summary(summaries, window_name, 2.0)
+    b1_tot = _opt_float(b1.total_return_pct) if b1 else None
+    b2_tot = _opt_float(b2.total_return_pct) if b2 else None
     return {
+        f"{window_name}_1x_total_ret_pct": b1_tot,
+        f"{window_name}_1x_end_nav_mult": round(1.0 + b1_tot / 100.0, 4) if b1_tot is not None else None,
         f"{window_name}_1x_ann_ret_pct": b1.annualized_return_pct if b1 else None,
         f"{window_name}_1x_excess_ann_pct": b1.excess_annualized_return_pct if b1 else None,
         f"{window_name}_1x_ir": b1.information_ratio if b1 else None,
@@ -1564,6 +1568,8 @@ def _summarize_bt_pair(
         f"{window_name}_1x_tracking_error_pct": b1.tracking_error_pct if b1 else None,
         f"{window_name}_1x_excess_win_rate_pct": b1.excess_win_rate_pct if b1 else None,
         f"{window_name}_1x_monthly_excess_win_rate_pct": b1.monthly_excess_win_rate_pct if b1 else None,
+        f"{window_name}_2x_total_ret_pct": b2_tot,
+        f"{window_name}_2x_end_nav_mult": round(1.0 + b2_tot / 100.0, 4) if b2_tot is not None else None,
         f"{window_name}_2x_ann_ret_pct": b2.annualized_return_pct if b2 else None,
         f"{window_name}_2x_excess_ann_pct": b2.excess_annualized_return_pct if b2 else None,
         f"{window_name}_2x_ir": b2.information_ratio if b2 else None,
@@ -1585,6 +1591,31 @@ def _summarize_bt_pair(
         f"{window_name}_2x_total_fees_ratio_pct": b2.total_fees_ratio_pct if b2 else None,
         f"{window_name}_mean_top1_industry_pct": b1.mean_top1_industry_pct if b1 else None,
         f"{window_name}_max_industry_count": b1.max_industry_count if b1 else None,
+    }
+
+
+def _summarize_full_bt(summaries: Sequence[BufferedBacktestSummary]) -> dict[str, Any]:
+    """提取全周期 1x/2x 轻量绝对与超额收益风控指标，供消融方案全量横评（不含大体积净值曲线）。"""
+    f1 = _pick_summary(summaries, "full", 1.0)
+    f2 = _pick_summary(summaries, "full", 2.0)
+    f1_tot = _opt_float(f1.total_return_pct) if f1 else None
+    f2_tot = _opt_float(f2.total_return_pct) if f2 else None
+    return {
+        "full_1x_total_ret_pct": f1_tot,
+        "full_1x_end_nav_mult": round(1.0 + f1_tot / 100.0, 4) if f1_tot is not None else None,
+        "full_1x_ann_ret_pct": f1.annualized_return_pct if f1 else None,
+        "full_1x_excess_ann_pct": f1.excess_annualized_return_pct if f1 else None,
+        "full_1x_ir": f1.information_ratio if f1 else None,
+        "full_1x_sharpe_ratio": f1.sharpe_ratio if f1 else None,
+        "full_1x_calmar_ratio": f1.calmar_ratio if f1 else None,
+        "full_1x_mdd_pct": f1.max_drawdown_pct if f1 else None,
+        "full_1x_excess_mdd_pct": f1.excess_max_drawdown_pct if f1 else None,
+        "full_2x_total_ret_pct": f2_tot,
+        "full_2x_end_nav_mult": round(1.0 + f2_tot / 100.0, 4) if f2_tot is not None else None,
+        "full_2x_ann_ret_pct": f2.annualized_return_pct if f2 else None,
+        "full_2x_excess_ann_pct": f2.excess_annualized_return_pct if f2 else None,
+        "full_bench_total_ret_pct": f1.benchmark_total_return_pct if f1 else None,
+        "full_bench_ann_ret_pct": f1.benchmark_annualized_return_pct if f1 else None,
     }
 
 
@@ -2084,6 +2115,7 @@ def run_multifactor_study(
                     q5_map["test"][max(q5_map["test"].keys())] if q5_map["test"] else None
                 )
                 sp_oos_bts = tuple(b for b in oos_full_bts if b.window_name == "oos")
+                sp_full_summary = _summarize_full_bt(oos_full_bts)
                 sp_yearly_bd = [dict(r) for r in (frozen_full_1x.yearly_breakdown if frozen_full_1x else ())]
                 sp_stress_ws = [dict(r) for r in stress_results]
             else:
@@ -2114,6 +2146,7 @@ def run_multifactor_study(
                     on_raw_result=_capture_sp_raw,
                 )
                 sp_oos_bts = tuple(b for b in sp_oos_full_bts if b.window_name == "oos")
+                sp_full_summary = _summarize_full_bt(sp_oos_full_bts)
                 sp_full_1x = _pick_summary(sp_oos_full_bts, "full", 1.0)
                 sp_yearly_bd = [dict(r) for r in (sp_full_1x.yearly_breakdown if sp_full_1x else ())]
                 sp_stress_ws = [
@@ -2146,6 +2179,7 @@ def run_multifactor_study(
                 "filter_dropped_rate": scheme_diags[sp.scheme_id]["filter_dropped_rate"],
                 **_summarize_bt_pair(sp_is_bts, "is"),
                 **_summarize_bt_pair(sp_oos_bts, "oos"),
+                **sp_full_summary,
                 "yearly_breakdown": sp_yearly_bd,
                 "stress_windows": sp_stress_ws,
             }
