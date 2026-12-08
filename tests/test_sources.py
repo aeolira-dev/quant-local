@@ -1177,6 +1177,313 @@ class TushareAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(rec["prev_deducted_profit_ttm"], 10_000_000.0)
         self.assertAlmostEqual(rec["pead_profit_accel"], 20.0)
         self.assertAlmostEqual(rec["pead_rev_accel"], 5.0)
+        self.assertIsNone(rec["prev_roe_ttm"])
+        self.assertIsNone(rec["prev_earnings_cash_content_ttm"])
+
+    def test_tushare_financial_ttm_prev_roe_cash_pit_unclipped_and_parity(self) -> None:
+        import polars as pl
+        from backtest.polars_kernel import join_pit_financial_events
+        from data.fields import DATASETS, UNITS
+
+        self.assertEqual(UNITS["prev_roe_ttm"], "%")
+        self.assertEqual(UNITS["prev_earnings_cash_content_ttm"], "ratio")
+        self.assertIn("prev_roe_ttm", DATASETS["financial_ttm"]["fields"])
+        self.assertIn("prev_earnings_cash_content_ttm", DATASETS["financial_ttm"]["fields"])
+
+        # 600001.SH: 双期齐全，上期 2026-06-30 故意设超高 ROE(850%) 与负现金含量(-4.5) 验证绝不截尾，并与 polars_kernel 零偏差对齐
+        # 600002.SH: 首期无上期 -> prev_* 全为 None
+        # 600003.SH: 当期缺去年同期 -> cur_unlock 缺失 -> prev_* 全为 None
+        # 600004.SH: 上期 2026-06-30 存在晚于当期公告日的更正 (ref_unlock > cur_unlock) -> 严格因果阻断，prev_* 全为 None
+        # 600005.SH: 上期净利润为负 -> prev_roe_ttm 为负值(-20.0%)，prev_earnings_cash_content_ttm 保持 None 绝不填零
+        def fake_http(url: str, **kw):
+            payload = json.loads(kw["body"].decode("utf-8"))
+            api = payload["api_name"]
+            period = payload["params"]["period"]
+            if api == "fina_indicator_vip":
+                data_by_p = {
+                    "20260930": [
+                        ["600001.SH", "20261030", "20260930", 12_000_000.0, 40.0, 25.0, "0"],
+                        ["600002.SH", "20261030", "20260930", 5_000_000.0, 30.0, 12.0, "0"],
+                        ["600003.SH", "20261030", "20260930", 9_000_000.0, 35.0, 18.0, "0"],
+                        ["600004.SH", "20261020", "20260930", 11_000_000.0, 32.0, 14.0, "0"],
+                        ["600005.SH", "20261030", "20260930", 4_000_000.0, 45.0, 8.0, "0"],
+                    ],
+                    "20260630": [
+                        ["600001.SH", "20260825", "20260630", 10_000_000.0, 41.0, 15.0, "0"],
+                        ["600003.SH", "20260825", "20260630", 8_000_000.0, 36.0, 10.0, "0"],
+                        ["600004.SH", "20260820", "20260630", 9_000_000.0, 33.0, 9.0, "0"],
+                        ["600004.SH", "20261028", "20260630", 9_500_000.0, 33.0, 9.5, "1"],
+                        ["600005.SH", "20260825", "20260630", -2_000_000.0, 46.0, -5.0, "0"],
+                    ],
+                    "20251231": [
+                        ["600001.SH", "20260401", "20251231", 10_000_000.0, 42.0, 10.0, "0"],
+                        ["600002.SH", "20260401", "20251231", 4_000_000.0, 31.0, 5.0, "0"],
+                        ["600003.SH", "20260401", "20251231", 7_000_000.0, 37.0, 8.0, "0"],
+                        ["600004.SH", "20260401", "20251231", 8_000_000.0, 34.0, 7.0, "0"],
+                        ["600005.SH", "20260401", "20251231", -1_000_000.0, 47.0, -2.0, "0"],
+                    ],
+                    "20250930": [
+                        ["600001.SH", "20251030", "20250930", 8_000_000.0, 42.0, 9.0, "0"],
+                        ["600002.SH", "20251030", "20250930", 3_000_000.0, 31.0, 4.0, "0"],
+                        ["600004.SH", "20251030", "20250930", 7_000_000.0, 34.0, 6.0, "0"],
+                        ["600005.SH", "20251030", "20250930", -1_000_000.0, 47.0, -3.0, "0"],
+                    ],
+                    "20250630": [
+                        ["600001.SH", "20250820", "20250630", 10_000_000.0, 43.0, 8.0, "0"],
+                        ["600003.SH", "20250820", "20250630", 7_000_000.0, 38.0, 7.0, "0"],
+                        ["600004.SH", "20250820", "20250630", 8_000_000.0, 35.0, 5.0, "0"],
+                        ["600005.SH", "20250820", "20250630", -1_000_000.0, 48.0, -4.0, "0"],
+                    ],
+                }
+                # 600002.SH 删除 2025-12-31 使其 2026-09-30 仅有年报型首期场景，这里改用 2025-12-31 作为 600002 唯一已公开期
+                if period == "20260930":
+                    data_by_p[period] = [r for r in data_by_p[period] if r[0] != "600002.SH"]
+                if period == "20250930":
+                    data_by_p[period] = [r for r in data_by_p[period] if r[0] != "600002.SH"]
+                cols = ["ts_code", "ann_date", "end_date", "profit_dedt", "debt_to_assets", "or_yoy", "update_flag"]
+                return _ts_response(cols, data_by_p.get(period, [])), datetime.now(SHANGHAI)
+            if api == "income_vip":
+                # 600001.SH: Q3 np_ttm = 10M + 17M - 7M = 20M; H1 np_ttm = 8.5M + 17M - 8.5M = 17M
+                # 600005.SH: Q3 np_ttm = 4M + (-2M) - (-1M) = 3M; H1 np_ttm = -2M + (-2M) - (-2M) = -2M
+                data_by_p = {
+                    "20260930": [
+                        ["600001.SH", "20261030", "20261030", "20260930", "1", 10_000_000.0, 100_000_000.0, "0"],
+                        ["600004.SH", "20261020", "20261020", "20260930", "1", 11_000_000.0, 90_000_000.0, "0"],
+                        ["600005.SH", "20261030", "20261030", "20260930", "1", 4_000_000.0, 50_000_000.0, "0"],
+                    ],
+                    "20260630": [
+                        ["600001.SH", "20260825", "20260825", "20260630", "1", 8_500_000.0, 70_000_000.0, "0"],
+                        ["600004.SH", "20260820", "20260820", "20260630", "1", 9_000_000.0, 60_000_000.0, "0"],
+                        ["600005.SH", "20260825", "20260825", "20260630", "1", -2_000_000.0, 30_000_000.0, "0"],
+                    ],
+                    "20251231": [
+                        ["600001.SH", "20260401", "20260401", "20251231", "1", 17_000_000.0, 120_000_000.0, "0"],
+                        ["600002.SH", "20260401", "20260401", "20251231", "1", 4_000_000.0, 40_000_000.0, "0"],
+                        ["600004.SH", "20260401", "20260401", "20251231", "1", 8_000_000.0, 80_000_000.0, "0"],
+                        ["600005.SH", "20260401", "20260401", "20251231", "1", -2_000_000.0, 60_000_000.0, "0"],
+                    ],
+                    "20250930": [
+                        ["600001.SH", "20251030", "20251030", "20250930", "1", 7_000_000.0, 80_000_000.0, "0"],
+                        ["600004.SH", "20251030", "20251030", "20250930", "1", 7_000_000.0, 70_000_000.0, "0"],
+                        ["600005.SH", "20251030", "20251030", "20250930", "1", -1_000_000.0, 45_000_000.0, "0"],
+                    ],
+                    "20250630": [
+                        ["600001.SH", "20250820", "20250820", "20250630", "1", 8_500_000.0, 60_000_000.0, "0"],
+                        ["600004.SH", "20250820", "20250820", "20250630", "1", 8_000_000.0, 50_000_000.0, "0"],
+                        ["600005.SH", "20250820", "20250820", "20250630", "1", -2_000_000.0, 30_000_000.0, "0"],
+                    ],
+                }
+                cols = ["ts_code", "ann_date", "f_ann_date", "end_date", "report_type", "n_income_attr_p", "revenue", "update_flag"]
+                return _ts_response(cols, data_by_p.get(period, [])), datetime.now(SHANGHAI)
+            if api == "cashflow_vip":
+                # 600001.SH: Q3 ocf_ttm = 30M + 20M - 20M = 30M -> cash_content = 30M / 20M = 1.5
+                # 600001.SH: H1 ocf_ttm = -76.5M + 20M - 20M = -76.5M -> prev_cash_content = -76.5M / 17M = -4.5 (极端负值，绝不截尾)
+                data_by_p = {
+                    "20260930": [
+                        ["600001.SH", "20261030", "20261030", "20260930", "1", 30_000_000.0, "0"],
+                        ["600004.SH", "20261020", "20261020", "20260930", "1", 12_000_000.0, "0"],
+                        ["600005.SH", "20261030", "20261030", "20260930", "1", 6_000_000.0, "0"],
+                    ],
+                    "20260630": [
+                        ["600001.SH", "20260825", "20260825", "20260630", "1", -76_500_000.0, "0"],
+                        ["600004.SH", "20260820", "20260820", "20260630", "1", 10_000_000.0, "0"],
+                        ["600005.SH", "20260825", "20260825", "20260630", "1", 5_000_000.0, "0"],
+                    ],
+                    "20251231": [
+                        ["600001.SH", "20260401", "20260401", "20251231", "1", 20_000_000.0, "0"],
+                        ["600002.SH", "20260401", "20260401", "20251231", "1", 5_000_000.0, "0"],
+                        ["600004.SH", "20260401", "20260401", "20251231", "1", 9_000_000.0, "0"],
+                        ["600005.SH", "20260401", "20260401", "20251231", "1", 4_000_000.0, "0"],
+                    ],
+                    "20250930": [
+                        ["600001.SH", "20251030", "20251030", "20250930", "1", 20_000_000.0, "0"],
+                        ["600004.SH", "20251030", "20251030", "20250930", "1", 8_000_000.0, "0"],
+                        ["600005.SH", "20251030", "20251030", "20250930", "1", 4_000_000.0, "0"],
+                    ],
+                    "20250630": [
+                        ["600001.SH", "20250820", "20250820", "20250630", "1", 20_000_000.0, "0"],
+                        ["600004.SH", "20250820", "20250820", "20250630", "1", 9_000_000.0, "0"],
+                        ["600005.SH", "20250820", "20250820", "20250630", "1", 4_000_000.0, "0"],
+                    ],
+                }
+                cols = ["ts_code", "ann_date", "f_ann_date", "end_date", "report_type", "n_cashflow_act", "update_flag"]
+                return _ts_response(cols, data_by_p.get(period, [])), datetime.now(SHANGHAI)
+            if api == "balancesheet_vip":
+                # 600001.SH: Q3 avg_eq = (110M+90M)/2 = 100M -> roe = 20%; H1 avg_eq = (2.2M+1.8M)/2 = 2.0M -> prev_roe = 17M/2M*100 = 850.0% (极端高值，绝不截尾)
+                # 600005.SH: H1 avg_eq = (10M+10M)/2 = 10M -> prev_roe = -2M/10M*100 = -20.0%
+                data_by_p = {
+                    "20260930": [
+                        ["600001.SH", "20261030", "20261030", "20260930", "1", 110_000_000.0, 200_000_000.0, 80_000_000.0, "0"],
+                        ["600004.SH", "20261020", "20261020", "20260930", "1", 100_000_000.0, 150_000_000.0, 50_000_000.0, "0"],
+                        ["600005.SH", "20261030", "20261030", "20260930", "1", 12_000_000.0, 30_000_000.0, 13_500_000.0, "0"],
+                    ],
+                    "20260630": [
+                        ["600001.SH", "20260825", "20260825", "20260630", "1", 2_200_000.0, 10_000_000.0, 4_100_000.0, "0"],
+                        ["600004.SH", "20260820", "20260820", "20260630", "1", 90_000_000.0, 140_000_000.0, 46_000_000.0, "0"],
+                        ["600005.SH", "20260825", "20260825", "20260630", "1", 10_000_000.0, 25_000_000.0, 11_500_000.0, "0"],
+                    ],
+                    "20251231": [
+                        ["600001.SH", "20260401", "20260401", "20251231", "1", 80_000_000.0, 180_000_000.0, 75_000_000.0, "0"],
+                        ["600002.SH", "20260401", "20260401", "20251231", "1", 40_000_000.0, 80_000_000.0, 25_000_000.0, "0"],
+                    ],
+                    "20250930": [
+                        ["600001.SH", "20251030", "20251030", "20250930", "1", 90_000_000.0, 170_000_000.0, 71_000_000.0, "0"],
+                        ["600004.SH", "20251030", "20251030", "20250930", "1", 80_000_000.0, 130_000_000.0, 44_000_000.0, "0"],
+                        ["600005.SH", "20251030", "20251030", "20250930", "1", 8_000_000.0, 22_000_000.0, 10_000_000.0, "0"],
+                    ],
+                    "20250630": [
+                        ["600001.SH", "20250820", "20250820", "20250630", "1", 1_800_000.0, 9_000_000.0, 3_800_000.0, "0"],
+                        ["600004.SH", "20250820", "20250820", "20250630", "1", 70_000_000.0, 120_000_000.0, 42_000_000.0, "0"],
+                        ["600005.SH", "20250820", "20250820", "20250630", "1", 10_000_000.0, 24_000_000.0, 11_000_000.0, "0"],
+                    ],
+                }
+                cols = ["ts_code", "ann_date", "f_ann_date", "end_date", "report_type", "total_hldr_eqy_exc_min_int", "total_assets", "total_liab", "update_flag"]
+                return _ts_response(cols, data_by_p.get(period, [])), datetime.now(SHANGHAI)
+            raise AssertionError(f"unexpected api {api}")
+
+        res = tushare.fetch_financial_ttm({"trade_date": "2026-11-26"}, "tok", http=fake_http)
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.units["prev_roe_ttm"], "%")
+        self.assertEqual(res.units["prev_earnings_cash_content_ttm"], "ratio")
+        by_sym = {r["symbol"]: r for r in res.records}
+
+        # 1) 600001.SH: 无截尾精确值校验
+        s1 = by_sym["600001.SH"]
+        self.assertEqual(s1["report_period"], "2026-09-30")
+        self.assertEqual(s1["prev_report_period"], "2026-06-30")
+        self.assertAlmostEqual(s1["roe_ttm"], 20.0, places=9)
+        self.assertAlmostEqual(s1["prev_roe_ttm"], 850.0, places=9)
+        self.assertAlmostEqual(s1["earnings_cash_content_ttm"], 1.5, places=9)
+        self.assertAlmostEqual(s1["prev_earnings_cash_content_ttm"], -4.5, places=9)
+        self.assertAlmostEqual(s1["deducted_profit_ttm"], 14_000_000.0, places=9)
+        self.assertAlmostEqual(s1["pead_profit_accel"], 40.0, places=9)
+        self.assertAlmostEqual(s1["pead_rev_accel"], 10.0, places=9)
+
+        # 2) 600002.SH: 首期无上期 -> 全为 None
+        s2 = by_sym["600002.SH"]
+        self.assertEqual(s2["report_period"], "2025-12-31")
+        for col in ("prev_report_period", "prev_deducted_profit_ttm", "prev_revenue_yoy", "prev_roe_ttm", "prev_earnings_cash_content_ttm"):
+            self.assertIsNone(s2[col], msg=f"首期 {col} 必须保持 None")
+
+        # 3) 600003.SH: 当期基期缺失 -> cur_unlock 无效 -> prev_* 全为 None
+        s3 = by_sym["600003.SH"]
+        self.assertEqual(s3["report_period"], "2026-09-30")
+        self.assertIsNone(s3["deducted_profit_ttm"])
+        for col in ("prev_report_period", "prev_deducted_profit_ttm", "prev_revenue_yoy", "prev_roe_ttm", "prev_earnings_cash_content_ttm"):
+            self.assertIsNone(s3[col], msg=f"当期基期缺失时 {col} 必须保持 None")
+
+        # 4) 600004.SH: ref_unlock (2026-10-28) > cur_unlock (2026-10-20) -> 因果阻断
+        s4 = by_sym["600004.SH"]
+        for col in ("prev_report_period", "prev_deducted_profit_ttm", "prev_revenue_yoy", "prev_roe_ttm", "prev_earnings_cash_content_ttm", "pead_profit_accel", "pead_rev_accel"):
+            self.assertIsNone(s4[col], msg=f"ref_unlock > cur_unlock 时 {col} 必须保持 None")
+
+        # 5) 600005.SH: 上期盈利为负 -> prev_roe_ttm=-20.0%，prev_earnings_cash_content_ttm=None 绝不填零
+        s5 = by_sym["600005.SH"]
+        self.assertEqual(s5["prev_report_period"], "2026-06-30")
+        self.assertAlmostEqual(s5["prev_roe_ttm"], -20.0, places=9)
+        self.assertIsNone(s5["prev_earnings_cash_content_ttm"])
+
+        # 6) 跨路径一致性校验：同口径事件流送入 join_pit_financial_events，与实盘 fetch_financial_ttm 误差 < 1e-9
+        ev_df = pl.DataFrame(
+            [
+                {
+                    "symbol": "600001.SH",
+                    "report_period": "2026-06-30",
+                    "ann_date": "2026-08-25",
+                    "public_date": "2026-08-25",
+                    "effective_date": "2026-08-26",
+                    "ttm_effective_date": "2026-08-26",
+                    "deducted_profit_ttm": 10_000_000.0,
+                    "net_profit_attr_p_ttm": 17_000_000.0,
+                    "revenue_ttm": 130_000_000.0,
+                    "ocf_ttm": -76_500_000.0,
+                    "equity_attr_p": 2_200_000.0,
+                    "roe_ttm": 850.0,
+                    "revenue_yoy": 15.0,
+                    "debt_to_assets": 41.0,
+                    "earnings_cash_content_ttm": -4.5,
+                },
+                {
+                    "symbol": "600001.SH",
+                    "report_period": "2026-09-30",
+                    "ann_date": "2026-10-30",
+                    "public_date": "2026-10-30",
+                    "effective_date": "2026-10-31",
+                    "ttm_effective_date": "2026-10-31",
+                    "deducted_profit_ttm": 14_000_000.0,
+                    "net_profit_attr_p_ttm": 20_000_000.0,
+                    "revenue_ttm": 140_000_000.0,
+                    "ocf_ttm": 30_000_000.0,
+                    "equity_attr_p": 110_000_000.0,
+                    "roe_ttm": 20.0,
+                    "revenue_yoy": 25.0,
+                    "debt_to_assets": 40.0,
+                    "earnings_cash_content_ttm": 1.5,
+                },
+                {
+                    "symbol": "600005.SH",
+                    "report_period": "2026-06-30",
+                    "ann_date": "2026-08-25",
+                    "public_date": "2026-08-25",
+                    "effective_date": "2026-08-26",
+                    "ttm_effective_date": "2026-08-26",
+                    "deducted_profit_ttm": -2_000_000.0,
+                    "net_profit_attr_p_ttm": -2_000_000.0,
+                    "revenue_ttm": 60_000_000.0,
+                    "ocf_ttm": 5_000_000.0,
+                    "equity_attr_p": 10_000_000.0,
+                    "roe_ttm": -20.0,
+                    "revenue_yoy": -5.0,
+                    "debt_to_assets": 46.0,
+                    "earnings_cash_content_ttm": None,
+                },
+                {
+                    "symbol": "600005.SH",
+                    "report_period": "2026-09-30",
+                    "ann_date": "2026-10-30",
+                    "public_date": "2026-10-30",
+                    "effective_date": "2026-10-31",
+                    "ttm_effective_date": "2026-10-31",
+                    "deducted_profit_ttm": 4_000_000.0,
+                    "net_profit_attr_p_ttm": 3_000_000.0,
+                    "revenue_ttm": 65_000_000.0,
+                    "ocf_ttm": 6_000_000.0,
+                    "equity_attr_p": 12_000_000.0,
+                    "roe_ttm": 30.0,
+                    "revenue_yoy": 8.0,
+                    "debt_to_assets": 45.0,
+                    "earnings_cash_content_ttm": 2.0,
+                },
+            ]
+        )
+        panel_df = pl.DataFrame(
+            [
+                {"symbol": "600001.SH", "trade_date": "2026-11-26", "total_mv": 1e9},
+                {"symbol": "600005.SH", "trade_date": "2026-11-26", "total_mv": 1e9},
+            ]
+        )
+        joined = join_pit_financial_events(panel_df, ev_df)
+        j_by_sym = {r["symbol"]: r for r in joined.iter_rows(named=True)}
+        for sym in ("600001.SH", "600005.SH"):
+            live_r = by_sym[sym]
+            off_r = j_by_sym[sym]
+            self.assertEqual(off_r["prev_report_period"], live_r["prev_report_period"])
+            for col in (
+                "deducted_profit_ttm",
+                "prev_deducted_profit_ttm",
+                "revenue_yoy",
+                "prev_revenue_yoy",
+                "roe_ttm",
+                "prev_roe_ttm",
+                "earnings_cash_content_ttm",
+                "prev_earnings_cash_content_ttm",
+                "pead_profit_accel",
+                "pead_rev_accel",
+            ):
+                if live_r[col] is None:
+                    self.assertIsNone(off_r[col], msg=f"{sym}.{col} 缺数遮蔽不一致")
+                else:
+                    self.assertLess(abs(float(off_r[col]) - float(live_r[col])), 1e-9, msg=f"{sym}.{col} 数值偏差超限")
 
     def test_tushare_auction_snapshot_units_and_gaps(self) -> None:
         payload = _ts_response(

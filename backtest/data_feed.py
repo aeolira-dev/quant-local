@@ -1805,47 +1805,108 @@ def extract_corp_action_events(events_df: Any) -> dict[str, list[tuple[Corporate
 
 
 def compute_pead_accel_columns(ev_clean: Any) -> Any:
-    """严格按报告期先后因果为已单调去重的财务事件表附加 PEAD 边际加速字段（绝不跨未来或同报告期自比）。"""
+    """严格按报告期先后因果为已单调去重的财务事件表附加无偏跨期原始字段（绝不跨未来、绝不自比、绝不截尾）。
+
+    分层边界约束：
+    - 回测核只负责提供无偏原始本期与 `prev_*` 跨期基础字段（`prev_report_period`、
+      `prev_deducted_profit_ttm`、`prev_revenue_yoy`、`prev_roe_ttm`、`prev_earnings_cash_content_ttm`），
+      禁止再硬编码新的因子级截尾公式或策略口径；
+    - `pead_profit_accel` / `pead_rev_accel` 仅作为历史向后兼容衍生字段保留，
+      新公开或私人 PEAD/景气进攻因子一律在因子层基于原始字段自主编写。
+    """
     import polars as pl
 
-    if ev_clean is None or ev_clean.height == 0:
+    if ev_clean is None:
         return ev_clean
+    if ev_clean.height == 0:
+        return ev_clean.with_columns(
+            pl.Series("prev_report_period", [], dtype=pl.String),
+            pl.Series("prev_deducted_profit_ttm", [], dtype=pl.Float64),
+            pl.Series("prev_revenue_yoy", [], dtype=pl.Float64),
+            pl.Series("prev_roe_ttm", [], dtype=pl.Float64),
+            pl.Series("prev_earnings_cash_content_ttm", [], dtype=pl.Float64),
+            pl.Series("pead_profit_accel", [], dtype=pl.Float64),
+            pl.Series("pead_rev_accel", [], dtype=pl.Float64),
+        )
+
+    def _clean_opt_float(val: Any) -> float | None:
+        if val is None:
+            return None
+        fv = float(val)
+        return fv if math.isfinite(fv) else None
+
+    cols = set(ev_clean.columns)
+    sel_exprs = [
+        pl.col("symbol"),
+        pl.col("report_period"),
+        pl.col("effective_date"),
+        pl.col("ttm_effective_date"),
+        pl.col("deducted_profit_ttm")
+        if "deducted_profit_ttm" in cols
+        else pl.lit(None, dtype=pl.Float64).alias("deducted_profit_ttm"),
+        pl.col("revenue_yoy")
+        if "revenue_yoy" in cols
+        else pl.lit(None, dtype=pl.Float64).alias("revenue_yoy"),
+        pl.col("roe_ttm")
+        if "roe_ttm" in cols
+        else pl.lit(None, dtype=pl.Float64).alias("roe_ttm"),
+        pl.col("earnings_cash_content_ttm")
+        if "earnings_cash_content_ttm" in cols
+        else pl.lit(None, dtype=pl.Float64).alias("earnings_cash_content_ttm"),
+    ]
 
     prev_rps: list[str | None] = []
     prev_dps: list[float | None] = []
     prev_revs: list[float | None] = []
+    prev_roes: list[float | None] = []
+    prev_cashes: list[float | None] = []
     p_accels: list[float | None] = []
     r_accels: list[float | None] = []
     cur_sym: str | None = None
     last_rp = ""
     last_dp: float | None = None
     last_rev: float | None = None
+    last_roe: float | None = None
+    last_cash: float | None = None
     last_unlock = ""
     prev_rp = ""
     prev_dp: float | None = None
     prev_rev: float | None = None
+    prev_roe: float | None = None
+    prev_cash: float | None = None
     prev_unlock = ""
-    for sym_v, rp_v, eff_v, ttm_eff_v, dp_v, rev_v in ev_clean.select(
-        ["symbol", "report_period", "effective_date", "ttm_effective_date", "deducted_profit_ttm", "revenue_yoy"]
-    ).iter_rows():
+    for sym_v, rp_v, eff_v, ttm_eff_v, dp_v, rev_v, roe_v, cash_v in ev_clean.select(sel_exprs).iter_rows():
         if sym_v != cur_sym:
             cur_sym = sym_v
             last_rp = ""
             last_dp = None
             last_rev = None
+            last_roe = None
+            last_cash = None
             last_unlock = ""
             prev_rp = ""
             prev_dp = None
             prev_rev = None
+            prev_roe = None
+            prev_cash = None
             prev_unlock = ""
         rp_s = str(rp_v or "")
         cur_unlock = max(str(eff_v or ""), str(ttm_eff_v or "")) if ttm_eff_v else ""
         if rp_s > last_rp:
-            prev_rp, prev_dp, prev_rev, prev_unlock = last_rp, last_dp, last_rev, last_unlock
+            prev_rp, prev_dp, prev_rev, prev_roe, prev_cash, prev_unlock = (
+                last_rp,
+                last_dp,
+                last_rev,
+                last_roe,
+                last_cash,
+                last_unlock,
+            )
         is_same = rp_s == last_rp
         ref_rp = prev_rp if is_same else last_rp
         ref_dp = prev_dp if is_same else last_dp
         ref_rev = prev_rev if is_same else last_rev
+        ref_roe = prev_roe if is_same else last_roe
+        ref_cash = prev_cash if is_same else last_cash
         ref_unlock = prev_unlock if is_same else last_unlock
 
         pa_val: float | None = None
@@ -1853,10 +1914,15 @@ def compute_pead_accel_columns(ev_clean: Any) -> Any:
         out_rp: str | None = None
         out_dp: float | None = None
         out_rev: float | None = None
+        out_roe: float | None = None
+        out_cash: float | None = None
         if cur_unlock and ref_rp and rp_s > ref_rp and ref_unlock and ref_unlock <= cur_unlock:
             out_rp = ref_rp
-            out_dp = float(ref_dp) if ref_dp is not None else None
-            out_rev = float(ref_rev) if ref_rev is not None else None
+            out_dp = _clean_opt_float(ref_dp)
+            out_rev = _clean_opt_float(ref_rev)
+            out_roe = _clean_opt_float(ref_roe)
+            out_cash = _clean_opt_float(ref_cash)
+            # 历史向后兼容衍生字段（含截尾阈值；数据层与回测核不再新增因子级公式）
             if dp_v is not None and ref_dp is not None and abs(float(ref_dp)) > 1e5:
                 raw_pa = (float(dp_v) - float(ref_dp)) / abs(float(ref_dp)) * 100.0
                 if math.isfinite(raw_pa):
@@ -1868,18 +1934,24 @@ def compute_pead_accel_columns(ev_clean: Any) -> Any:
         prev_rps.append(out_rp)
         prev_dps.append(out_dp)
         prev_revs.append(out_rev)
+        prev_roes.append(out_roe)
+        prev_cashes.append(out_cash)
         p_accels.append(pa_val)
         r_accels.append(ra_val)
         if cur_unlock:
             last_rp = rp_s
-            last_dp = float(dp_v) if dp_v is not None else None
-            last_rev = float(rev_v) if rev_v is not None else None
+            last_dp = _clean_opt_float(dp_v)
+            last_rev = _clean_opt_float(rev_v)
+            last_roe = _clean_opt_float(roe_v)
+            last_cash = _clean_opt_float(cash_v)
             last_unlock = cur_unlock
 
     return ev_clean.with_columns(
         pl.Series("prev_report_period", prev_rps, dtype=pl.String),
         pl.Series("prev_deducted_profit_ttm", prev_dps, dtype=pl.Float64),
         pl.Series("prev_revenue_yoy", prev_revs, dtype=pl.Float64),
+        pl.Series("prev_roe_ttm", prev_roes, dtype=pl.Float64),
+        pl.Series("prev_earnings_cash_content_ttm", prev_cashes, dtype=pl.Float64),
         pl.Series("pead_profit_accel", p_accels, dtype=pl.Float64),
         pl.Series("pead_rev_accel", r_accels, dtype=pl.Float64),
     )
@@ -2465,17 +2537,21 @@ class PITMemoryFetcher:
         return pair
 
     _FIN_TTM_FIELDS: tuple[str, ...] = (
+        "prev_report_period",
         "deducted_profit_ttm",
         "prev_deducted_profit_ttm",
         "net_profit_attr_p_ttm",
         "revenue_ttm",
         "ocf_ttm",
         "roe_ttm",
+        "prev_roe_ttm",
         "revenue_yoy",
         "prev_revenue_yoy",
+        "earnings_cash_content_ttm",
+        "prev_earnings_cash_content_ttm",
+        # 历史向后兼容衍生字段（数据层与回测核不再新增因子级公式）
         "pead_profit_accel",
         "pead_rev_accel",
-        "earnings_cash_content_ttm",
     )
 
     def _index_financial_events(self, df: Any) -> None:

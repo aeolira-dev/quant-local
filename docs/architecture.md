@@ -23,7 +23,7 @@
 - `backtest/`：严格 PIT 历史回测引擎（离线面板与辅助数据增量回填、全局后复权、跨除权日分红送转整数分结算、精确策略复用模式与 Polars + Rust C-ABI `cdylib` 加速核，与 `ledger/account.py` 0 分对账；结果落 `<private>/data/backtests/` 不触碰 `runs/`/`accounts/`）
 - `news/`：独立新闻/公告与舆情情绪模块（纯标准库接入巨潮 CNINFO 公告、扶摇快讯/个股新闻/专题、Tushare `major_news`；防 101 页回卷与日期级 PIT 过滤、二级去重、反义反转词规则情绪护栏、SQLite 归档 `<private>/data/news/` 及 `TextEvidence` 输出）
 - `entry/channels/`：极薄多渠道推送与对话桥（零依赖 `channels_doctor`、跨平台 SQLite 推送幂等防重 `<private>/data/channels/`、强制 `find_leaks` 零泄漏闸门、Telegram UTF-16 分片与长轮询白名单对话桥、企业微信群机器人/应用、Apprise 函数内惰性推送）
-- `research/`：隔离式自动因子挖掘、单因子七步研究、原生多因子合成研究与同场赛马模块（严格时序 `Train/Valid/Test(OOS)` + `embargo_days` 隔离切分、缺数不填零与 Student-t/Bonferroni/Holm 多重检验闸门、`research/multifactor_lab.py` 支持 `Rank [0,100]` / `Z-Score` 合成、`cap_quantile` 头部截断、`filter_drop` 前端硬踢与 `penalty` 单边扣分、三级消融×调仓频率网格与严格仅样本内盲选冻结主方案、无行业上限水分对照、持仓只数邻域与同初池随机选股基线；复用 `backtest/` OOS 扣费回测、全量实验与多因子研究落 `<private>/data/research/` 及 `experiments.sqlite`，代码级硬禁止写入 `factors/`/`strategies/`/`runs/`/`accounts/`，并支持异步子进程 `fsjob_`/`mfjob_` 与前向/回测双口径脱敏同场赛马）
+- `research/`：隔离式自动因子挖掘、单因子七步研究、原生多因子合成研究与同场赛马模块（严格时序 `Train/Valid/Test(OOS)` + `embargo_days` 隔离切分、缺数不填零与 Student-t/Bonferroni/Holm 多重检验闸门、`research/multifactor_lab.py` 支持 `Rank [0,100]` / `Z-Score` 合成、`cap_quantile` 头部截断、`filter_drop` 前端硬踢与 `penalty` 单边扣分、三级消融×调仓频率网格与严格仅样本内盲选冻结主方案、无行业上限水分对照、持仓只数邻域、同初池随机选股基线与可选 `initial_cash_yuan` 初始资金口径透传（缺省读取 `settings.account_defaults().initial_cash_cents`，未配置回退 `DEFAULT_ACCOUNT_INITIAL_CASH_CENTS`，导出脱敏报告强制剥离绝对金额字段）；复用 `backtest/` OOS 扣费回测、全量实验与多因子研究落 `<private>/data/research/` 及 `experiments.sqlite`，代码级硬禁止写入 `factors/`/`strategies/`/`runs/`/`accounts/`，并支持异步子进程 `fsjob_`/`mfjob_` 与前向/回测双口径脱敏同场赛马）
 
 ## 2. 模块职责与单向依赖约束
 
@@ -40,6 +40,7 @@
 **严格解耦红线**：
 - 跨模块只能调用对方公开模块入口和 `core` 数据契约，禁止跨模块读写内部 SQLite 表或临时缓存文件。
 - 业务运行时状态一律落在私人运行目录，源码目录保持只读可打包。
+- **数据层/回测核 vs 因子层职责边界**：数据层（`data/fields.py`、`data/tushare.py`）与回测核（`backtest/data_feed.py`、`backtest/polars_kernel.py`）**禁止再硬编码新的因子级截尾公式或策略口径**，只负责提供无偏、不截尾的原始本期与 `prev_*` 跨期基础字段；既有 `pead_profit_accel` / `pead_rev_accel` 仅作为历史向后兼容衍生字段保留，新公开或私人 PEAD/景气进攻因子一律放到 `factors/public/` 或 `<private>/factors/` 中，基于原始 `deducted_profit_ttm / prev_deducted_profit_ttm / revenue_yoy / prev_revenue_yoy / roe_ttm / prev_roe_ttm / earnings_cash_content_ttm / prev_earnings_cash_content_ttm` 自主编写。
 
 ### 2.1 数据层契约（`core` 与 `data`）
 
@@ -69,7 +70,7 @@
     - `stock_moneyflow`（`by_date` / `by_symbol`）：`tushare`（`moneyflow_dc` 按 `limit/offset` 分页拉全市场并过滤非 A 股代码，金额原值万元统一 `×10000` 标准化为 `CNY`）
     - `board_moneyflow`（`by_date` / `by_symbol`）：`tushare`（`moneyflow_ind_dc` 分页拉取，金额原值即为 `CNY`）
   - **严格 PIT 财报 TTM 质量与估值底表**：
-    - `financial_ttm`（`by_date` / `by_symbol`）：`tushare`（基于 `fina_indicator_vip`、`income_vip`、`cashflow_vip`、`balancesheet_vip` 合并报表，严格按 `max(ann_date, f_ann_date) < trade_date` 过滤确保公开后次交易日起可用，合并同报告期 `update_flag` 0/1 并按年报直取、季报 `本期 + 上年年报 - 上年同期` 拼装 TTM，任一组件缺失返回 `None` 绝不填零；同步按严格早于当期的上一有效报告期计算 `prev_report_period`、`prev_deducted_profit_ttm`、`prev_revenue_yoy`、`pead_profit_accel` 与 `pead_rev_accel` 边际加速字段；`router.py` 对全市场 `by_date` 结果按交易日落本地 JSON 缓存于 `<private>/data/cache/financial_ttm/`）
+    - `financial_ttm`（`by_date` / `by_symbol`）：`tushare`（基于 `fina_indicator_vip`、`income_vip`、`cashflow_vip`、`balancesheet_vip` 合并报表，严格按 `max(ann_date, f_ann_date) < trade_date` 过滤确保公开后次交易日起可用，合并同报告期 `update_flag` 0/1 并按年报直取、季报 `本期 + 上年年报 - 上年同期` 拼装 TTM，任一组件缺失返回 `None` 绝不填零；同步按严格 PIT 因果不变量（`cur_unlock` 与 `ref_unlock` 均有效、`report_period > prev_report_period` 且 `ref_unlock <= cur_unlock`）输出无偏不截尾的上一有效报告期原始字段 `prev_report_period`、`prev_deducted_profit_ttm`（`CNY`）、`prev_revenue_yoy`（`%`）、`prev_roe_ttm`（`%`）与 `prev_earnings_cash_content_ttm`（`ratio`），并与离线 `financial_events` / `join_pit_financial_events` 口径零偏差对齐；既有 `pead_profit_accel` 与 `pead_rev_accel` 仅作历史向后兼容衍生字段保留，新 PEAD/景气因子一律在因子层编写；`router.py` 对全市场 `by_date` 结果按交易日落本地 JSON 缓存于 `<private>/data/cache/financial_ttm/`）
   - **严格 PIT 股东筹码与风险底表（Tushare 单源，按交易日缓存于 `<private>/data/cache/<dataset>/`）**：
     - `shareholder_count`（`by_date` / `by_symbol`）：`tushare`（`stk_holdernumber`，日期分片自动二分避免大 offset 漏行；严格 `ann_date < trade_date`，`holder_num` 为 `count` 且空值绝不填零，计算上期户数与环比变动 `holder_num_change_pct`）
     - `top10_holders`（`by_date` / `by_symbol`，默认 `scope="float"` 走 `top10_floatholders`，支持 `scope="all"` 走 `top10_holders`）：`tushare`（严格 `ann_date < trade_date`，按 `(symbol, end_date)` 选最新公告版，聚合前十大流通/总股本持股占比与较上期变动，持股量单位 `shares` ×1）

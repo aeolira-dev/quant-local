@@ -110,8 +110,10 @@ UNITS: dict[str, str] = {
     "md_net_inflow_rate": "%",
     "sm_net_inflow_rate": "%",
     "roe_ttm": "%",
+    "prev_roe_ttm": "%",
     "revenue_yoy": "%",
     "prev_revenue_yoy": "%",
+    # 历史向后兼容衍生字段（数据层禁止再新增带截尾阈值的衍生因子列）
     "pead_profit_accel": "%",
     "pead_rev_accel": "%",
     "debt_to_assets": "%",
@@ -133,6 +135,7 @@ UNITS: dict[str, str] = {
     "pb": "ratio",
     "adj_factor": "ratio",
     "earnings_cash_content_ttm": "ratio",
+    "prev_earnings_cash_content_ttm": "ratio",
     "member_count": "count",
     "open_times": "count",
     "limit_times": "count",
@@ -470,6 +473,8 @@ DATASETS: dict[str, dict[str, Any]] = {
     },
     "financial_ttm": {
         "label": "财报 PIT TTM 指标",
+        # 数据层只负责提供无偏原始本期与 prev_* 跨期基础字段，禁止再硬编码新的因子级截尾公式或策略口径；
+        # pead_profit_accel / pead_rev_accel 仅作历史向后兼容衍生字段保留。
         "fields": (
             "symbol",
             "trade_date",
@@ -484,12 +489,15 @@ DATASETS: dict[str, dict[str, Any]] = {
             "ocf_ttm",
             "equity_attr_p",
             "roe_ttm",
+            "prev_roe_ttm",
             "revenue_yoy",
             "prev_revenue_yoy",
-            "pead_profit_accel",
-            "pead_rev_accel",
             "debt_to_assets",
             "earnings_cash_content_ttm",
+            "prev_earnings_cash_content_ttm",
+            # 历史向后兼容衍生字段（新 PEAD/景气进攻因子一律放到因子层基于上述原始字段编写）
+            "pead_profit_accel",
+            "pead_rev_accel",
         ),
         "shapes": ("by_date", "by_symbol"),
     },

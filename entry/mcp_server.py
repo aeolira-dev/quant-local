@@ -991,6 +991,11 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     },
                     "run_backtest": {"type": "boolean", "default": True, "description": "是否运行扣费组合回测与消融/调仓频率横评。"},
                     "backend": {"type": "string", "enum": ["auto", "rust", "python"], "default": "auto", "description": "回测核后端。"},
+                    "initial_cash_yuan": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "可选覆盖组合回测初始资金（元，默认读取工作区 [account].initial_cash_cents，未配置时回退 100 万元；脱敏报告自动剥离绝对金额）。",
+                    },
                     "run_random_baseline": {"type": "boolean", "default": False, "description": "是否对冻结主方案运行同初池固定规则随机选股对照基线。"},
                     "random_baseline_trials": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "随机选股对照试验次数。"},
                     "save": {"type": "boolean", "default": True, "description": "是否不可变落盘至隔离研究区并登记 SQLite multifactor_studies 表。"},
@@ -1878,6 +1883,9 @@ class QuantMCPServer:
         attach_datasets = _optional_str_list(args, "attach_datasets")
         run_backtest = _optional_bool(args, "run_backtest", True)
         backend = _optional_str(args, "backend") or "auto"
+        initial_cash_yuan = _optional_number(args, "initial_cash_yuan")
+        if initial_cash_yuan is not None and initial_cash_yuan <= 0.0:
+            raise ValueError(f"参数 'initial_cash_yuan' 必须 > 0: {initial_cash_yuan!r}")
         run_random_baseline = _optional_bool(args, "run_random_baseline", False)
         random_trials = _clamp_int(args.get("random_baseline_trials"), default=20, minimum=1, maximum=100)
         save = _optional_bool(args, "save", True)
@@ -1899,6 +1907,7 @@ class QuantMCPServer:
                 rebalance_freqs=rebalance_freqs,
                 execution_price_mode=exec_mode,
                 backend=backend,
+                initial_cash_yuan=initial_cash_yuan,
                 compare_uncapped_industry=compare_uncapped,
                 neighbor_top_ns=neighbor_top_ns,
                 stress_windows=stress_windows,
@@ -1925,6 +1934,7 @@ class QuantMCPServer:
             rebalance_freqs=rebalance_freqs,
             execution_price_mode=exec_mode,
             backend=backend,
+            initial_cash_yuan=initial_cash_yuan,
             compare_uncapped_industry=compare_uncapped,
             neighbor_top_ns=neighbor_top_ns,
             stress_windows=stress_windows,

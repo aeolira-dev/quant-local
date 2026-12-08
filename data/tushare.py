@@ -234,12 +234,15 @@ _FINANCIAL_TTM_FIELDS = frozenset(
         "ocf_ttm",
         "equity_attr_p",
         "roe_ttm",
+        "prev_roe_ttm",
         "revenue_yoy",
         "prev_revenue_yoy",
-        "pead_profit_accel",
-        "pead_rev_accel",
         "debt_to_assets",
         "earnings_cash_content_ttm",
+        "prev_earnings_cash_content_ttm",
+        # 历史向后兼容衍生字段（数据层不再新增带截尾阈值的衍生因子列）
+        "pead_profit_accel",
+        "pead_rev_accel",
     }
 )
 _SHAREHOLDER_COUNT_FIELDS = frozenset(
@@ -1943,6 +1946,8 @@ def _resolve_rev_yoy(
     fi_p: dict[str, dict[str, Any]],
     inc_p: dict[str, dict[str, Any]],
     period: str,
+    *,
+    max_ann: str | None = None,
 ) -> float | None:
     """提取单期营收同比增速（优先 fina_indicator.or_yoy，缺失时回退合并利润表同比计算）。"""
     fi_cur = fi_p.get(period)
@@ -1956,6 +1961,7 @@ def _resolve_rev_yoy(
     if (
         inc_cur is not None
         and inc_prev is not None
+        and (max_ann is None or str(inc_prev["_ann_date"]) <= max_ann)
         and inc_cur.get("revenue") is not None
         and inc_prev.get("revenue") is not None
         and float(inc_prev["revenue"]) > 0
@@ -2091,6 +2097,76 @@ def _compute_ttm_flow(
     return ttm_val, latest_ann
 
 
+def _compute_period_pit_ttm_state(
+    fi_p: dict[str, dict[str, Any]],
+    inc_p: dict[str, dict[str, Any]],
+    cf_p: dict[str, dict[str, Any]],
+    bs_p: dict[str, dict[str, Any]],
+    period: str,
+) -> dict[str, Any]:
+    """计算单期严格 PIT TTM 原始指标与解锁公告日（绝不填零、绝不截尾）。"""
+    year = int(period[:4])
+    prev_same_p = f"{year - 1}{period[4:]}"
+
+    ded_ttm, ded_ann = _compute_ttm_flow(fi_p, period, "profit_dedt")
+    np_ttm, np_ann = _compute_ttm_flow(inc_p, period, "n_income_attr_p")
+    rev_ttm, rev_ann = _compute_ttm_flow(inc_p, period, "revenue")
+    ocf_ttm, ocf_ann = _compute_ttm_flow(cf_p, period, "n_cashflow_act")
+
+    fi_cur = fi_p.get(period)
+    inc_cur = inc_p.get(period)
+    cf_cur = cf_p.get(period)
+    bs_cur = bs_p.get(period)
+    bs_prev = bs_p.get(prev_same_p)
+
+    own_anns = [str(r["_ann_date"]) for r in (fi_cur, inc_cur, cf_cur, bs_cur) if r is not None]
+    pub_ann = max(own_anns) if own_anns else None
+    ttm_anns = [a for a in (ded_ann, np_ann, rev_ann, ocf_ann) if a]
+    unlock_ann = (
+        max([*ttm_anns, pub_ann])
+        if (ttm_anns and pub_ann is not None)
+        else (max(ttm_anns) if ttm_anns else None)
+    )
+
+    eq_now = bs_cur.get("total_hldr_eqy_exc_min_int") if bs_cur else None
+    eq_prev = (
+        bs_prev.get("total_hldr_eqy_exc_min_int")
+        if (
+            bs_prev is not None
+            and (unlock_ann is None or str(bs_prev["_ann_date"]) <= unlock_ann)
+        )
+        else None
+    )
+    eq_ann = str(bs_cur["_ann_date"]) if bs_cur else None
+
+    roe_ttm: float | None = None
+    if np_ttm is not None and eq_now is not None and eq_now > 0:
+        avg_eq = (eq_now + eq_prev) / 2.0 if (eq_prev is not None and eq_prev > 0) else eq_now
+        roe_ttm = round((np_ttm / avg_eq) * 100.0, 4)
+
+    cash_content: float | None = None
+    if ocf_ttm is not None and np_ttm is not None and np_ttm > 0:
+        cash_content = round(ocf_ttm / np_ttm, 4)
+
+    rev_yoy = _resolve_rev_yoy(fi_p, inc_p, period, max_ann=unlock_ann)
+    return {
+        "ded_ttm": ded_ttm,
+        "ded_ann": ded_ann,
+        "np_ttm": np_ttm,
+        "np_ann": np_ann,
+        "rev_ttm": rev_ttm,
+        "rev_ann": rev_ann,
+        "ocf_ttm": ocf_ttm,
+        "ocf_ann": ocf_ann,
+        "eq_now": eq_now,
+        "eq_ann": eq_ann,
+        "roe_ttm": roe_ttm,
+        "cash_content": cash_content,
+        "rev_yoy": rev_yoy,
+        "unlock_ann": unlock_ann,
+    }
+
+
 def fetch_financial_ttm(
     params: dict[str, Any],
     credential: str | None,
@@ -2189,44 +2265,50 @@ def fetch_financial_ttm(
         if not candidate_periods:
             continue
         latest_p = candidate_periods[-1]
-        year = int(latest_p[:4])
-        prev_same_p = f"{year - 1}{latest_p[4:]}"
-
-        ded_ttm, ded_ann = _compute_ttm_flow(fi_p, latest_p, "profit_dedt")
-        np_ttm, np_ann = _compute_ttm_flow(inc_p, latest_p, "n_income_attr_p")
-        rev_ttm, rev_ann = _compute_ttm_flow(inc_p, latest_p, "revenue")
-        ocf_ttm, ocf_ann = _compute_ttm_flow(cf_p, latest_p, "n_cashflow_act")
-
-        bs_cur = bs_p.get(latest_p)
-        bs_prev = bs_p.get(prev_same_p)
-        eq_now = bs_cur.get("total_hldr_eqy_exc_min_int") if bs_cur else None
-        eq_prev = bs_prev.get("total_hldr_eqy_exc_min_int") if bs_prev else None
-        eq_ann = str(bs_cur["_ann_date"]) if bs_cur else None
-
-        roe_ttm: float | None = None
-        if np_ttm is not None and eq_now is not None and eq_now > 0:
-            avg_eq = (eq_now + eq_prev) / 2.0 if (eq_prev is not None and eq_prev > 0) else eq_now
-            roe_ttm = round((np_ttm / avg_eq) * 100.0, 4)
-
-        cash_content: float | None = None
-        if ocf_ttm is not None and np_ttm is not None and np_ttm > 0:
-            cash_content = round(ocf_ttm / np_ttm, 4)
+        cur_state = _compute_period_pit_ttm_state(fi_p, inc_p, cf_p, bs_p, latest_p)
+        ded_ttm = cur_state["ded_ttm"]
+        ded_ann = cur_state["ded_ann"]
+        np_ttm = cur_state["np_ttm"]
+        np_ann = cur_state["np_ann"]
+        rev_ttm = cur_state["rev_ttm"]
+        rev_ann = cur_state["rev_ann"]
+        ocf_ttm = cur_state["ocf_ttm"]
+        ocf_ann = cur_state["ocf_ann"]
+        eq_now = cur_state["eq_now"]
+        eq_ann = cur_state["eq_ann"]
+        roe_ttm = cur_state["roe_ttm"]
+        cash_content = cur_state["cash_content"]
+        rev_yoy = cur_state["rev_yoy"]
+        cur_unlock: str | None = cur_state["unlock_ann"]
 
         fi_cur = fi_p.get(latest_p)
-        rev_yoy = _resolve_rev_yoy(fi_p, inc_p, latest_p)
+        bs_cur = bs_p.get(latest_p)
 
+        # 严格 PIT 跨期原始字段：仅在 cur_unlock 与 ref_unlock 均有效、
+        # report_period > prev_report_period 且 ref_unlock <= cur_unlock 时填充；
+        # 缺期、首期或基期缺失一律保持 None，绝不填零、绝不截尾。
         prev_p: str | None = None
         prev_ded_ttm: float | None = None
         prev_rev_yoy: float | None = None
-        for cand_prev in reversed(candidate_periods[:-1]):
-            c_ded, _ = _compute_ttm_flow(fi_p, cand_prev, "profit_dedt")
-            c_rev = _resolve_rev_yoy(fi_p, inc_p, cand_prev)
-            if c_ded is not None and c_rev is not None:
-                prev_p, prev_ded_ttm, prev_rev_yoy = cand_prev, c_ded, c_rev
+        prev_roe_ttm: float | None = None
+        prev_cash_content: float | None = None
+        if cur_unlock:
+            for cand_prev in reversed(candidate_periods[:-1]):
+                if not (latest_p > cand_prev):
+                    continue
+                cand_state = _compute_period_pit_ttm_state(fi_p, inc_p, cf_p, bs_p, cand_prev)
+                ref_unlock: str | None = cand_state["unlock_ann"]
+                if not ref_unlock:
+                    continue
+                if ref_unlock <= cur_unlock:
+                    prev_p = cand_prev
+                    prev_ded_ttm = cand_state["ded_ttm"]
+                    prev_rev_yoy = cand_state["rev_yoy"]
+                    prev_roe_ttm = cand_state["roe_ttm"]
+                    prev_cash_content = cand_state["cash_content"]
                 break
-            if prev_p is None and (c_ded is not None or c_rev is not None):
-                prev_p, prev_ded_ttm, prev_rev_yoy = cand_prev, c_ded, c_rev
 
+        # 历史向后兼容衍生字段（含截尾阈值；数据层禁止再新增因子级公式，新 PEAD 因子请在因子层编写）
         pead_profit_accel: float | None = None
         if ded_ttm is not None and prev_ded_ttm is not None and abs(float(prev_ded_ttm)) > 1e5:
             raw_pa = (float(ded_ttm) - float(prev_ded_ttm)) / abs(float(prev_ded_ttm)) * 100.0
@@ -2284,12 +2366,14 @@ def fetch_financial_ttm(
                 "ocf_ttm": round(ocf_ttm, 2) if ocf_ttm is not None else None,
                 "equity_attr_p": round(eq_now, 2) if eq_now is not None else None,
                 "roe_ttm": roe_ttm,
+                "prev_roe_ttm": prev_roe_ttm,
                 "revenue_yoy": round(float(rev_yoy), 4) if rev_yoy is not None else None,
                 "prev_revenue_yoy": round(float(prev_rev_yoy), 4) if prev_rev_yoy is not None else None,
                 "pead_profit_accel": pead_profit_accel,
                 "pead_rev_accel": pead_rev_accel,
                 "debt_to_assets": round(float(d2a), 4) if d2a is not None else None,
                 "earnings_cash_content_ttm": cash_content,
+                "prev_earnings_cash_content_ttm": prev_cash_content,
             }
         )
 

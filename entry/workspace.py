@@ -2866,6 +2866,7 @@ def execute_research_multifactor_study(
     rebalance_freqs: Sequence[int] = (1, 5, 10, 20),
     execution_price_mode: str = "open",
     backend: str = "auto",
+    initial_cash_yuan: float | None = None,
     compare_uncapped_industry: bool = True,
     neighbor_top_ns: Sequence[int] = (),
     stress_windows: Sequence[Any] | None = None,
@@ -2882,6 +2883,8 @@ def execute_research_multifactor_study(
     e_iso = parse_iso_date(end_date, "end_date").isoformat()
     tr_e_iso = parse_iso_date(train_end, "train_end").isoformat()
     va_e_iso = parse_iso_date(valid_end, "valid_end").isoformat()
+    if initial_cash_yuan is not None:
+        _yuan_to_cents(initial_cash_yuan)
     eff_sw = _normalize_stress_windows(stress_windows)
     eff_save = bool(save or export_report)
     res = run_multifactor_study(
@@ -2898,6 +2901,7 @@ def execute_research_multifactor_study(
         rebalance_freqs=tuple(int(f) for f in rebalance_freqs),
         execution_price_mode=str(execution_price_mode),
         backend=backend,
+        initial_cash_yuan=initial_cash_yuan,
         compare_uncapped_industry=bool(compare_uncapped_industry),
         neighbor_top_ns=tuple(int(k) for k in (neighbor_top_ns or ())),
         stress_windows=eff_sw,

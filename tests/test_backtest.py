@@ -1908,18 +1908,253 @@ class TestPITEventTablesAndLegacyMigration(unittest.TestCase):
             pit.set_clock("2021-07-29", "draft")
             r_prev = pit("financial_ttm", trade_date="2021-07-29").records[0]
             self.assertEqual(r_prev["report_period"], "2020-12-31")
+            self.assertIsNone(r_prev["prev_report_period"])
+            self.assertIsNone(r_prev["prev_roe_ttm"])
+            self.assertIsNone(r_prev["prev_earnings_cash_content_ttm"])
             self.assertIsNone(r_prev["pead_profit_accel"])
 
             pit.set_clock("2021-07-30", "draft")
             r_masked = pit("financial_ttm", trade_date="2021-07-30").records[0]
+            self.assertIsNone(r_masked["prev_report_period"])
+            self.assertIsNone(r_masked["prev_roe_ttm"])
+            self.assertIsNone(r_masked["prev_earnings_cash_content_ttm"])
             self.assertIsNone(r_masked["pead_profit_accel"])
             self.assertIsNone(r_masked["pead_rev_accel"])
 
             pit.set_clock("2021-08-02", "draft")
             r_ok = pit("financial_ttm", trade_date="2021-08-02").records[0]
             self.assertEqual(r_ok["prev_report_period"], "2020-12-31")
+            self.assertAlmostEqual(r_ok["prev_roe_ttm"], 9.5, places=9)
+            self.assertAlmostEqual(r_ok["prev_earnings_cash_content_ttm"], 1.2, places=9)
             self.assertAlmostEqual(r_ok["pead_profit_accel"], 25.0)
             self.assertAlmostEqual(r_ok["pead_rev_accel"], 5.5)
+
+    def test_pit_financial_events_prev_roe_cash_causal_and_unclipped(self) -> None:
+        import polars as pl
+        from backtest.data_feed import PITMemoryFetcher, compute_pead_accel_columns, load_history_panel
+        from backtest.polars_kernel import join_pit_financial_events
+
+        # 1) 空表防御：不报错且补齐全部无偏跨期与历史兼容列
+        empty_in = pl.DataFrame(
+            schema={
+                "symbol": pl.String,
+                "report_period": pl.String,
+                "effective_date": pl.String,
+                "ttm_effective_date": pl.String,
+                "deducted_profit_ttm": pl.Float64,
+                "revenue_yoy": pl.Float64,
+                "roe_ttm": pl.Float64,
+                "earnings_cash_content_ttm": pl.Float64,
+            }
+        )
+        empty_out = compute_pead_accel_columns(empty_in)
+        self.assertEqual(empty_out.height, 0)
+        for col in ("prev_report_period", "prev_deducted_profit_ttm", "prev_revenue_yoy", "prev_roe_ttm", "prev_earnings_cash_content_ttm"):
+            self.assertIn(col, empty_out.columns)
+
+        # 2) 多场景端到端 PITMemoryFetcher vs join_pit_financial_events 对账
+        with tempfile.TemporaryDirectory() as tmp:
+            priv_root = Path(tmp) / "private_ws"
+            settings = _make_settings(priv_root)
+            days = ["2021-04-01", "2021-04-28", "2021-05-06", "2021-08-25", "2021-08-30"]
+            _write_synthetic_history(
+                priv_root,
+                [
+                    {
+                        "thscode": sym,
+                        "date_ms": _ms(date.fromisoformat(d)),
+                        "open_price": 10.0,
+                        "high_price": 10.2,
+                        "low_price": 9.9,
+                        "close_price": 10.1,
+                        "volume": 500_000.0,
+                        "turnover": 5_000_000.0,
+                    }
+                    for sym in ("000001.SZ", "000002.SZ")
+                    for d in days
+                ],
+            )
+            aux_dir = priv_root / "data" / "history" / "aux"
+            aux_dir.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame(
+                [
+                    # 000001.SZ: 2020-12-31 极端 ROE(950.1234%) 与极端负现金含量(-12.3456)，绝不截尾
+                    {
+                        "symbol": "000001.SZ",
+                        "report_period": "2020-12-31",
+                        "ann_date": "2021-03-31",
+                        "public_date": "2021-03-31",
+                        "effective_date": "2021-04-01",
+                        "ttm_effective_date": "2021-04-01",
+                        "deducted_profit_ttm": 5_000_000.0,
+                        "net_profit_attr_p_ttm": 6_000_000.0,
+                        "revenue_ttm": 30_000_000.0,
+                        "ocf_ttm": -74_073_600.0,
+                        "equity_attr_p": 631_497.0,
+                        "roe_ttm": 950.1234,
+                        "revenue_yoy": 12.0,
+                        "debt_to_assets": 50.0,
+                        "earnings_cash_content_ttm": -12.3456,
+                    },
+                    # 000001.SZ: 2021-03-31 首次公告（04-28生效，04-28解锁）
+                    {
+                        "symbol": "000001.SZ",
+                        "report_period": "2021-03-31",
+                        "ann_date": "2021-04-27",
+                        "public_date": "2021-04-27",
+                        "effective_date": "2021-04-28",
+                        "ttm_effective_date": "2021-04-28",
+                        "deducted_profit_ttm": 7_000_000.0,
+                        "net_profit_attr_p_ttm": 8_000_000.0,
+                        "revenue_ttm": 35_000_000.0,
+                        "ocf_ttm": 10_000_000.0,
+                        "equity_attr_p": 50_000_000.0,
+                        "roe_ttm": 16.0,
+                        "revenue_yoy": 18.0,
+                        "debt_to_assets": 48.0,
+                        "earnings_cash_content_ttm": 1.25,
+                    },
+                    # 000001.SZ: 2021-03-31 同报告期二次更正（05-06生效），严禁同报告期自比，prev_* 仍指向 2020-12-31
+                    {
+                        "symbol": "000001.SZ",
+                        "report_period": "2021-03-31",
+                        "ann_date": "2021-05-05",
+                        "public_date": "2021-05-05",
+                        "effective_date": "2021-05-06",
+                        "ttm_effective_date": "2021-05-06",
+                        "deducted_profit_ttm": 7_500_000.0,
+                        "net_profit_attr_p_ttm": 8_500_000.0,
+                        "revenue_ttm": 36_000_000.0,
+                        "ocf_ttm": 11_000_000.0,
+                        "equity_attr_p": 50_000_000.0,
+                        "roe_ttm": 17.0,
+                        "revenue_yoy": 19.0,
+                        "debt_to_assets": 47.0,
+                        "earnings_cash_content_ttm": 1.2941,
+                    },
+                    # 000001.SZ: 2021-06-30 延迟解锁（08-25生效，08-30解锁 TTM），08-25 必须遮蔽 prev_*，08-30 指向更正后的 2021-03-31
+                    {
+                        "symbol": "000001.SZ",
+                        "report_period": "2021-06-30",
+                        "ann_date": "2021-08-24",
+                        "public_date": "2021-08-24",
+                        "effective_date": "2021-08-25",
+                        "ttm_effective_date": "2021-08-30",
+                        "deducted_profit_ttm": 9_000_000.0,
+                        "net_profit_attr_p_ttm": 10_000_000.0,
+                        "revenue_ttm": 40_000_000.0,
+                        "ocf_ttm": 14_000_000.0,
+                        "equity_attr_p": 55_000_000.0,
+                        "roe_ttm": 18.1818,
+                        "revenue_yoy": 24.0,
+                        "debt_to_assets": 45.0,
+                        "earnings_cash_content_ttm": 1.4,
+                    },
+                    # 000002.SZ: 上期 ttm_effective_date (2021-08-30) 晚于当期 (2021-08-25) -> ref_unlock > cur_unlock 必须阻断
+                    {
+                        "symbol": "000002.SZ",
+                        "report_period": "2020-12-31",
+                        "ann_date": "2021-03-31",
+                        "public_date": "2021-03-31",
+                        "effective_date": "2021-04-01",
+                        "ttm_effective_date": "2021-08-30",
+                        "deducted_profit_ttm": 5_000_000.0,
+                        "net_profit_attr_p_ttm": 5_000_000.0,
+                        "revenue_ttm": 20_000_000.0,
+                        "ocf_ttm": 6_000_000.0,
+                        "equity_attr_p": 40_000_000.0,
+                        "roe_ttm": 12.5,
+                        "revenue_yoy": 5.0,
+                        "debt_to_assets": 55.0,
+                        "earnings_cash_content_ttm": 1.2,
+                    },
+                    {
+                        "symbol": "000002.SZ",
+                        "report_period": "2021-06-30",
+                        "ann_date": "2021-08-24",
+                        "public_date": "2021-08-24",
+                        "effective_date": "2021-08-25",
+                        "ttm_effective_date": "2021-08-25",
+                        "deducted_profit_ttm": 6_000_000.0,
+                        "net_profit_attr_p_ttm": 6_000_000.0,
+                        "revenue_ttm": 22_000_000.0,
+                        "ocf_ttm": 7_200_000.0,
+                        "equity_attr_p": 42_000_000.0,
+                        "roe_ttm": 14.2857,
+                        "revenue_yoy": 10.0,
+                        "debt_to_assets": 54.0,
+                        "earnings_cash_content_ttm": 1.2,
+                    },
+                ]
+            ).write_parquet(aux_dir / "financial_events.parquet")
+
+            panel = load_history_panel(
+                settings,
+                start_date="2021-04-01",
+                end_date="2021-08-30",
+                warmup_calendar_days=0,
+                load_aux=("financial_ttm",),
+            )
+            pit = PITMemoryFetcher(panel, execution_price_mode="close", strict_future_error=True)
+            joined = join_pit_financial_events(
+                panel.bars_df.with_columns(pl.lit(1e8).alias("total_mv")),
+                panel.aux_tables["financial_events"],
+            )
+            j_map = {(r["symbol"], r["trade_date"]): r for r in joined.iter_rows(named=True)}
+
+            # 同报告期更正日 05-06：仍指向 2020-12-31 的无截尾极端值
+            j_0506 = j_map[("000001.SZ", "2021-05-06")]
+            self.assertEqual(j_0506["prev_report_period"], "2020-12-31")
+            self.assertAlmostEqual(j_0506["prev_roe_ttm"], 950.1234, places=9)
+            self.assertAlmostEqual(j_0506["prev_earnings_cash_content_ttm"], -12.3456, places=9)
+
+            # 08-25 尚未到 ttm_effective_date=08-30 -> 全部 prev_* 遮蔽为 None
+            j_0825 = j_map[("000001.SZ", "2021-08-25")]
+            self.assertIsNone(j_0825["prev_report_period"])
+            self.assertIsNone(j_0825["prev_roe_ttm"])
+            self.assertIsNone(j_0825["prev_earnings_cash_content_ttm"])
+
+            # 08-30 解锁后指向更正后的 2021-03-31
+            j_0830 = j_map[("000001.SZ", "2021-08-30")]
+            self.assertEqual(j_0830["prev_report_period"], "2021-03-31")
+            self.assertAlmostEqual(j_0830["prev_roe_ttm"], 17.0, places=9)
+            self.assertAlmostEqual(j_0830["prev_earnings_cash_content_ttm"], 1.2941, places=9)
+
+            # 000002.SZ 在 08-25 与 08-30 因 ref_unlock(08-30) > cur_unlock(08-25) 全部 prev_* 保持 None
+            for td_chk in ("2021-08-25", "2021-08-30"):
+                j2 = j_map[("000002.SZ", td_chk)]
+                self.assertIsNone(j2["prev_report_period"])
+                self.assertIsNone(j2["prev_roe_ttm"])
+                self.assertIsNone(j2["prev_earnings_cash_content_ttm"])
+
+            # 全日期逐股核对 PITMemoryFetcher 与 join_pit_financial_events 零偏差
+            check_cols = (
+                "report_period",
+                "prev_report_period",
+                "deducted_profit_ttm",
+                "prev_deducted_profit_ttm",
+                "revenue_yoy",
+                "prev_revenue_yoy",
+                "roe_ttm",
+                "prev_roe_ttm",
+                "earnings_cash_content_ttm",
+                "prev_earnings_cash_content_ttm",
+                "pead_profit_accel",
+                "pead_rev_accel",
+            )
+            for td_chk in days:
+                pit.set_clock(td_chk, "draft")
+                pit_by_sym = {r["symbol"]: r for r in pit("financial_ttm", trade_date=td_chk).records}
+                for sym in ("000001.SZ", "000002.SZ"):
+                    pr = pit_by_sym[sym]
+                    jr = j_map[(sym, td_chk)]
+                    for col in check_cols:
+                        if pr[col] is None:
+                            self.assertIsNone(jr[col], msg=f"{sym}@{td_chk}.{col} 遮蔽不一致")
+                        elif isinstance(pr[col], str):
+                            self.assertEqual(jr[col], pr[col], msg=f"{sym}@{td_chk}.{col} 不一致")
+                        else:
+                            self.assertLess(abs(float(jr[col]) - float(pr[col])), 1e-9, msg=f"{sym}@{td_chk}.{col} 偏差超限")
 
     def test_legacy_migration_calibration_and_idempotency(self) -> None:
         from backtest.migrate_legacy import migrate_all_legacy_data

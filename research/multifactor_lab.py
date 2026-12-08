@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
 import gc
 import math
 import re
@@ -20,7 +21,7 @@ import time as time_mod
 from typing import Any, Callable, Mapping, Sequence
 
 from backtest.data_feed import HistoryPanel
-from core.config import Settings
+from core.config import DEFAULT_ACCOUNT_INITIAL_CASH_CENTS, Settings
 from core.market import now_shanghai
 from factors.registry import FactorRegistry, discover_factors
 from research.diagnostics import compute_ic_decay, run_random_selection_baseline
@@ -1565,6 +1566,35 @@ def _summarize_bt_pair(
     }
 
 
+def _resolve_initial_cash_cents(
+    settings: Settings | None,
+    initial_cash_yuan: float | None,
+) -> int:
+    """解析多因子研究回测初始资金（整数分）：显式元 > settings.account_defaults > 全局默认 100 万元。"""
+    if initial_cash_yuan is not None:
+        if isinstance(initial_cash_yuan, bool) or not isinstance(initial_cash_yuan, (int, float)):
+            raise ResearchError(f"initial_cash_yuan 必须为正有限数值，收到: {initial_cash_yuan!r}")
+        val = float(initial_cash_yuan)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ResearchError(f"initial_cash_yuan 必须为正有限数值，收到: {initial_cash_yuan!r}")
+        cents = int((Decimal(str(val)) * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        if cents <= 0:
+            raise ResearchError(f"换算后的初始资金（分）必须 > 0，收到: {initial_cash_yuan!r}")
+        return cents
+    if settings is not None:
+        acc_attr = getattr(settings, "account_defaults", None)
+        acc_obj = acc_attr() if callable(acc_attr) else acc_attr
+        if isinstance(acc_obj, Mapping):
+            raw_cents = acc_obj.get("initial_cash_cents")
+            if isinstance(raw_cents, int) and not isinstance(raw_cents, bool) and raw_cents > 0:
+                return raw_cents
+        elif acc_obj is not None:
+            raw_cents = getattr(acc_obj, "initial_cash_cents", None)
+            if isinstance(raw_cents, int) and not isinstance(raw_cents, bool) and raw_cents > 0:
+                return raw_cents
+    return DEFAULT_ACCOUNT_INITIAL_CASH_CENTS
+
+
 def run_multifactor_study(
     settings: Settings | None,
     primary_spec: MultiFactorSpec | Mapping[str, Any],
@@ -1589,6 +1619,7 @@ def run_multifactor_study(
     rebalance_freqs: Sequence[int] = (1, 5, 10, 20),
     execution_price_mode: str = "open",
     backend: str = "auto",
+    initial_cash_yuan: float | None = None,
     compare_uncapped_industry: bool = True,
     neighbor_top_ns: Sequence[int] = (),
     stress_windows: Sequence[tuple[str, str, str]] = DEFAULT_STRESS_WINDOWS,
@@ -1655,6 +1686,7 @@ def run_multifactor_study(
         eff_buffer = eff_top_n
     if eff_max_ind < 0:
         raise ResearchError(f"max_per_industry 必须 >= 0: {max_per_industry!r}")
+    eff_initial_cash_cents = _resolve_initial_cash_cents(settings, initial_cash_yuan)
 
     sorted_h = tuple(sorted({int(h) for h in horizons}))
     if not sorted_h or sorted_h[0] < 1:
@@ -1818,6 +1850,7 @@ def run_multifactor_study(
                     buffer_size=eff_buffer,
                     max_per_industry=eff_max_ind,
                     rebalance_every_n_days=freq,
+                    initial_cash_cents=eff_initial_cash_cents,
                     execution_price_mode=execution_price_mode,
                     backend=backend,
                 )
@@ -1966,6 +1999,7 @@ def run_multifactor_study(
         buffer_size=eff_buffer,
         max_per_industry=eff_max_ind,
         rebalance_every_n_days=frozen_rebalance_days,
+        initial_cash_cents=eff_initial_cash_cents,
         execution_price_mode=execution_price_mode,
         backend=backend,
     )
@@ -2082,6 +2116,7 @@ def run_multifactor_study(
                     buffer_size=eff_buffer,
                     max_per_industry=eff_max_ind,
                     rebalance_every_n_days=freq,
+                    initial_cash_cents=eff_initial_cash_cents,
                     execution_price_mode=execution_price_mode,
                     backend=backend,
                 )
@@ -2120,6 +2155,7 @@ def run_multifactor_study(
                 buffer_size=eff_buffer,
                 max_per_industry=0,
                 rebalance_every_n_days=frozen_rebalance_days,
+                initial_cash_cents=eff_initial_cash_cents,
                 execution_price_mode=execution_price_mode,
                 backend=backend,
             )
@@ -2189,6 +2225,7 @@ def run_multifactor_study(
                         buffer_size=nb_buf,
                         max_per_industry=nb_ind,
                         rebalance_every_n_days=frozen_rebalance_days,
+                        initial_cash_cents=eff_initial_cash_cents,
                         execution_price_mode=execution_price_mode,
                         backend=backend,
                     )
@@ -2244,6 +2281,7 @@ def run_multifactor_study(
                 rebalance_every_n_days=max(1, frozen_rebalance_days),
                 n_trials=max(1, int(random_baseline_trials)),
                 seed=int(random_baseline_seed),
+                initial_cash_cents=eff_initial_cash_cents,
                 execution_price_mode=execution_price_mode,
                 backend=backend,
                 exclude_st=eff_u_spec.exclude_st,

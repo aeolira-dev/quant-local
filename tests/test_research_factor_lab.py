@@ -1270,6 +1270,274 @@ class TestEndToEndFactorStudyAndCli(unittest.TestCase):
             self.assertEqual(warns_leg, [])
             self.assertAlmostEqual(float(out_leg["priv_legacy_onearg"][0]), 30.0, places=10)
 
+    def test_private_financial_factor_auto_attaches_prev_columns_and_runs_studies(self) -> None:
+        from factors.registry import discover_factors
+        from research.factor_lab import (
+            UniverseSpec,
+            _infer_attach_datasets_for_factor,
+            build_standard_universe,
+            resolve_factor_column,
+            run_single_factor_study,
+        )
+        from research.multifactor_lab import (
+            FactorComponentSpec,
+            MultiFactorSpec,
+            run_multifactor_study,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_fin_ws"
+            settings, all_syms, day_strs = _write_synthetic_full_workspace(root, n_days=180, seed=17)
+
+            # 写入覆盖全样本窗口的多报告期 financial_events.parquet（两期以上，保证 prev_* 充分覆盖）
+            aux_dir = root / "data" / "history" / "aux"
+            fe_rows: list[dict] = []
+            for idx, sym in enumerate(all_syms):
+                base_dp = 10_000_000.0 + idx * 1_500_000.0
+                base_roe = 8.0 + (idx % 10) * 1.5
+                base_cash = 0.8 + (idx % 5) * 0.15
+                periods = [
+                    ("2022-09-30", "2022-10-25", "2022-10-26", 1.0, 0.0, 0.0),
+                    ("2022-12-31", "2023-03-15", "2023-03-16", 1.15 + (idx % 7) * 0.04, 1.5 + (idx % 6) * 0.4, 0.12),
+                    ("2023-03-31", "2023-04-20", "2023-04-21", 1.30 + (idx % 7) * 0.06, 2.5 + (idx % 6) * 0.6, 0.20),
+                ]
+                for rp, ann, eff, dp_mult, roe_add, cash_add in periods:
+                    fe_rows.append(
+                        {
+                            "symbol": sym,
+                            "report_period": rp,
+                            "ann_date": ann,
+                            "public_date": ann,
+                            "effective_date": eff,
+                            "ttm_effective_date": eff,
+                            "deducted_profit_ttm": round(base_dp * dp_mult, 2),
+                            "net_profit_attr_p_ttm": round(base_dp * dp_mult * 1.05, 2),
+                            "revenue_ttm": round(base_dp * 8.0, 2),
+                            "ocf_ttm": round(base_dp * dp_mult * (base_cash + cash_add), 2),
+                            "equity_attr_p": round(base_dp * 10.0, 2),
+                            "roe_ttm": round(base_roe + roe_add, 4),
+                            "revenue_yoy": round(10.0 + roe_add * 2.0, 4),
+                            "debt_to_assets": 42.0,
+                            "earnings_cash_content_ttm": round(base_cash + cash_add, 4),
+                        }
+                    )
+            pl.DataFrame(fe_rows).write_parquet(aux_dir / "financial_events.parquet")
+
+            # 写入私人自定义因子（同时提供 compute_panel 与 FactorContext compute），仅声明 required_datasets=('financial_ttm',)
+            priv_dir = root / "factors"
+            priv_dir.mkdir(parents=True, exist_ok=True)
+            (priv_dir / "priv_pead_roe_combo.py").write_text(
+                "\n".join(
+                    [
+                        "from core.models import FactorValue",
+                        "from factors.public._common import as_of_close_time",
+                        "META = {",
+                        "    'id': 'priv_pead_roe_combo',",
+                        "    'name': '私人扣非与ROE边际加速',",
+                        "    'version': '1.0.0',",
+                        "    'visibility': 'private',",
+                        "    'required_datasets': ('financial_ttm',),",
+                        "    'required_fields': (",
+                        "        'deducted_profit_ttm', 'prev_deducted_profit_ttm',",
+                        "        'roe_ttm', 'prev_roe_ttm',",
+                        "        'earnings_cash_content_ttm', 'prev_earnings_cash_content_ttm',",
+                        "    ),",
+                        "    'warmup_days': 1,",
+                        "    'depends_on': (),",
+                        "    'unit': 'ratio',",
+                        "    'description': '基于原始本期与 prev_* 财务字段构建无偏边际改善复合分',",
+                        "}",
+                        "def compute(ctx, universe):",
+                        "    as_of = as_of_close_time(ctx.as_of_date)",
+                        "    out = {}",
+                        "    for sym in universe:",
+                        "        fin = ctx.financial_ttm(sym)",
+                        "        if not fin:",
+                        "            out[sym] = FactorValue(value=None, unit='ratio', as_of=as_of, missing_reason='缺财报')",
+                        "            continue",
+                        "        dp, pdp = fin.get('deducted_profit_ttm'), fin.get('prev_deducted_profit_ttm')",
+                        "        roe, proe = fin.get('roe_ttm'), fin.get('prev_roe_ttm')",
+                        "        if dp is None or pdp is None or abs(float(pdp)) <= 1e-9 or roe is None or proe is None:",
+                        "            out[sym] = FactorValue(value=None, unit='ratio', as_of=as_of, missing_reason='缺上期原始列')",
+                        "            continue",
+                        "        val = (float(dp) - float(pdp)) / abs(float(pdp)) + (float(roe) - float(proe)) / 100.0",
+                        "        out[sym] = FactorValue(value=val, unit='ratio', as_of=as_of)",
+                        "    return out",
+                        "def compute_panel(universe_df):",
+                        "    import polars as pl",
+                        "    needed = ('deducted_profit_ttm', 'prev_deducted_profit_ttm', 'roe_ttm', 'prev_roe_ttm', 'earnings_cash_content_ttm', 'prev_earnings_cash_content_ttm')",
+                        "    for col in needed:",
+                        "        if col not in universe_df.columns:",
+                        "            raise KeyError(f'universe_df 缺少原始财务列: {col}')",
+                        "    dp = pl.col('deducted_profit_ttm').cast(pl.Float64)",
+                        "    pdp = pl.col('prev_deducted_profit_ttm').cast(pl.Float64)",
+                        "    roe = pl.col('roe_ttm').cast(pl.Float64)",
+                        "    proe = pl.col('prev_roe_ttm').cast(pl.Float64)",
+                        "    valid = dp.is_not_null() & pdp.is_not_null() & (pdp.abs() > 1e-9) & roe.is_not_null() & proe.is_not_null()",
+                        "    expr = pl.when(valid).then((dp - pdp) / pdp.abs() + (roe - proe) / 100.0).otherwise(None)",
+                        "    return universe_df.with_columns(expr.alias('priv_pead_roe_combo'))",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            # 再写一个仅通过 compute(ctx, universe) 回放的私人因子（无 compute_panel）与一个经 depends_on 间接依赖的因子
+            (priv_dir / "priv_cash_delta_ctx.py").write_text(
+                "\n".join(
+                    [
+                        "from core.models import FactorValue",
+                        "from factors.public._common import as_of_close_time",
+                        "META = {",
+                        "    'id': 'priv_cash_delta_ctx',",
+                        "    'name': '私人盈利现金含量边际变化(Context)',",
+                        "    'version': '1.0.0',",
+                        "    'visibility': 'private',",
+                        "    'required_datasets': ('financial_ttm',),",
+                        "    'required_fields': ('earnings_cash_content_ttm', 'prev_earnings_cash_content_ttm'),",
+                        "    'warmup_days': 1,",
+                        "    'depends_on': (),",
+                        "    'unit': 'ratio',",
+                        "    'description': '通过 FactorContext 读取 prev_earnings_cash_content_ttm',",
+                        "}",
+                        "def compute(ctx, universe):",
+                        "    as_of = as_of_close_time(ctx.as_of_date)",
+                        "    out = {}",
+                        "    for sym in universe:",
+                        "        fin = ctx.financial_ttm(sym)",
+                        "        c = fin.get('earnings_cash_content_ttm') if fin else None",
+                        "        pc = fin.get('prev_earnings_cash_content_ttm') if fin else None",
+                        "        if c is None or pc is None:",
+                        "            out[sym] = FactorValue(value=None, unit='ratio', as_of=as_of, missing_reason='缺现金含量')",
+                        "        else:",
+                        "            out[sym] = FactorValue(value=float(c) - float(pc), unit='ratio', as_of=as_of)",
+                        "    return out",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (priv_dir / "priv_indirect_fin.py").write_text(
+                "\n".join(
+                    [
+                        "from core.models import FactorValue",
+                        "META = {",
+                        "    'id': 'priv_indirect_fin',",
+                        "    'name': '间接依赖财报因子',",
+                        "    'version': '1.0.0',",
+                        "    'visibility': 'private',",
+                        "    'required_datasets': (),",
+                        "    'required_fields': (),",
+                        "    'warmup_days': 1,",
+                        "    'depends_on': ('priv_pead_roe_combo',),",
+                        "    'unit': 'ratio',",
+                        "    'description': '间接依赖测试',",
+                        "}",
+                        "def compute(ctx, universe): return {}",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            reg = discover_factors(settings)
+            # 1) 锁死 _infer_attach_datasets_for_factor 映射：financial_ttm -> financial_events（含直接与传递依赖）
+            inferred_direct = _infer_attach_datasets_for_factor(settings, "priv_pead_roe_combo", reg)
+            self.assertIn("financial_events", inferred_direct)
+            inferred_ctx = _infer_attach_datasets_for_factor(settings, "priv_cash_delta_ctx", reg)
+            self.assertIn("financial_events", inferred_ctx)
+            inferred_indirect = _infer_attach_datasets_for_factor(settings, "priv_indirect_fin", reg)
+            self.assertIn("financial_events", inferred_indirect)
+
+            eval_start = day_strs[40]
+            train_end = day_strs[95]
+            valid_end = day_strs[130]
+            eval_end = day_strs[-1]
+            u_spec = UniverseSpec(min_amount_mean_20d=0.0, min_float_mv=0.0, restatement_cooldown_days=0)
+
+            # 2) 验证 build_standard_universe 自动挂载后 universe_df 直接可见全部本期与 prev_* 原始列
+            hist_panel, u_df = build_standard_universe(
+                settings,
+                start_date=eval_start,
+                end_date=eval_end,
+                spec=u_spec,
+                attach_datasets=inferred_direct,
+            )
+            for col in (
+                "deducted_profit_ttm",
+                "prev_deducted_profit_ttm",
+                "revenue_yoy",
+                "prev_revenue_yoy",
+                "roe_ttm",
+                "prev_roe_ttm",
+                "earnings_cash_content_ttm",
+                "prev_earnings_cash_content_ttm",
+            ):
+                self.assertIn(col, u_df.columns, msg=f"universe_df 缺少 {col}")
+                self.assertGreater(u_df.filter(pl.col(col).is_not_null()).height, 0, msg=f"{col} 非空行数为 0")
+
+            # 3) 验证纯 FactorContext 回放路径也能读到 prev_earnings_cash_content_ttm 且与 universe_df 面板差值误差 < 1e-9
+            u_ctx, warns_ctx = resolve_factor_column(
+                settings,
+                hist_panel,
+                u_df.filter(pl.col("trade_date") == day_strs[-1]),
+                "priv_cash_delta_ctx",
+                factor_registry=reg,
+            )
+            self.assertEqual(len(warns_ctx), 1)
+            for row in u_ctx.select(
+                ["symbol", "priv_cash_delta_ctx", "earnings_cash_content_ttm", "prev_earnings_cash_content_ttm"]
+            ).iter_rows(named=True):
+                expected = float(row["earnings_cash_content_ttm"]) - float(row["prev_earnings_cash_content_ttm"])
+                self.assertLess(abs(float(row["priv_cash_delta_ctx"]) - expected), 1e-9)
+
+            # 4) 不显式传 attach_datasets，直接跑通单因子研究（自动推断挂载 financial_events）
+            sf_res = run_single_factor_study(
+                settings,
+                "priv_pead_roe_combo",
+                start_date=eval_start,
+                end_date=eval_end,
+                train_end=train_end,
+                valid_end=valid_end,
+                horizons=(5,),
+                direction_horizon=5,
+                embargo_days=5,
+                universe_spec=u_spec,
+                run_backtest=False,
+                anchor_factors=(),
+                style_factors=(),
+            )
+            self.assertEqual(sf_res.factor_id, "priv_pead_roe_combo")
+            self.assertGreater(sf_res.raw_coverage_by_split["test"], 0.8)
+
+            # 5) 不显式传 attach_datasets，直接跑通多因子研究（自动推断挂载 financial_events）
+            mf_spec = MultiFactorSpec(
+                scheme_id="mf_priv_fin_combo",
+                name="私人原始财报复合多因子",
+                stage="B",
+                scoring_method="rank",
+                components=(
+                    FactorComponentSpec(factor_id="priv_pead_roe_combo", direction=1, weight=1.0, role="score"),
+                    FactorComponentSpec(factor_id="turnover_mean_20d", direction=-1, weight=1.0, role="score"),
+                ),
+            )
+            mf_res = run_multifactor_study(
+                settings,
+                mf_spec,
+                start_date=eval_start,
+                end_date=eval_end,
+                train_end=train_end,
+                valid_end=valid_end,
+                horizons=(5,),
+                primary_horizon=5,
+                embargo_days=5,
+                universe_spec=u_spec,
+                top_n=5,
+                buffer_size=10,
+                max_per_industry=3,
+                rebalance_freqs=(5,),
+                run_backtest=False,
+                save=False,
+            )
+            self.assertEqual(mf_res.scheme_id, "mf_priv_fin_combo")
+            self.assertGreater(mf_res.coverage_by_split["test"], 0.8)
+
 
 if __name__ == "__main__":
     unittest.main()

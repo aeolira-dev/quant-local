@@ -204,6 +204,9 @@ _FIN_TTM_COLS = (
     "earnings_cash_content_ttm",
     "prev_deducted_profit_ttm",
     "prev_revenue_yoy",
+    "prev_roe_ttm",
+    "prev_earnings_cash_content_ttm",
+    # 历史向后兼容衍生字段（回测核禁止再新增带截尾阈值的衍生因子列）
     "pead_profit_accel",
     "pead_rev_accel",
 )
@@ -232,10 +235,13 @@ _FIN_ALL_VALUE_COLS = (
 def join_pit_financial_events(panel_df: Any, fin_events_df: Any) -> Any:
     """在 Polars 中对事件型 PIT 财报表做严格因果 `join_asof`（与 PITMemoryFetcher 零偏差）。
 
-    守卫：
+    守卫与分层边界：
     - 仅保留单调推进的最新 `report_period` 状态，防止旧报告期更正覆盖已披露的新一期财报；
     - 强制 `ann_date < trade_date` 且 `effective_date <= trade_date`；
-    - 仅当 `ttm_effective_date <= trade_date` 时释放 TTM 流量及 PEAD 边际加速指标，基期未就绪保持 `null`；
+    - 仅当 `ttm_effective_date <= trade_date` 时释放本期 TTM 与无偏原始跨期字段（`prev_report_period`、
+      `prev_deducted_profit_ttm`、`prev_revenue_yoy`、`prev_roe_ttm`、`prev_earnings_cash_content_ttm`）
+      以及历史向后兼容衍生列（`pead_profit_accel` / `pead_rev_accel`），基期未就绪保持 `null`；
+    - 回测核只提供无偏原始基础列，禁止再硬编码新的因子级截尾公式或策略口径；
     - 若面板已含 `total_mv`，顺带向量化计算 `deducted_ep_ttm = deducted_profit_ttm / total_mv * 100`。
     """
     import polars as pl

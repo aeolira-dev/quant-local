@@ -43,6 +43,7 @@ _REPORT_REV_RE = re.compile(r"^(?P<report_id>.+?)(?:_r(?P<rev>\d+))?\.html$")
 _AMOUNT_KEYS_TO_STRIP = frozenset(
     {
         "initial_cash_cents",
+        "initial_cash_yuan",
         "cash_cents",
         "market_value_cents",
         "equity_cents",

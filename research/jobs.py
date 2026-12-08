@@ -12,6 +12,7 @@ import argparse
 import ctypes
 from datetime import date
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -535,6 +536,7 @@ def start_multifactor_study_job(
     rebalance_freqs: Sequence[int] = (1, 5, 10, 20),
     execution_price_mode: str = "open",
     backend: str = "auto",
+    initial_cash_yuan: float | None = None,
     compare_uncapped_industry: bool = True,
     neighbor_top_ns: Sequence[int] = (),
     stress_windows: Sequence[Any] | None = None,
@@ -562,6 +564,13 @@ def start_multifactor_study_job(
         raise ValueError(f"日期切分必须严格递增: {s_iso} < {tr_e_iso} < {va_e_iso} < {e_iso}")
     if backend not in ("auto", "rust", "python"):
         raise ValueError(f"backend 必须为 'auto' / 'rust' / 'python': {backend!r}")
+    eff_cash_yuan: float | None = None
+    if initial_cash_yuan is not None:
+        if isinstance(initial_cash_yuan, bool) or not isinstance(initial_cash_yuan, (int, float)):
+            raise ValueError(f"initial_cash_yuan 必须为正有限数值: {initial_cash_yuan!r}")
+        eff_cash_yuan = float(initial_cash_yuan)
+        if not math.isfinite(eff_cash_yuan) or eff_cash_yuan <= 0.0:
+            raise ValueError(f"initial_cash_yuan 必须为正有限数值: {initial_cash_yuan!r}")
 
     job_id = _make_multifactor_job_id(scheme_id)
     now_iso = now_shanghai().isoformat()
@@ -597,6 +606,7 @@ def start_multifactor_study_job(
             "rebalance_freqs": [int(f) for f in rebalance_freqs],
             "execution_price_mode": str(execution_price_mode),
             "backend": backend,
+            "initial_cash_yuan": eff_cash_yuan,
             "compare_uncapped_industry": bool(compare_uncapped_industry),
             "neighbor_top_ns": [int(k) for k in (neighbor_top_ns or ())],
             "stress_windows": sw_serialized,
@@ -718,6 +728,7 @@ def _run_multifactor_job_worker(
             rebalance_freqs=tuple(int(f) for f in (p.get("rebalance_freqs") or (1, 5, 10, 20))),
             execution_price_mode=str(p.get("execution_price_mode") or "open"),
             backend=str(p.get("backend") or "auto"),
+            initial_cash_yuan=p.get("initial_cash_yuan"),
             compare_uncapped_industry=bool(p.get("compare_uncapped_industry", True)),
             neighbor_top_ns=tuple(int(k) for k in (p.get("neighbor_top_ns") or ())),
             stress_windows=eff_sw,

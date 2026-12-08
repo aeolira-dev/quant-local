@@ -1406,7 +1406,7 @@ def _compute_factor_via_registry(
                 sys.dont_write_bytecode = prev_bc
 
     # 回退严格 PIT FactorContext 逐日计算
-    fetcher = PITMemoryFetcher(panel, strict_future_error=True, readonly_backtest_views=True)
+    fetcher = PITMemoryFetcher(panel, strict_future_error=True)
     td_syms: dict[str, list[str]] = {}
     for sym, td in universe_df.select(["symbol", "trade_date"]).iter_rows():
         td_syms.setdefault(str(td), []).append(str(sym))
@@ -1417,17 +1417,15 @@ def _compute_factor_via_registry(
     for td in sorted(td_syms):
         syms = td_syms[td]
         fetcher.set_clock(td, "draft")
-        as_of_dt = datetime.combine(date.fromisoformat(td), time(15, 0), tzinfo=SHANGHAI)
-        computed, _, _ = compute_python_factors(
-            settings,
-            factor_ids=(factor_id,),
-            universe=syms,
-            as_of_date=as_of_dt,
+        run_res = compute_python_factors(
+            (factor_id,),
+            syms,
+            td,
+            settings=settings,
             registry=reg,
-            fetch_fn=fetcher,
-            readonly_views=True,
+            fetcher=fetcher,
         )
-        fmap = computed.get(factor_id, {})
+        fmap = run_res.values.get(factor_id, {})
         for sym in syms:
             fv = fmap.get(sym)
             val = float(fv.value) if (fv is not None and _is_finite(fv.value)) else None
@@ -3166,10 +3164,15 @@ _FACTOR_COL_TO_AUX: dict[str, tuple[str, ...]] = {
     "pead_profit_accel": ("financial_events",),
     "pead_rev_accel": ("financial_events",),
     "deducted_ep_ttm": ("daily_metrics", "financial_events"),
+    "deducted_profit_ttm": ("financial_events",),
+    "prev_deducted_profit_ttm": ("financial_events",),
     "roe_ttm": ("financial_events",),
+    "prev_roe_ttm": ("financial_events",),
     "earnings_cash_content_ttm": ("financial_events",),
+    "prev_earnings_cash_content_ttm": ("financial_events",),
     "revenue_growth_ttm": ("financial_events",),
     "revenue_yoy": ("financial_events",),
+    "prev_revenue_yoy": ("financial_events",),
     "debt_to_assets": ("financial_events",),
     "holder_num_change_pct": ("shareholder_count",),
     "holder_num": ("shareholder_count",),
@@ -3205,7 +3208,11 @@ def _infer_attach_datasets_for_factor(
     reg = factor_registry if factor_registry is not None else discover_factors(settings)
     spec = reg.get(factor_id)
     if spec is not None:
-        for ds in spec.required_datasets:
+        try:
+            req_datasets = tuple(reg.required_data((factor_id,)).keys())
+        except Exception:
+            req_datasets = spec.required_datasets
+        for ds in req_datasets:
             mapped = "financial_events" if ds == "financial_ttm" else ds
             if mapped in ALL_EXTENDED_AUX_DATASETS and mapped not in inferred:
                 inferred.append(mapped)

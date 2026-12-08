@@ -987,6 +987,223 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
             )
             self.assertEqual(rc_exp, 0)
 
+    def test_initial_cash_yuan_passthrough_and_zero_leak_report(self) -> None:
+        from unittest.mock import patch
+        from core.config import DEFAULT_ACCOUNT_INITIAL_CASH_CENTS
+        from research.factor_lab import UniverseSpec
+        from research.models import ResearchError
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "mf_cash_ws"
+            settings, _, day_strs = _write_synthetic_full_workspace(root, n_days=240, seed=29)
+            eval_start = day_strs[35]
+            train_end = day_strs[105]
+            valid_end = day_strs[170]
+            eval_end = day_strs[-1]
+            u_spec = UniverseSpec(min_amount_mean_20d=0.0, min_float_mv=0.0, restatement_cooldown_days=0)
+            spec = MultiFactorSpec(
+                scheme_id="mf_cash_scale",
+                name="资金口径透传检验",
+                stage="A",
+                scoring_method="rank",
+                components=(
+                    FactorComponentSpec(factor_id="turnover_mean_20d", direction=-1, weight=1.0, role="score"),
+                    FactorComponentSpec(factor_id="ret_20d", direction=1, weight=1.0, role="score"),
+                ),
+            )
+
+            # 1) 未配置 [account] 且未传 initial_cash_yuan -> 回退 DEFAULT_ACCOUNT_INITIAL_CASH_CENTS (100 万元)
+            res_default = run_multifactor_study(
+                settings,
+                spec,
+                start_date=eval_start,
+                end_date=eval_end,
+                train_end=train_end,
+                valid_end=valid_end,
+                horizons=(5,),
+                primary_horizon=5,
+                embargo_days=5,
+                universe_spec=u_spec,
+                top_n=5,
+                buffer_size=10,
+                max_per_industry=3,
+                rebalance_freqs=(10,),
+                compare_uncapped_industry=False,
+                run_backtest=True,
+                save=False,
+            )
+            self.assertEqual(res_default.backtest_spec["initial_cash_cents"], DEFAULT_ACCOUNT_INITIAL_CASH_CENTS)
+
+            # 2) 配置 config.toml [account].initial_cash_cents = 50_000_000 (50 万个人版) -> 默认自动继承
+            cfg_path = root / "config.toml"
+            cfg_path.write_text("[account]\ninitial_cash_cents = 50000000\n", encoding="utf-8")
+            settings_50w = load_settings(root)
+            res_50w = run_multifactor_study(
+                settings_50w,
+                spec,
+                start_date=eval_start,
+                end_date=eval_end,
+                train_end=train_end,
+                valid_end=valid_end,
+                horizons=(5,),
+                primary_horizon=5,
+                embargo_days=5,
+                universe_spec=u_spec,
+                top_n=5,
+                buffer_size=10,
+                max_per_industry=3,
+                rebalance_freqs=(10,),
+                compare_uncapped_industry=False,
+                run_backtest=True,
+                save=False,
+            )
+            self.assertEqual(res_50w.backtest_spec["initial_cash_cents"], 50_000_000)
+
+            # 3) 显式传入 initial_cash_yuan = 7_654_321 (独有字面量，便于检测防泄漏) 覆盖工作区默认值并导出脱敏 HTML 报告
+            unique_cash_yuan = 7_654_321
+            res_override = execute_research_multifactor_study(
+                settings_50w,
+                spec.to_dict(),
+                start_date=eval_start,
+                end_date=eval_end,
+                train_end=train_end,
+                valid_end=valid_end,
+                top_n=5,
+                buffer_size=10,
+                max_per_industry=3,
+                rebalance_freqs=(10,),
+                initial_cash_yuan=unique_cash_yuan,
+                compare_uncapped_industry=False,
+                run_backtest=True,
+                save=True,
+                export_report=True,
+            )
+            self.assertEqual(res_override["backtest_spec"]["initial_cash_cents"], unique_cash_yuan * 100)
+            html_path = Path(res_override["report"]["html_path"])
+            html_text = html_path.read_text(encoding="utf-8")
+            ctx = build_sanitize_context(settings_50w)
+            self.assertEqual(
+                find_leaks(
+                    html_text,
+                    ctx,
+                    forbidden_literals=(str(unique_cash_yuan), str(unique_cash_yuan * 100), "7,654,321"),
+                ),
+                [],
+            )
+            self.assertNotIn("initial_cash_cents", html_text)
+            self.assertNotIn("initial_cash_yuan", html_text)
+            self.assertEqual(
+                find_leaks(
+                    res_override["report"]["chat_summary"],
+                    ctx,
+                    forbidden_literals=(str(unique_cash_yuan), str(unique_cash_yuan * 100)),
+                ),
+                [],
+            )
+
+            # 4) 校验非法 initial_cash_yuan 立即报错
+            for bad_cash in (0, -500_000, True, float("nan"), float("inf")):
+                with self.assertRaises(ResearchError):
+                    run_multifactor_study(
+                        settings_50w,
+                        spec,
+                        start_date=eval_start,
+                        end_date=eval_end,
+                        train_end=train_end,
+                        valid_end=valid_end,
+                        initial_cash_yuan=bad_cash,  # type: ignore[arg-type]
+                        run_backtest=False,
+                    )
+
+            # 5) 校验 CLI --initial-cash-yuan 透传
+            spec_file = root / "mf_cash_spec.json"
+            spec_file.write_text(json.dumps(spec.to_dict(), ensure_ascii=False), encoding="utf-8")
+            captured_cli: dict = {}
+
+            def _fake_exec_mf(s, p_spec, **kw):
+                captured_cli.update(kw)
+                return {
+                    "study_id": "mfstudy_cli_mock",
+                    "scheme_id": spec.scheme_id,
+                    "summary_text": "ok",
+                }
+
+            with patch("entry.cli.execute_research_multifactor_study", side_effect=_fake_exec_mf):
+                rc = cli_main(
+                    [
+                        "--root",
+                        str(root),
+                        "research",
+                        "multifactor-study",
+                        "--spec-json",
+                        f"@{spec_file}",
+                        "--start",
+                        eval_start,
+                        "--end",
+                        eval_end,
+                        "--train-end",
+                        train_end,
+                        "--valid-end",
+                        valid_end,
+                        "--initial-cash-yuan",
+                        "10000000",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_cli["initial_cash_yuan"], 10_000_000.0)
+
+            # 6) 校验 MCP quant_research_multifactor_study schema 与同步/异步透传
+            srv = QuantMCPServer(root=root)
+            tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+            mf_tool = next(t for t in tools_resp["result"]["tools"] if t["name"] == "quant_research_multifactor_study")
+            self.assertIn("initial_cash_yuan", mf_tool["inputSchema"]["properties"])
+
+            captured_mcp: dict = {}
+
+            def _fake_mcp_exec(s, p_spec, **kw):
+                captured_mcp.update(kw)
+                return {
+                    "study_id": "mfstudy_mcp_mock",
+                    "scheme_id": spec.scheme_id,
+                    "backtests": [],
+                }
+
+            with patch("entry.mcp_server.execute_research_multifactor_study", side_effect=_fake_mcp_exec):
+                call_resp = srv.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "quant_research_multifactor_study",
+                            "arguments": {
+                                "primary_spec": spec.to_dict(),
+                                "initial_cash_yuan": 10_000_000,
+                                "run_backtest": False,
+                                "save": False,
+                                "export_report": False,
+                            },
+                        },
+                    }
+                )
+            self.assertNotIn("error", call_resp)
+            self.assertFalse(call_resp["result"].get("isError", False))
+            self.assertEqual(captured_mcp["initial_cash_yuan"], 10_000_000.0)
+
+            # 7) 校验后台异步任务 mfjob_ 参数落盘透传 initial_cash_yuan
+            job = execute_research_multifactor_study_job_start(
+                settings_50w,
+                spec,
+                start_date=eval_start,
+                end_date=eval_end,
+                train_end=train_end,
+                valid_end=valid_end,
+                initial_cash_yuan=10_000_000,
+                worker_cmd=[sys.executable, "-c", "pass"],
+            )
+            self.assertEqual(job["params"]["initial_cash_yuan"], 10_000_000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

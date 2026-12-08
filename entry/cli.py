@@ -1417,6 +1417,7 @@ def _cmd_research_multifactor_study(args: argparse.Namespace) -> int:
             rebalance_freqs=rebalance_freqs,
             execution_price_mode=args.mode,
             backend=args.backend,
+            initial_cash_yuan=getattr(args, "initial_cash_yuan", None),
             compare_uncapped_industry=not args.no_uncapped_compare,
             neighbor_top_ns=neighbor_top_ns,
             stress_windows=stress_windows,
@@ -1447,6 +1448,7 @@ def _cmd_research_multifactor_study(args: argparse.Namespace) -> int:
         rebalance_freqs=rebalance_freqs,
         execution_price_mode=args.mode,
         backend=args.backend,
+        initial_cash_yuan=getattr(args, "initial_cash_yuan", None),
         compare_uncapped_industry=not args.no_uncapped_compare,
         neighbor_top_ns=neighbor_top_ns,
         stress_windows=stress_windows,
@@ -1895,6 +1897,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_res_mf.add_argument("--attach", default=None, help="可选附加数据集（逗号分隔或 'all'，默认按组分因子自动挂载）")
     p_res_mf.add_argument("--no-backtest", action="store_true", help="跳过组合扣费回测与网格横评，仅运行综合分 IC/分组统计")
     p_res_mf.add_argument("--backend", choices=("auto", "rust", "python"), default="auto", help="回测核后端")
+    p_res_mf.add_argument(
+        "--initial-cash-yuan",
+        type=float,
+        default=None,
+        help="可选覆盖组合回测初始资金（元，默认读取 config.toml [account].initial_cash_cents，未配置时回退 100 万元）",
+    )
     p_res_mf.add_argument("--random-baseline", action="store_true", help="对冻结主方案附跑同初池固定规则随机选股对照基线")
     p_res_mf.add_argument("--random-trials", type=int, default=20, help="随机选股对照试验次数（默认 20）")
     p_res_mf.add_argument("--save", action="store_true", help="保存多因子研究档案至 <private>/data/research/multifactor_studies/ 并登记 SQLite")
