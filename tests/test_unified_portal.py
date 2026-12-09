@@ -747,6 +747,99 @@ class BacktestReportAndHubTests(unittest.TestCase):
             # 确认未在空白 reports/ 中凭空创建模拟盘看板（隔离约束）
             self.assertEqual(list((root / "reports").glob("*.html")), [])
 
+    def test_backtest_report_strips_corporate_actions_prefixed_cents_and_notes(self) -> None:
+        """回归测试：bt_*.json 含 corporate_actions（dividend_cash_cents / *_cost_basis_cents 等）时脱敏自检通过且零泄漏。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_bt_ca"
+            init_workspace(root)
+            settings = load_settings(root)
+
+            bt = _make_sample_backtest_result(
+                backtest_id="bt_with_corp_actions",
+                strategy_id="demo_momentum_liquid",
+                strategy_name="20日动量与流动性筛选（公开示例）",
+                strategy_category="趋势动量",
+            )
+            bt.corporate_actions = [
+                {
+                    "symbol": "600519.SH",
+                    "ex_date": "2024-11-18",
+                    "old_shares": 1200,
+                    "new_shares": 1440,
+                    "bonus_shares": 240,
+                    "allotment_shares": 0,
+                    "dividend_cash_cents": 345_600,
+                    "fractional_cash_cents": 1_234,
+                    "allotment_cost_cents": 50_000,
+                    "net_cash_delta_cents": 296_834,
+                    "realized_pnl_delta_cents": 0,
+                    "old_cost_basis_cents": 18_000_000,
+                    "new_cost_basis_cents": 17_703_166,
+                    "old_peak_price": 162.5,
+                    "new_peak_price": 135.2,
+                    "note": "现金不足全额配股：获配 2000 股，实际认购 1000 股（需 80000 分，可用 50000 分，差额 300 元）",
+                },
+                {
+                    "event_type": "symbol_migration",
+                    "old_symbol": "600837.SH",
+                    "new_symbol": "601211.SH",
+                    "symbol": "601211.SH",
+                    "effective_date": "2025-01-10",
+                    "shares": 1500,
+                    "total_shares": 1500,
+                    "sellable_shares": 1500,
+                    "locked_today_shares": 0,
+                    "cost_basis_cents": 12_345_600,
+                    "fee_cents": 0,
+                    "custom_cash_cents_v2": 99_999,
+                    "custom_cost_basis_cents_after": 88_888,
+                    "net_cash_delta_cents": 0,
+                    "realized_pnl_delta_cents": 0,
+                    "note": "600837.SH -> 601211.SH 1:1 换码迁仓",
+                },
+            ]
+            save_backtest_result(settings, bt)
+
+            # 复现 `report portal --overwrite-backtests` 路径，确保不会因 corporate_actions 金额键中断
+            portal_res = execute_refresh_portal(
+                settings,
+                backfill_backtests=True,
+                overwrite_backtests=True,
+            )
+            self.assertEqual(portal_res["backfilled_backtests_count"], 1)
+
+            rep_path = root / "data" / "backtests" / "reports" / "bt_with_corp_actions.html"
+            self.assertTrue(rep_path.is_file())
+            html = rep_path.read_text(encoding="utf-8")
+
+            ctx = build_sanitize_context(settings, include_account_amounts=False)
+            self.assertEqual(find_leaks(html, ctx), [])
+
+            for forbidden_token in (
+                "cash_cents",
+                "cost_basis_cents",
+                "dividend_cash_cents",
+                "fractional_cash_cents",
+                "allotment_cost_cents",
+                "old_cost_basis_cents",
+                "new_cost_basis_cents",
+                "fee_cents",
+                "custom_cash_cents_v2",
+                "custom_cost_basis_cents_after",
+                "17703166",
+                "12345600",
+                "80000 分",
+                "50000 分",
+                "2000 股",
+                "300 元",
+            ):
+                self.assertNotIn(forbidden_token, html, msg=f"脱敏失败，HTML 中残留 {forbidden_token!r}")
+
+            # 非敏感除权元数据仍完整保留
+            self.assertIn("2024-11-18", html)
+            self.assertIn("135.2", html)
+            self.assertIn("symbol_migration", html)
+
     def test_backtest_hub_category_tabs_and_multifactor_subpages_and_custom_subpage(self) -> None:
         """测试历史回测中心统一聚合 bt_* + mfstudy_*、同级开放分类分页、单因子仅挂在多因子下及自定义子页挂接。"""
         with tempfile.TemporaryDirectory() as tmp:

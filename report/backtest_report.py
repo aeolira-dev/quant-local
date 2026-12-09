@@ -53,6 +53,7 @@ DEFAULT_BACKTEST_HUB_FILENAME = "index.html"
 TRADING_DAYS_PER_YEAR = 252
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
 _REPORT_REV_RE = re.compile(r"^(?P<report_id>.+?)(?:_r(?P<rev>\d+))?\.html$")
+_YUAN_AMOUNT_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?\s*(?:万元|元|CNY|RMB)")
 
 _AMOUNT_KEYS_TO_STRIP = frozenset(
     {
@@ -78,6 +79,29 @@ _AMOUNT_KEYS_TO_STRIP = frozenset(
         "total_slippage_cents",
         "total_fees_cents",
         "total_dividend_cash_cents",
+    }
+)
+
+_AMOUNT_KEY_SUBSTRINGS_TO_STRIP: tuple[str, ...] = (
+    "cash_cents",
+    "cost_basis_cents",
+    "market_value_cents",
+    "equity_cents",
+    "gross_cents",
+    "pnl_cents",
+    "pnl_delta_cents",
+)
+
+_CORPORATE_ACTION_SHARE_KEYS = frozenset(
+    {
+        "shares",
+        "old_shares",
+        "new_shares",
+        "bonus_shares",
+        "allotment_shares",
+        "total_shares",
+        "sellable_shares",
+        "locked_today_shares",
     }
 )
 
@@ -231,18 +255,54 @@ def _heatmap_cell_style(ret: float) -> str:
     return "background:#f8fafc;color:#475569"
 
 
+def _is_sensitive_amount_key(key: Any) -> bool:
+    key_l = str(key).strip().lower()
+    if not key_l:
+        return False
+    if key_l in _AMOUNT_KEYS_TO_STRIP or key_l.endswith("_cents"):
+        return True
+    return any(sub in key_l for sub in _AMOUNT_KEY_SUBSTRINGS_TO_STRIP)
+
+
 def _strip_sensitive_keys(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {
             k: _strip_sensitive_keys(v)
             for k, v in obj.items()
-            if str(k) not in _AMOUNT_KEYS_TO_STRIP
+            if not _is_sensitive_amount_key(k)
         }
     if isinstance(obj, list):
         return [_strip_sensitive_keys(item) for item in obj]
     if isinstance(obj, tuple):
         return tuple(_strip_sensitive_keys(item) for item in obj)
     return obj
+
+
+def _sanitize_corporate_actions_for_appendix(raw_actions: Any, ctx: SanitizeContext) -> Any:
+    if not isinstance(raw_actions, list):
+        return raw_actions
+    if len(raw_actions) > 30:
+        return f"[{len(raw_actions)} corporate actions omitted]"
+    if ctx.include_account_amounts:
+        return raw_actions
+    cleaned_list: list[Any] = []
+    for item in raw_actions:
+        if not isinstance(item, Mapping):
+            cleaned_list.append(item)
+            continue
+        row: dict[str, Any] = {}
+        for k, v in item.items():
+            key_s = str(k)
+            if key_s.strip().lower() in _CORPORATE_ACTION_SHARE_KEYS:
+                continue
+            if key_s == "note" and isinstance(v, str) and v:
+                note_clean = sanitize_account_event_text("corporate_action", None, v, ctx) or ""
+                note_clean = _YUAN_AMOUNT_RE.sub("[金额已脱敏]", note_clean)
+                row[key_s] = note_clean
+            else:
+                row[key_s] = v
+        cleaned_list.append(row)
+    return cleaned_list
 
 
 def _paths_overlap(path: Path, ancestor: Path) -> bool:
@@ -744,11 +804,7 @@ def build_backtest_report_view(
             eff_ctx,
         ) or ""
         if clean_detail and not eff_ctx.include_account_amounts:
-            clean_detail = re.sub(
-                r"\d+(?:,\d{3})*(?:\.\d+)?\s*(?:万元|元|CNY|RMB)",
-                "[金额已脱敏]",
-                clean_detail,
-            )
+            clean_detail = _YUAN_AMOUNT_RE.sub("[金额已脱敏]", clean_detail)
         trades_sample.append(
             {
                 "trading_day": str(tr.get("trading_day") or ""),
@@ -794,8 +850,10 @@ def build_backtest_report_view(
     appendix_raw = sanitize_data(_strip_sensitive_keys(dict(payload)), eff_ctx)
     appendix_raw["nav_series"] = f"[{len(raw_nav)} daily NAV points omitted in appendix]"
     appendix_raw["trades"] = f"[{len(raw_trades)} trade/reject records omitted in appendix]"
-    if isinstance(appendix_raw.get("corporate_actions"), list) and len(appendix_raw["corporate_actions"]) > 30:
-        appendix_raw["corporate_actions"] = f"[{len(appendix_raw['corporate_actions'])} corporate actions omitted]"
+    if "corporate_actions" in appendix_raw:
+        appendix_raw["corporate_actions"] = _sanitize_corporate_actions_for_appendix(
+            appendix_raw["corporate_actions"], eff_ctx
+        )
 
     mode = str(payload.get("mode") or "unknown")
     exec_mode = str(payload.get("execution_price_mode") or "open")
