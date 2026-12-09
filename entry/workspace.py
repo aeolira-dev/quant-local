@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from dataclasses import asdict, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -57,7 +59,7 @@ from entry.scheduler import (
     is_retrospective_run,
     scheduled_datetime_for,
 )
-from factors import FactorRegistry
+from factors import FactorRegistry, discover_factors
 from ledger import (
     BuyIntent,
     ExitIntent,
@@ -115,6 +117,7 @@ from report import (
     export_public_site,
     export_report,
     export_root_portal,
+    register_backtest_aux_provider,
     register_backtest_hub_provider,
     register_benchmark_bars_provider,
     render_chat_summary,
@@ -235,12 +238,36 @@ class EntryError(Exception):
     """入口参数解析或业务流程编排错误。"""
 
 
+_MAX_REPORT_CACHE_ENTRIES = 8
+_BENCHMARK_BARS_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_BACKTEST_AUX_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+
+
+def _stat_fingerprint(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+
+
+def _norm_iso_day(raw_day: Any) -> str:
+    if raw_day is None:
+        return ""
+    s = str(raw_day).strip()
+    if not s or s.lower() in ("none", "nan", "nat"):
+        return ""
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return s[:10]
+
+
 def _collect_strategy_meta_map(
     settings: Settings,
     *,
     strategy_registry: StrategyRegistry | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """只读聚合当前工作区全部公开+私人策略的精简元信息（含开放式 category 与家族元数据）。"""
+    """只读聚合当前工作区全部公开+私人策略的精简元信息（含开放式 category、家族元数据、参数中文名与人工研究备注）。"""
     out: dict[str, dict[str, Any]] = {}
     try:
         reg = strategy_registry if strategy_registry is not None else discover_strategies(settings)
@@ -258,7 +285,12 @@ def _collect_strategy_meta_map(
                 "is_extension": spec.is_extension,
                 "variant_order": spec.variant_order,
                 "factors": list(spec.factors),
+                "param_labels": dict(spec.param_labels),
                 "description": spec.description,
+                "pros": list(spec.pros),
+                "cons": list(spec.cons),
+                "regime_fit": list(spec.regime_fit),
+                "research_note": list(spec.research_note),
             }
     except Exception:  # noqa: BLE001
         pass
@@ -304,16 +336,11 @@ def _load_local_benchmark_bars_for_report(
     start_date: str,
     end_date: str,
 ) -> dict[str, list[dict[str, Any]]]:
-    """只读加载本地 board_index_bars/*.parquet 指数日线收盘价（供详报净值图叠加基准虚线，缺失优雅降级为空）。"""
-    codes = [str(c).strip().upper() for c in board_codes if str(c).strip()]
-    sd = str(start_date or "").strip()
-    ed = str(end_date or "").strip()
-    if not codes or not sd or not ed:
-        return {}
-    try:
-        start_yr = int(sd[:4])
-        end_yr = int(ed[:4])
-    except (TypeError, ValueError):
+    """只读加载本地 board_index_bars/*.parquet 指数日线收盘价（带进程内轻量缓存，缺失优雅降级为空）。"""
+    codes = list(dict.fromkeys(str(c).strip().upper() for c in board_codes if str(c).strip()))
+    sd = _norm_iso_day(start_date)
+    ed = _norm_iso_day(end_date)
+    if not codes or not sd or not ed or sd > ed:
         return {}
 
     data_dir = settings.path("data")
@@ -322,81 +349,239 @@ def _load_local_benchmark_bars_for_report(
         data_dir / "cloud_archive" / "aux" / "board_index_bars",
     )
 
-    def _select_parquet_files(d: Path) -> list[str]:
+    dir_files: list[list[str]] = []
+    fp_parts: list[tuple[str, int, int]] = []
+    for d in cand_dirs:
         if not d.is_dir():
-            return []
+            continue
         chosen: list[str] = []
         for p in sorted(d.glob("*.parquet")):
-            stem = p.stem
-            if stem.startswith("year="):
-                yr_part = stem.split("=", 1)[1]
-                if yr_part.isdigit():
-                    yr_i = int(yr_part)
-                    if not (start_yr <= yr_i <= end_yr):
-                        continue
-            chosen.append(str(p))
-        return chosen
-
-    dir_files = [files for files in (_select_parquet_files(d) for d in cand_dirs) if files]
+            fp = _stat_fingerprint(p)
+            if fp is not None:
+                chosen.append(str(p))
+                fp_parts.append(fp)
+        if chosen:
+            dir_files.append(chosen)
     if not dir_files:
         return {}
+
+    cache_key = tuple(fp_parts)
+    cache_entry = _BENCHMARK_BARS_CACHE.get(cache_key)
+    if cache_entry is not None:
+        _BENCHMARK_BARS_CACHE.move_to_end(cache_key)
+    else:
+        cache_entry = {
+            "loaded_codes": set(),
+            "series_by_code": {},
+            "days_by_code": {},
+        }
+        _BENCHMARK_BARS_CACHE[cache_key] = cache_entry
+        while len(_BENCHMARK_BARS_CACHE) > _MAX_REPORT_CACHE_ENTRIES:
+            _BENCHMARK_BARS_CACHE.popitem(last=False)
+
+    loaded_codes: set[str] = cache_entry["loaded_codes"]
+    missing_codes = [c for c in codes if c not in loaded_codes]
+
+    if missing_codes:
+        try:
+            import polars as pl
+        except Exception:  # noqa: BLE001
+            pl = None
+        if pl is not None:
+            by_code_day: dict[str, dict[str, float]] = {}
+            for files in dir_files:
+                try:
+                    lf = pl.scan_parquet(files)
+                    schema_names = lf.collect_schema().names()
+                    if (
+                        "board_code" not in schema_names
+                        or "trade_date" not in schema_names
+                        or "close" not in schema_names
+                    ):
+                        continue
+                    sub = (
+                        lf.filter(
+                            pl.col("board_code").cast(pl.String).str.to_uppercase().is_in(missing_codes)
+                        )
+                        .select(["board_code", "trade_date", "close"])
+                        .collect()
+                    )
+                    for row in sub.iter_rows(named=True):
+                        bc = str(row["board_code"]).strip().upper()
+                        td = _norm_iso_day(row["trade_date"])
+                        c_val = row.get("close")
+                        if not bc or not td or c_val is None:
+                            continue
+                        try:
+                            fv = float(c_val)
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(fv) and fv > 0.0:
+                            day_map = by_code_day.setdefault(bc, {})
+                            if td not in day_map:
+                                day_map[td] = fv
+                except Exception:  # noqa: BLE001
+                    continue
+
+            series_by_code: dict[str, tuple[tuple[str, float], ...]] = cache_entry["series_by_code"]
+            days_by_code: dict[str, tuple[str, ...]] = cache_entry["days_by_code"]
+            for bc in missing_codes:
+                day_map = by_code_day.get(bc)
+                if day_map:
+                    ordered_days = tuple(sorted(day_map.keys()))
+                    series_by_code[bc] = tuple((td, day_map[td]) for td in ordered_days)
+                    days_by_code[bc] = ordered_days
+                else:
+                    series_by_code[bc] = ()
+                    days_by_code[bc] = ()
+                loaded_codes.add(bc)
+
+    series_by_code = cache_entry["series_by_code"]
+    days_by_code = cache_entry["days_by_code"]
+    out: dict[str, list[dict[str, Any]]] = {}
+    for bc in codes:
+        pts = series_by_code.get(bc)
+        days = days_by_code.get(bc)
+        if not pts or not days:
+            continue
+        lo = bisect_left(days, sd)
+        hi = bisect_right(days, ed)
+        if hi <= lo:
+            continue
+        # 额外保留区间起点前 1 个交易日收盘价，保证年度/季度与经典窗口 prior_close 锚定精准
+        start_idx = lo - 1 if lo > 0 else lo
+        out[bc] = [{"trade_date": td, "close": fv} for td, fv in pts[start_idx:hi]]
+    return out
+
+
+def _load_local_backtest_aux_for_report(settings: Settings) -> dict[str, Any]:
+    """只读加载 sw_industry.parquet、stock_list_full.parquet 与因子中文名映射（带进程内轻量缓存，缺表优雅降级）。"""
+    data_dir = settings.path("data")
+    stock_candidates = (
+        data_dir / "history" / "aux" / "stock_list_full.parquet",
+        data_dir / "cloud_archive" / "aux" / "stock_list_full.parquet",
+    )
+    sw_candidates = (
+        data_dir / "history" / "aux" / "sw_industry.parquet",
+        data_dir / "cloud_archive" / "aux" / "sw_industry.parquet",
+    )
+
+    stock_fps = tuple(fp for p in stock_candidates if (fp := _stat_fingerprint(p)) is not None)
+    sw_fps = tuple(fp for p in sw_candidates if (fp := _stat_fingerprint(p)) is not None)
+
+    factor_fps: list[tuple[str, int, int]] = []
+    try:
+        priv_fdir = settings.path("factors")
+        if priv_fdir.is_dir():
+            for p in sorted(priv_fdir.glob("*.py")):
+                fp = _stat_fingerprint(p)
+                if fp is not None:
+                    factor_fps.append(fp)
+    except Exception:  # noqa: BLE001
+        pass
+
+    cache_key = (
+        str(settings.root.resolve()),
+        stock_fps,
+        sw_fps,
+        tuple(factor_fps),
+    )
+    cached = _BACKTEST_AUX_CACHE.get(cache_key)
+    if cached is not None:
+        _BACKTEST_AUX_CACHE.move_to_end(cache_key)
+        return cached
+
+    stock_names: dict[str, str] = {}
+    stock_fallback_industry: dict[str, str] = {}
+    sw_grouped: dict[str, dict[tuple[str, str], tuple[str, str | None, str, str]]] = {}
 
     try:
         import polars as pl
     except Exception:  # noqa: BLE001
-        return {}
+        pl = None
 
-    def _norm_day(raw_day: Any) -> str:
-        s = str(raw_day or "").strip()
-        if len(s) == 8 and s.isdigit():
-            return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
-        return s[:10]
-
-    by_code_day: dict[str, dict[str, float]] = {}
-    sd_compact = sd.replace("-", "")
-    ed_compact = ed.replace("-", "")
-    for files in dir_files:
-        try:
-            lf = pl.scan_parquet(files)
-            schema_names = lf.collect_schema().names()
-            if "board_code" not in schema_names or "trade_date" not in schema_names or "close" not in schema_names:
+    if pl is not None:
+        for p in stock_candidates:
+            if not p.is_file():
                 continue
-            td_str = pl.col("trade_date").cast(pl.String).str.replace_all("-", "")
-            sub = (
-                lf.filter(
-                    pl.col("board_code").cast(pl.String).str.to_uppercase().is_in(codes)
-                    & (td_str >= sd_compact)
-                    & (td_str <= ed_compact)
-                )
-                .select(["board_code", "trade_date", "close"])
-                .collect()
-            )
-            for row in sub.iter_rows(named=True):
-                bc = str(row["board_code"]).strip().upper()
-                td = _norm_day(row["trade_date"])
-                c_val = row.get("close")
-                if not bc or not td or c_val is None:
+            try:
+                lf = pl.scan_parquet(str(p))
+                cols = lf.collect_schema().names()
+                if "symbol" not in cols:
                     continue
-                try:
-                    fv = float(c_val)
-                except (TypeError, ValueError):
-                    continue
-                if math.isfinite(fv) and fv > 0.0:
-                    day_map = by_code_day.setdefault(bc, {})
-                    if td not in day_map:
-                        day_map[td] = fv
-        except Exception:  # noqa: BLE001
-            continue
+                pick_cols = [c for c in ("symbol", "name", "industry") if c in cols]
+                df = lf.select(pick_cols).collect()
+                for row in df.iter_rows(named=True):
+                    sym = str(row.get("symbol") or "").strip().upper()
+                    if not sym:
+                        continue
+                    nm = str(row.get("name") or "").strip()
+                    if nm and sym not in stock_names:
+                        stock_names[sym] = nm
+                    ind = str(row.get("industry") or "").strip()
+                    if ind and sym not in stock_fallback_industry:
+                        stock_fallback_industry[sym] = ind
+            except Exception:  # noqa: BLE001
+                continue
 
-    return {
-        bc: [{"trade_date": td, "close": day_map[td]} for td in sorted(day_map.keys())]
-        for bc, day_map in by_code_day.items()
-        if day_map
+        for p in sw_candidates:
+            if not p.is_file():
+                continue
+            try:
+                lf = pl.scan_parquet(str(p))
+                cols = lf.collect_schema().names()
+                required_cols = {"symbol", "industry_code", "industry_name", "in_date"}
+                if not required_cols.issubset(set(cols)):
+                    continue
+                pick_cols = [c for c in ("symbol", "industry_code", "industry_name", "in_date", "out_date") if c in cols]
+                df = lf.select(pick_cols).collect()
+                for row in df.iter_rows(named=True):
+                    sym = str(row.get("symbol") or "").strip().upper()
+                    code = str(row.get("industry_code") or "").strip().upper()
+                    name = str(row.get("industry_name") or "").strip()
+                    in_d = _norm_iso_day(row.get("in_date"))
+                    out_d = _norm_iso_day(row.get("out_date")) or None
+                    if not sym or not name:
+                        continue
+                    if in_d and out_d and in_d > out_d:
+                        continue
+                    sym_map = sw_grouped.setdefault(sym, {})
+                    dedup_key = (code, in_d)
+                    if dedup_key not in sym_map:
+                        sym_map[dedup_key] = (in_d, out_d, code, name)
+            except Exception:  # noqa: BLE001
+                continue
+
+    sw_industry: dict[str, tuple[tuple[str, str | None, str, str], ...]] = {
+        sym: tuple(entries.values())
+        for sym, entries in sw_grouped.items()
+        if entries
     }
+
+    factor_labels: dict[str, str] = {}
+    try:
+        freg = discover_factors(settings)
+        for fspec in freg.list_factors():
+            if fspec.id and fspec.name:
+                factor_labels[str(fspec.id).strip()] = str(fspec.name).strip()
+    except Exception:  # noqa: BLE001
+        pass
+
+    result: dict[str, Any] = {
+        "stock_names": stock_names,
+        "stock_fallback_industry": stock_fallback_industry,
+        "sw_industry": sw_industry,
+        "factor_labels": factor_labels,
+    }
+    _BACKTEST_AUX_CACHE[cache_key] = result
+    while len(_BACKTEST_AUX_CACHE) > _MAX_REPORT_CACHE_ENTRIES:
+        _BACKTEST_AUX_CACHE.popitem(last=False)
+    return result
 
 
 register_backtest_hub_provider(_collect_backtest_hub_inputs)
 register_benchmark_bars_provider(_load_local_benchmark_bars_for_report)
+register_backtest_aux_provider(_load_local_backtest_aux_for_report)
 
 
 def _refresh_paper_portal(settings: Settings, *, now: datetime | None = None) -> ExportedDashboard:

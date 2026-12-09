@@ -103,6 +103,28 @@ class StrategySpec:
     variant_label: str | None = None
     is_extension: bool = False
     variant_order: int | None = None
+    pros: tuple[str, ...] = ()
+    cons: tuple[str, ...] = ()
+    regime_fit: tuple[str, ...] = ()
+    research_note: tuple[str, ...] = ()
+
+
+def _normalize_optional_note_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return (cleaned,) if cleaned else ()
+    if isinstance(raw, (list, tuple)):
+        items: list[str] = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise StrategyRegistryError(f"META.{field_name} 元素必须为字符串，收到: {item!r}")
+            cleaned = item.strip()
+            if cleaned:
+                items.append(cleaned)
+        return tuple(dict.fromkeys(items))
+    raise StrategyRegistryError(f"META.{field_name} 必须为字符串、字符串列表或 None，收到: {raw!r}")
 
 
 def _normalize_optional_single_line(
@@ -267,6 +289,11 @@ def validate_strategy(
     else:
         raise StrategyRegistryError(f"META.variant_order 必须为整数: {raw_vorder!r}")
 
+    pros = _normalize_optional_note_tuple(meta.get("pros"), "pros")
+    cons = _normalize_optional_note_tuple(meta.get("cons"), "cons")
+    regime_fit = _normalize_optional_note_tuple(meta.get("regime_fit"), "regime_fit")
+    research_note = _normalize_optional_note_tuple(meta.get("research_note"), "research_note")
+
     return StrategySpec(
         id=sid,
         name=meta["name"].strip(),
@@ -294,6 +321,10 @@ def validate_strategy(
         variant_label=variant_label,
         is_extension=is_extension,
         variant_order=variant_order,
+        pros=pros,
+        cons=cons,
+        regime_fit=regime_fit,
+        research_note=research_note,
     )
 
 

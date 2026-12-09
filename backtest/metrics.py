@@ -1156,39 +1156,38 @@ def compute_drawdown_stats_from_nav_dicts(
     ):
         init_eq = float(initial_cash_cents)
 
+    def _finite_num(raw: Any) -> float | None:
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        fv = float(raw)
+        return fv if math.isfinite(fv) else None
+
     series_vals: list[tuple[str, float]] = []
-    use_equity = init_eq is not None and all(
-        p.get("equity_cents") is not None
-        and not isinstance(p.get("equity_cents"), bool)
-        and isinstance(p.get("equity_cents"), (int, float))
-        and math.isfinite(float(p["equity_cents"]))
-        for p in ordered
-    )
-    if use_equity:
-        assert init_eq is not None
-        peak_val = init_eq
+    all_have_equity = all(_finite_num(p.get("equity_cents")) is not None for p in ordered)
+    if all_have_equity:
         for p in ordered:
-            series_vals.append((str(p["trading_day"]), float(p["equity_cents"])))
+            eq_v = _finite_num(p.get("equity_cents"))
+            if eq_v is not None:
+                series_vals.append((str(p["trading_day"]), eq_v))
+        if not series_vals:
+            return None, None, None, None
+        if init_eq is not None:
+            peak_val = init_eq
+        else:
+            tot0 = _finite_num(ordered[0].get("total_return_pct"))
+            if tot0 is not None and (1.0 + tot0 / 100.0) > 1e-9:
+                peak_val = series_vals[0][1] / (1.0 + tot0 / 100.0)
+            else:
+                peak_val = series_vals[0][1]
     else:
         peak_val = 1.0
         for p in ordered:
-            tot_ret = p.get("total_return_pct")
-            eq_raw = p.get("equity_cents")
-            if (
-                init_eq is not None
-                and eq_raw is not None
-                and not isinstance(eq_raw, bool)
-                and isinstance(eq_raw, (int, float))
-                and math.isfinite(float(eq_raw))
-            ):
-                val = float(eq_raw) / init_eq
-            elif (
-                tot_ret is not None
-                and not isinstance(tot_ret, bool)
-                and isinstance(tot_ret, (int, float))
-                and math.isfinite(float(tot_ret))
-            ):
-                val = 1.0 + float(tot_ret) / 100.0
+            tot_ret = _finite_num(p.get("total_return_pct"))
+            eq_raw = _finite_num(p.get("equity_cents"))
+            if init_eq is not None and eq_raw is not None:
+                val = eq_raw / init_eq
+            elif tot_ret is not None:
+                val = 1.0 + tot_ret / 100.0
             else:
                 continue
             series_vals.append((str(p["trading_day"]), val))
@@ -1206,7 +1205,7 @@ def compute_drawdown_stats_from_nav_dicts(
     max_uw = 0
 
     for idx, (day, val) in enumerate(series_vals):
-        if val >= peak_val:
+        if val >= peak_val * (1.0 - 1e-12):
             if val > peak_val:
                 peak_val = val
                 peak_day = day
@@ -1228,7 +1227,7 @@ def compute_drawdown_stats_from_nav_dicts(
         dd_recovery_days = 0
     else:
         for j in range(dd_end_idx + 1, len(series_vals)):
-            if series_vals[j][1] >= dd_peak_val:
+            if series_vals[j][1] >= dd_peak_val * (1.0 - 1e-12):
                 dd_recovery_days = j - dd_end_idx
                 break
 
@@ -1269,7 +1268,7 @@ def load_backtest_result(settings: Settings, backtest_id: str) -> BacktestResult
 
 
 def list_backtest_results(settings: Settings) -> list[dict[str, Any]]:
-    """列举 <private>/data/backtests/ 下全部回测归档摘要（对缺少回撤修复天数的旧档直接从 nav_series 兼容推导）。"""
+    """列举 <private>/data/backtests/ 下全部回测归档摘要（对缺少或为空的回撤修复天数直接从 nav_series 兼容推导）。"""
     root = backtests_dir(settings)
     if not root.is_dir():
         return []
@@ -1282,12 +1281,16 @@ def list_backtest_results(settings: Settings) -> list[dict[str, Any]]:
 
             dd_start = metrics.get("max_drawdown_start")
             dd_end = metrics.get("max_drawdown_end")
-            has_rec_key = "max_drawdown_recovery_days" in metrics
-            dd_rec = metrics.get("max_drawdown_recovery_days")
+            raw_rec = metrics.get("max_drawdown_recovery_days")
+            dd_rec = (
+                int(raw_rec)
+                if raw_rec is not None and not isinstance(raw_rec, bool)
+                else None
+            )
             max_uw = metrics.get("max_underwater_days")
 
             need_derive = (
-                not has_rec_key
+                dd_rec is None
                 or max_uw is None
                 or (
                     metrics.get("max_drawdown_pct") is not None
@@ -1310,7 +1313,7 @@ def list_backtest_results(settings: Settings) -> list[dict[str, Any]]:
                         dd_start = d_start
                     if dd_end is None:
                         dd_end = d_end
-                    if not has_rec_key:
+                    if dd_rec is None:
                         dd_rec = d_rec
                     if max_uw is None:
                         max_uw = d_uw

@@ -264,6 +264,27 @@ def parse_strategy_categories(config: dict[str, Any]) -> dict[str, tuple[str, st
     return out
 
 
+def _parse_optional_note_items(
+    raw: Any,
+    context_label: str,
+    field_name: str,
+) -> tuple[str, ...]:
+    """解析可选投研备注字段（支持非空字符串或字符串列表，去空白并保序去重）。"""
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return (cleaned,) if cleaned else ()
+    if isinstance(raw, list):
+        items: list[str] = []
+        for idx, elem in enumerate(raw):
+            if not isinstance(elem, str):
+                raise ConfigError(f"{context_label}.{field_name}[{idx}] 必须为字符串，收到: {elem!r}")
+            cleaned = elem.strip()
+            if cleaned:
+                items.append(cleaned)
+        return tuple(dict.fromkeys(items))
+    raise ConfigError(f"{context_label}.{field_name} 必须为字符串或字符串列表，收到: {raw!r}")
+
+
 def _extract_family_entry_fields(
     table: dict[str, Any],
     context_label: str,
@@ -324,6 +345,12 @@ def _extract_family_entry_fields(
             raise ConfigError(f"{context_label}.category 必须为非空字符串")
         entry["category"] = raw_cat.strip()
 
+    for note_key in ("pros", "cons", "regime_fit", "research_note"):
+        if note_key in table and table[note_key] is not None:
+            parsed_notes = _parse_optional_note_items(table[note_key], context_label, note_key)
+            if parsed_notes:
+                entry[note_key] = list(parsed_notes)
+
     return entry
 
 
@@ -352,7 +379,15 @@ def parse_strategy_families(config: dict[str, Any]) -> dict[str, dict[str, Any]]
                 if not isinstance(raw_variants, dict):
                     raise ConfigError(f"[strategy_families].{key}.variants 必须为表对象")
                 fam_defaults: dict[str, Any] = {"family_id": base_entry.get("family_id") or key}
-                for inherited_key in ("family_name", "family_desc", "category"):
+                for inherited_key in (
+                    "family_name",
+                    "family_desc",
+                    "category",
+                    "pros",
+                    "cons",
+                    "regime_fit",
+                    "research_note",
+                ):
                     if inherited_key in base_entry:
                         fam_defaults[inherited_key] = base_entry[inherited_key]
                 for vk, vv in raw_variants.items():

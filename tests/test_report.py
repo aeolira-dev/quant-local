@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 import json
 from pathlib import Path
@@ -1297,6 +1297,631 @@ class InteractiveChartsAndBacktestReportStructureTests(unittest.TestCase):
             self.assertEqual(parser.external_urls, [])
             self.assertNotIn("100000000", html_out)
             self.assertNotIn("market_value_cents", html_out)
+
+
+class BacktestCausalDiagnosisAndAttributionTests(unittest.TestCase):
+    """回归与特性验证：回撤修复反推、拒单/因子/参数中文化、顶部体检卡、波段归因、经典窗口、三态、行业与集中度。"""
+
+    @staticmethod
+    def _weekdays(start_iso: str, end_iso: str) -> list[str]:
+        cur = date.fromisoformat(start_iso)
+        end = date.fromisoformat(end_iso)
+        out: list[str] = []
+        while cur <= end:
+            if cur.weekday() < 5:
+                out.append(cur.isoformat())
+            cur += timedelta(days=1)
+        return out
+
+    def test_drawdown_recovery_derivation_for_legacy_null_and_stripped_cash(self) -> None:
+        from report.backtest_report import build_backtest_report_view, render_backtest_report_html
+
+        days = self._weekdays("2022-01-04", "2022-09-30")
+        # 使用非 100 万（500 万 = 500_000_000 分）验证剥离 initial_cash_cents 时绝不会误用 100 万锚点
+        init_cents = 500_000_000
+        nav_full: list[dict] = []
+        for idx, d in enumerate(days):
+            if idx <= 20:
+                nav = 1.0 + 0.20 * (idx / 20.0)  # day 20 见顶 1.20
+            elif idx <= 40:
+                nav = 1.20 - 0.54 * ((idx - 20) / 20.0)  # day 40 谷底 0.66（回撤 -45%）
+            elif idx <= 88:
+                nav = 0.66 + 0.54 * ((idx - 40) / 48.0)  # day 88 精确站回 1.20（修复 48 交易日）
+            else:
+                nav = 1.20 + 0.003 * (idx - 88)
+            eq_c = int(round(init_cents * nav))
+            nav_full.append(
+                {
+                    "trading_day": d,
+                    "equity_cents": eq_c,
+                    "market_value_cents": int(round(eq_c * 0.9)),
+                    "cash_cents": int(round(eq_c * 0.1)),
+                    "total_return_pct": round((nav - 1.0) * 100.0, 4),
+                    "positions_count": 10,
+                }
+            )
+        expected_rec_date = days[88]
+
+        def _base_payload(nav_list: list[dict], *, keep_init: bool, rec_field: str) -> dict:
+            metrics: dict = {
+                "total_return_pct": nav_list[-1]["total_return_pct"],
+                "annualized_return_pct": 28.0,
+                "max_drawdown_pct": 45.0,
+                "max_drawdown_start": days[20],
+                "max_drawdown_end": days[40],
+                "max_underwater_days": 67,
+                "sharpe_ratio": 0.9,
+                "calmar_ratio": 0.62,
+                "filled_orders_count": 20,
+                "rejected_orders_count": 0,
+                "buy_count": 10,
+                "sell_count": 10,
+            }
+            if rec_field == "null":
+                metrics["max_drawdown_recovery_days"] = None
+            payload: dict = {
+                "backtest_id": "bt_legacy_rec_case",
+                "strategy_id": "demo_legacy_rec",
+                "strategy_name": "旧档修复验证",
+                "strategy_category": "multifactor",
+                "mode": "buffered",
+                "backend": "rust",
+                "execution_price_mode": "open",
+                "start_date": days[0],
+                "end_date": days[-1],
+                "trading_days": len(days),
+                "fees": {"slippage_bps": 10.0},
+                "params": {},
+                "metrics": metrics,
+                "benchmarks": [],
+                "nav_series": nav_list,
+                "trades": [],
+                "generated_at": "2026-01-10T10:00:00+08:00",
+            }
+            if keep_init:
+                payload["initial_cash_cents"] = init_cents
+            return payload
+
+        # 场景 1: metrics.max_drawdown_recovery_days 显式为 None，含 initial_cash_cents
+        v1 = build_backtest_report_view(_base_payload(nav_full, keep_init=True, rec_field="null"))
+        self.assertEqual(v1.max_drawdown_recovery_days, 48)
+        self.assertEqual(v1.max_drawdown_recovery_date, expected_rec_date)
+        h1 = render_backtest_report_html(v1, include_site_nav=False)
+        self.assertIn(f"修复 48 交易日（{expected_rec_date}）", h1)
+        self.assertNotIn("截至期末未修复", h1)
+
+        # 场景 2: 缺少 max_drawdown_recovery_days 键 且 已脱敏剥离 initial_cash_cents
+        v2 = build_backtest_report_view(_base_payload(nav_full, keep_init=False, rec_field="missing"))
+        self.assertEqual(v2.max_drawdown_recovery_days, 48)
+        self.assertEqual(v2.max_drawdown_recovery_date, expected_rec_date)
+
+        # 场景 3: 连 equity_cents 也剥离，仅剩 total_return_pct
+        nav_ret_only = [
+            {"trading_day": p["trading_day"], "total_return_pct": p["total_return_pct"]}
+            for p in nav_full
+        ]
+        v3 = build_backtest_report_view(_base_payload(nav_ret_only, keep_init=False, rec_field="null"))
+        self.assertEqual(v3.max_drawdown_recovery_days, 48)
+        self.assertEqual(v3.max_drawdown_recovery_date, expected_rec_date)
+
+        # 场景 4: 真实截至期末未修复的净值序列 -> 应返回 None 并展示「截至期末未修复」
+        nav_unrec = nav_full[:55]
+        v4 = build_backtest_report_view(_base_payload(nav_unrec, keep_init=False, rec_field="null"))
+        self.assertIsNone(v4.max_drawdown_recovery_days)
+        h4 = render_backtest_report_html(v4, include_site_nav=False)
+        self.assertIn("截至期末未修复", h4)
+
+    def test_reject_code_labels_and_factor_param_chinese_localization(self) -> None:
+        from report.backtest_report import (
+            _REJECT_CODE_LABELS,
+            build_backtest_report_view,
+            render_backtest_report_html,
+        )
+
+        for code, zh in (
+            ("SUSPENDED_OR_NO_PRICE", "停牌或缺少有效价格"),
+            ("INSUFFICIENT_CASH_LOCKED_BY_SELL", "卖出受阻导致可用资金锁定不足"),
+            ("LIMIT_UP_NO_BUY", "涨停无法买入"),
+            ("LIMIT_DOWN_NO_SELL", "跌停无法卖出"),
+        ):
+            self.assertEqual(_REJECT_CODE_LABELS.get(code), zh)
+
+        days = self._weekdays("2025-01-02", "2025-03-31")
+        nav_series = [
+            {
+                "trading_day": d,
+                "equity_cents": 100_000_000 + i * 100_000,
+                "market_value_cents": 80_000_000,
+                "cash_cents": 20_000_000 + i * 100_000,
+                "total_return_pct": round(i * 0.1, 4),
+                "positions_count": 5,
+            }
+            for i, d in enumerate(days)
+        ]
+        payload = {
+            "backtest_id": "bt_i18n_check",
+            "strategy_id": "demo_i18n_mf",
+            "strategy_name": "中文化体检示例",
+            "strategy_category": "multifactor",
+            "mode": "buffered",
+            "backend": "rust",
+            "execution_price_mode": "open",
+            "start_date": days[0],
+            "end_date": days[-1],
+            "trading_days": len(days),
+            "initial_cash_cents": 100_000_000,
+            "fees": {"commission_rate_bps": 1.0, "stamp_tax_sell_bps": 5.0, "slippage_bps": 10.0},
+            "params": {
+                "top_n": 15,
+                "rebalance_every_n_days": 5,
+                "max_industry_weight": 0.25,
+                "custom_alpha_gate": 0.65,
+            },
+            "metrics": {
+                "total_return_pct": 6.0,
+                "annualized_return_pct": 25.0,
+                "max_drawdown_pct": 3.0,
+                "filled_orders_count": 20,
+                "rejected_orders_count": 12,
+                "reject_counts_by_code": {
+                    "SUSPENDED_OR_NO_PRICE": 5,
+                    "INSUFFICIENT_CASH_LOCKED_BY_SELL": 4,
+                    "LIMIT_UP_NO_BUY": 2,
+                    "LIMIT_DOWN_NO_SELL": 1,
+                },
+            },
+            "benchmarks": [],
+            "nav_series": nav_series,
+            "trades": [],
+            "generated_at": "2026-01-10T10:00:00+08:00",
+        }
+        smeta = {
+            "factors": ["ret_20d", "roe_ttm", "custom_priv_factor"],
+            "description": "使用双层质量与动量打分筛出全市场前 15 只等权持有。",
+            "param_labels": {"custom_alpha_gate": ("自定义信号门槛", "")},
+        }
+        aux = {"factor_labels": {"custom_priv_factor": "定制自定义因子"}}
+
+        view = build_backtest_report_view(payload, strategy_meta=smeta, aux_metadata=aux)
+        html_out = render_backtest_report_html(view, include_site_nav=False)
+
+        # 6.2 拒单码全量中文化
+        self.assertIn("停牌或缺少有效价格", html_out)
+        self.assertIn("卖出受阻导致可用资金锁定不足", html_out)
+        self.assertIn("涨停无法买入", html_out)
+        self.assertIn("跌停无法卖出", html_out)
+        # 第 5 节因子中文名（内置 + 注册表注入）与参数中文说明（内置 + META.param_labels）
+        self.assertIn("20日复权收益率", html_out)
+        self.assertIn("净资产收益率(ROE TTM)", html_out)
+        self.assertIn("定制自定义因子", html_out)
+        self.assertIn("目标持仓数量", html_out)
+        self.assertIn("调仓周期", html_out)
+        self.assertIn("单行业权重上限", html_out)
+        self.assertIn("自定义信号门槛", html_out)
+        # 顶部核心逻辑直显 META.description
+        self.assertIn("使用双层质量与动量打分筛出全市场前 15 只等权持有。", html_out)
+        # 拒单率 12/(20+12)=37.5% >= 15% 自动在顶部硬伤卡点名第一大拒单原因
+        self.assertIn("撮合拒单率偏高", html_out)
+        self.assertIn("第一大拒单原因为「停牌或缺少有效价格」", html_out)
+
+    def test_top_diagnosis_card_rules_and_manual_notes(self) -> None:
+        from report.backtest_report import build_backtest_report_view, render_backtest_report_html
+
+        days = self._weekdays("2020-01-02", "2024-12-31")
+        init_cents = 100_000_000
+        nav_series: list[dict] = []
+        for idx, d in enumerate(days):
+            if idx < 100:
+                nav = 1.0 + 0.004 * idx
+            elif idx < 220:
+                # 深跌超过 45% 且超长水下 > 250 日
+                nav = 1.40 - 0.68 * ((idx - 100) / 120.0)
+            elif idx < 560:
+                nav = 0.72 + 0.69 * ((idx - 220) / 340.0)
+            else:
+                nav = 1.41 + 0.002 * (idx - 560)
+            eq_c = int(round(init_cents * nav))
+            nav_series.append(
+                {
+                    "trading_day": d,
+                    "equity_cents": eq_c,
+                    "market_value_cents": int(round(eq_c * 0.96)),
+                    "cash_cents": int(round(eq_c * 0.04)),
+                    "total_return_pct": round((nav - 1.0) * 100.0, 4),
+                    "positions_count": 15,
+                }
+            )
+        # 造高集中度平仓记录（Top 1 单只占 > 75% 正盈利）
+        trades = [
+            {
+                "trading_day": days[300],
+                "symbol": "300001.SZ",
+                "side": "sell",
+                "filled_shares": 1000,
+                "raw_price": 20.0,
+                "realized_pnl_delta_cents": 8_000_000,
+            },
+            {
+                "trading_day": days[400],
+                "symbol": "300002.SZ",
+                "side": "sell",
+                "filled_shares": 1000,
+                "raw_price": 20.0,
+                "realized_pnl_delta_cents": 1_000_000,
+            },
+            {
+                "trading_day": days[500],
+                "symbol": "300003.SZ",
+                "side": "sell",
+                "filled_shares": 1000,
+                "raw_price": 20.0,
+                "realized_pnl_delta_cents": -500_000,
+            },
+        ]
+        payload = {
+            "backtest_id": "bt_diag_full_rules",
+            "strategy_id": "demo_diag_rules",
+            "strategy_name": "自动体检规则验证",
+            "strategy_category": "multifactor",
+            "mode": "buffered",
+            "backend": "rust",
+            "execution_price_mode": "open",
+            "start_date": days[0],
+            "end_date": days[-1],
+            "trading_days": len(days),
+            "initial_cash_cents": init_cents,
+            "has_delisted_stocks": True,
+            "fees": {"slippage_bps": 10.0},
+            "params": {"top_n": 15, "rebalance_every_n_days": 5},
+            "metrics": {
+                "total_return_pct": nav_series[-1]["total_return_pct"],
+                "annualized_return_pct": 26.5,
+                "max_drawdown_pct": 48.6,
+                "max_drawdown_start": days[100],
+                "max_drawdown_end": days[220],
+                "max_underwater_days": 380,
+                "sharpe_ratio": 1.05,
+                "calmar_ratio": 0.55,
+                "win_rate_pct": 54.0,
+                "profit_loss_ratio": 1.65,
+                "bilateral_annualized_turnover_pct": 1820.0,
+                "total_fees_cents": 45_000_000,
+                "filled_orders_count": 80,
+                "rejected_orders_count": 20,
+                "buy_count": 40,
+                "sell_count": 40,
+                "reject_counts_by_code": {"LIMIT_UP_NO_BUY": 14, "SUSPENDED_OR_NO_PRICE": 6},
+            },
+            "benchmarks": [
+                {
+                    "board_code": "H00852.CSI",
+                    "name": "中证1000全收益",
+                    "total_return_pct": 15.0,
+                    "annualized_return_pct": 3.0,
+                    "excess_return_pct": 150.0,
+                    "excess_annualized_return_pct": 23.5,
+                    "information_ratio": 1.25,
+                    "is_price_index": False,
+                }
+            ],
+            "nav_series": nav_series,
+            "trades": trades,
+            "generated_at": "2026-01-10T10:00:00+08:00",
+        }
+        bench_bars = {
+            "H00852.CSI": [
+                {"trade_date": d, "close": 5000.0 + idx * 0.5}
+                for idx, d in enumerate(days)
+            ]
+        }
+        stress_2x = {
+            "backtest_id": "bt_diag_full_rules_2x",
+            "annualized_return_pct": 22.8,
+            "total_return_pct": 145.0,
+            "slippage_bps": 20.0,
+        }
+        smeta = {
+            "description": "",  # 留空验证策略核心逻辑块优雅隐藏
+            "pros": ["来自 META 的人工亮点"],
+            "research_note": "来自 META 的投研备注",
+        }
+        fam_cfg = {
+            "pros": ["来自 config.toml 的人工亮点", "来自 META 的人工亮点"],
+            "cons": ["来自 config.toml 的人工提示风险"],
+            "regime_fit": "震荡与小盘成长优先",
+        }
+
+        view = build_backtest_report_view(
+            payload,
+            strategy_meta=smeta,
+            family_config=fam_cfg,
+            stress_2x_summary=stress_2x,
+            benchmark_bars_by_code=bench_bars,
+        )
+        html_out = render_backtest_report_html(view, include_site_nav=False)
+
+        # META.description 为空时优雅隐藏 diag-logic 区块
+        self.assertNotIn("策略核心逻辑：", html_out)
+        # 绿色核心优点
+        self.assertIn("前后半段双阶段正年化且双正超额", html_out)
+        self.assertIn("2× 滑点压测收益留存高", html_out)
+        self.assertIn("衰减 3.70 个百分点", html_out)
+        self.assertIn("超额显著（IR ≥ 0.8）", html_out)
+        self.assertIn("胜率 × 盈亏比结构健康", html_out)
+        # 红/琥珀硬伤直报
+        self.assertIn("深度回撤 / 漫长水下高危硬伤", html_out)
+        self.assertIn("最大回撤 -48.60%", html_out)
+        self.assertIn("单边熊市中满仓硬抗回撤", html_out)
+        self.assertIn("高频换手与滑点摩擦显著吞噬收益", html_out)
+        self.assertIn("撮合拒单率偏高", html_out)
+        self.assertIn("第一大拒单原因为「涨停无法买入」", html_out)
+        self.assertIn("盈利高度依赖少数牛股", html_out)
+        self.assertIn("存在显著弱势年份或逆风市场环境", html_out)
+        # 人工投研备注合并去重
+        self.assertIn("来自 config.toml 的人工亮点", html_out)
+        self.assertIn("来自 META 的人工亮点", html_out)
+        self.assertEqual(html_out.count("来自 META 的人工亮点"), 1)
+        self.assertIn("来自 config.toml 的人工提示风险", html_out)
+        self.assertIn("震荡与小盘成长优先", html_out)
+        self.assertIn("来自 META 的投研备注", html_out)
+
+    def test_causal_waves_classic_windows_market_regimes_industry_and_concentration_2015_2025(self) -> None:
+        from report.backtest_report import build_backtest_report_view, render_backtest_report_html
+
+        days = self._weekdays("2015-01-05", "2025-12-31")
+        init_cents = 100_000_000
+
+        # 构造覆盖 2015-2025 的策略净值与基准序列，刻意制造 3 种不同归因标签的非重叠 Top 3 回撤段与多段主升浪：
+        # 1) 2015-06-12 ~ 2015-09-15：大盘大跌 -38%，策略同跌 -40% -> 系统性大盘拖累
+        # 2) 2018-01-29 ~ 2018-12-28：大盘跌 -23%，策略放大跌 -44% -> 高弹性放大波动
+        # 3) 2021-02-01 ~ 2021-06-30：大盘微涨 +4%，策略逆势大跌 -30%（下半年修复创新高）-> 风格逆风 / 策略失效
+        nav_val = 1.0
+        b_val = 5000.0
+        nav_series: list[dict] = []
+        bench_rows: list[dict] = []
+        for d in days:
+            if "2015-01-05" <= d <= "2015-06-12":
+                s_step, b_step = 0.0055, 0.0045
+            elif "2015-06-15" <= d <= "2015-09-15":
+                s_step, b_step = -0.0076, -0.0072
+            elif "2015-09-16" <= d <= "2017-12-29":
+                s_step, b_step = 0.0014, 0.0005
+            elif "2018-01-29" <= d <= "2018-12-28":
+                s_step, b_step = -0.0024, -0.0011
+            elif "2019-01-02" <= d <= "2020-12-31":
+                s_step, b_step = 0.0022, 0.0014
+            elif "2021-02-01" <= d <= "2021-06-30":
+                s_step, b_step = -0.0034, 0.0004
+            elif "2021-07-01" <= d <= "2021-12-31":
+                s_step, b_step = 0.0035, 0.0002
+            elif "2022-01-04" <= d <= "2022-10-31":
+                s_step, b_step = -0.0008, -0.0014
+            elif "2024-01-02" <= d <= "2024-02-07":
+                s_step, b_step = -0.0065, -0.0080
+            elif "2025-01-02" <= d <= "2025-12-31":
+                s_step, b_step = 0.0028, 0.0016
+            else:
+                s_step, b_step = 0.0009, 0.0003
+            nav_val *= 1.0 + s_step
+            b_val *= 1.0 + b_step
+            eq_c = int(round(init_cents * nav_val))
+            nav_series.append(
+                {
+                    "trading_day": d,
+                    "equity_cents": eq_c,
+                    "market_value_cents": int(round(eq_c * 0.9)),
+                    "cash_cents": int(round(eq_c * 0.1)),
+                    "total_return_pct": round((nav_val - 1.0) * 100.0, 4),
+                    "positions_count": 10,
+                }
+            )
+            bench_rows.append({"trade_date": d, "close": round(b_val, 4)})
+
+        # 构造多行业平仓交易，并验证 000001.SZ 在 2021-12-13 申万行业切换（PIT）
+        trades = [
+            {"trading_day": "2015-07-15", "symbol": "000001.SZ", "side": "sell", "filled_shares": 1000, "raw_price": 12.0, "realized_pnl_delta_cents": -2_000_000},
+            {"trading_day": "2015-08-18", "symbol": "600519.SH", "side": "sell", "filled_shares": 500, "raw_price": 200.0, "realized_pnl_delta_cents": -1_000_000},
+            {"trading_day": "2018-06-15", "symbol": "002475.SZ", "side": "sell", "filled_shares": 1000, "raw_price": 20.0, "realized_pnl_delta_cents": -3_000_000},
+            {"trading_day": "2021-04-15", "symbol": "600276.SH", "side": "sell", "filled_shares": 1000, "raw_price": 60.0, "realized_pnl_delta_cents": -2_500_000},
+            # 多只主升浪正盈利股（分散至 6 只标的以验证 Top 5 / Top 10 统计）
+            {"trading_day": "2020-07-15", "symbol": "300059.SZ", "side": "sell", "filled_shares": 1000, "raw_price": 30.0, "realized_pnl_delta_cents": 3_500_000},
+            {"trading_day": "2020-09-15", "symbol": "000001.SZ", "side": "sell", "filled_shares": 1000, "raw_price": 15.0, "realized_pnl_delta_cents": 2_200_000},
+            {"trading_day": "2025-05-15", "symbol": "000001.SZ", "side": "sell", "filled_shares": 1000, "raw_price": 18.0, "realized_pnl_delta_cents": 2_800_000},
+            {"trading_day": "2025-07-15", "symbol": "688981.SH", "side": "sell", "filled_shares": 1000, "raw_price": 80.0, "realized_pnl_delta_cents": 4_000_000},
+            {"trading_day": "2025-08-15", "symbol": "600031.SH", "side": "sell", "filled_shares": 1000, "raw_price": 22.0, "realized_pnl_delta_cents": 2_600_000},
+            {"trading_day": "2025-09-15", "symbol": "000858.SZ", "side": "sell", "filled_shares": 500, "raw_price": 150.0, "realized_pnl_delta_cents": 2_400_000},
+            {"trading_day": "2025-10-15", "symbol": "601318.SH", "side": "sell", "filled_shares": 1000, "raw_price": 55.0, "realized_pnl_delta_cents": 2_000_000},
+        ]
+        aux = {
+            "stock_names": {
+                "000001.SZ": "平安示例",
+                "600519.SH": "茅台示例",
+                "002475.SZ": "立讯示例",
+                "600276.SH": "恒瑞示例",
+                "300059.SZ": "东财示例",
+                "688981.SH": "中芯示例",
+                "600031.SH": "三一示例",
+                "000858.SZ": "五粮示例",
+                "601318.SH": "平安险例",
+            },
+            "sw_industry": {
+                "000001.SZ": (
+                    ("2014-01-01", "2021-12-12", "801780.SI", "银行"),
+                    ("2021-12-13", None, "801950.SI", "多元金融"),
+                ),
+                "600519.SH": (("2014-01-01", None, "801120.SI", "食品饮料"),),
+                "002475.SZ": (("2014-01-01", None, "801080.SI", "电子"),),
+                "600276.SH": (("2014-01-01", None, "801150.SI", "医药生物"),),
+                "300059.SZ": (("2014-01-01", None, "801750.SI", "计算机"),),
+                "688981.SH": (("2020-07-16", None, "801080.SI", "电子"),),
+                "600031.SH": (("2014-01-01", None, "801890.SI", "机械设备"),),
+                "000858.SZ": (("2014-01-01", None, "801120.SI", "食品饮料"),),
+                "601318.SH": (("2014-01-01", None, "801790.SI", "非银金融"),),
+            },
+        }
+        payload = {
+            "backtest_id": "bt_2015_2025_causal",
+            "strategy_id": "demo_long_causal",
+            "strategy_name": "十年因果归因验证",
+            "strategy_category": "multifactor",
+            "mode": "buffered",
+            "backend": "rust",
+            "execution_price_mode": "open",
+            "start_date": days[0],
+            "end_date": days[-1],
+            "trading_days": len(days),
+            "initial_cash_cents": init_cents,
+            "has_delisted_stocks": True,
+            "fees": {"slippage_bps": 10.0},
+            "params": {"top_n": 15, "rebalance_every_n_days": 5},
+            "metrics": {
+                "total_return_pct": nav_series[-1]["total_return_pct"],
+                "annualized_return_pct": 18.0,
+                "max_drawdown_pct": 42.0,
+                "max_drawdown_recovery_days": None,
+                "filled_orders_count": 22,
+                "rejected_orders_count": 0,
+                "sell_count": len(trades),
+            },
+            "benchmarks": [
+                {
+                    "board_code": "H00852.CSI",
+                    "name": "中证1000全收益",
+                    "total_return_pct": 45.0,
+                    "annualized_return_pct": 3.5,
+                    "excess_return_pct": 300.0,
+                    "excess_annualized_return_pct": 14.5,
+                    "information_ratio": 0.95,
+                    "is_price_index": False,
+                }
+            ],
+            "nav_series": nav_series,
+            "trades": trades,
+            "generated_at": "2026-01-10T10:00:00+08:00",
+        }
+
+        view = build_backtest_report_view(
+            payload,
+            strategy_meta={"description": "十年跨周期测试策略"},
+            benchmark_bars_by_code={"H00852.CSI": bench_rows},
+            aux_metadata=aux,
+        )
+        html_out = render_backtest_report_html(view, include_site_nav=False)
+
+        # Top 3 非重叠回撤段与 Top 3 非重叠主升浪
+        self.assertEqual(len(view.drawdown_waves), 3)
+        self.assertEqual(len(view.rally_waves), 3)
+        dd_tags = {w["tag_label"] for w in view.drawdown_waves}
+        self.assertIn("系统性大盘拖累", dd_tags)
+        self.assertIn("高弹性放大波动", dd_tags)
+        self.assertIn("风格逆风 / 策略失效", dd_tags)
+        # 7 个 A 股经典历史环境关口全覆盖
+        cw_names = {c["name"] for c in view.classic_windows}
+        self.assertEqual(
+            cw_names,
+            {
+                "2015 杠杆股灾",
+                "2017 蓝筹白马抱团",
+                "2018 去杠杆单边熊",
+                "2020 核心资产结构牛",
+                "2022 宏观加息熊",
+                "2024.01 微盘流动性踩踏",
+                "2025 科技成长主升浪",
+            },
+        )
+        # 市场三态：牛/熊/震荡均有季度命中
+        self.assertIsNotNone(view.market_regime)
+        regimes_by_key = {r["code"]: r for r in view.market_regime["regimes"]}
+        self.assertGreater(regimes_by_key["bull"]["quarters_count"], 0)
+        self.assertGreater(regimes_by_key["bear"]["quarters_count"], 0)
+        self.assertGreater(regimes_by_key["sideways"]["quarters_count"], 0)
+        # 申万行业 PIT 切换生效：000001.SZ 2021-12-13 后计入「多元金融」，2015/2020 计入「银行」
+        self.assertIsNotNone(view.industry_attribution)
+        all_ind_names = {
+            r["industry"]
+            for r in (
+                list(view.industry_attribution["top_profit"])
+                + list(view.industry_attribution["bottom_drag"])
+            )
+        }
+        self.assertIn("多元金融", all_ind_names)
+        self.assertIn("医药生物", all_ind_names)
+        # 个股盈利集中度统计
+        self.assertIsNotNone(view.stock_concentration)
+        self.assertIsNotNone(view.stock_concentration["top5_pos_share_pct"])
+        self.assertIsNotNone(view.stock_concentration["top10_pos_share_pct"])
+        self.assertIsNotNone(view.stock_concentration["ex_top5_net_ratio_pct"])
+
+        # HTML 章节 1→6 顺序保持不变、零外链、零绝对金额 cents 泄漏
+        positions = [html_out.find(f'data-report-section="{n}"') for n in range(1, 7)]
+        self.assertTrue(all(p > 0 for p in positions))
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("2015 杠杆股灾", html_out)
+        self.assertIn("2025 科技成长主升浪", html_out)
+        self.assertIn("牛市（基准季度 &gt; +10%）", html_out)
+        self.assertIn("熊市（基准季度 &lt; -10%）", html_out)
+        self.assertIn("震荡市（基准季度 -10% ~ +10%）", html_out)
+        self.assertIn("中芯示例", html_out)
+        self.assertNotIn("realized_pnl_delta_cents", html_out)
+        self.assertNotIn("4000000", html_out)
+        self.assertNotIn("100000000", html_out)
+        parser = _SectionAndAssetParser()
+        parser.feed(html_out)
+        self.assertEqual(parser.external_urls, [])
+
+    def test_causal_attribution_graceful_degradation_without_aux_or_benchmarks(self) -> None:
+        from report.backtest_report import build_backtest_report_view, render_backtest_report_html
+
+        days = self._weekdays("2026-01-05", "2026-03-10")
+        nav_series = [
+            {
+                "trading_day": d,
+                "equity_cents": 100_000_000 + (i * 200_000 if i < 20 else (40 - i) * 150_000),
+                "total_return_pct": round((i * 0.2 if i < 20 else (40 - i) * 0.15), 4),
+            }
+            for i, d in enumerate(days)
+        ]
+        payload = {
+            "backtest_id": "bt_graceful_degrade",
+            "strategy_id": "demo_degrade",
+            "strategy_name": "缺表优雅降级验证",
+            "strategy_category": "other",
+            "mode": "buffered",
+            "backend": "python",
+            "execution_price_mode": "open",
+            "start_date": days[0],
+            "end_date": days[-1],
+            "trading_days": len(days),
+            "initial_cash_cents": 100_000_000,
+            "fees": {"slippage_bps": 10.0},
+            "params": {},
+            "metrics": {"total_return_pct": 1.2, "max_drawdown_pct": 3.5},
+            "benchmarks": [],
+            "nav_series": nav_series,
+            "trades": [
+                {
+                    "trading_day": days[25],
+                    "symbol": "600519.SH",
+                    "side": "sell",
+                    "filled_shares": 100,
+                    "raw_price": 1500.0,
+                    "realized_pnl_delta_cents": 500_000,
+                }
+            ],
+            "generated_at": "2026-03-12T10:00:00+08:00",
+        }
+
+        view = build_backtest_report_view(
+            payload,
+            benchmark_bars_by_code=None,
+            aux_metadata=None,
+        )
+        html_out = render_backtest_report_html(view, include_site_nav=False)
+        self.assertIn("本地缺少宽基基准日线（board_index_bars）", html_out)
+        self.assertIn("本地未加载到申万一级行业辅助表（aux/sw_industry.parquet）", html_out)
+        self.assertIn("未覆盖内置 A 股经典历史关口", html_out)
+        self.assertIn("3.5 个股盈利集中度体检", html_out)
+        self.assertIn("600519.SH", html_out)
 
 
 if __name__ == "__main__":

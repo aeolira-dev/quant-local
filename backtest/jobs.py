@@ -610,8 +610,21 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
                         "id": spec.id,
                         "name": spec.name,
                         "version": spec.version,
+                        "visibility": spec.visibility,
                         "category": spec.category,
+                        "family_id": spec.family_id,
+                        "family_name": spec.family_name,
+                        "family_desc": spec.family_desc,
+                        "variant_label": spec.variant_label,
+                        "is_extension": spec.is_extension,
+                        "variant_order": spec.variant_order,
+                        "factors": list(spec.factors),
+                        "param_labels": dict(spec.param_labels),
                         "description": spec.description,
+                        "pros": list(spec.pros),
+                        "cons": list(spec.cons),
+                        "regime_fit": list(spec.regime_fit),
+                        "research_note": list(spec.research_note),
                     }
             except Exception:  # noqa: BLE001
                 smeta = None
