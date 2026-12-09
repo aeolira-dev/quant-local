@@ -1314,6 +1314,8 @@ def run_strategy_backtest(
         backend="python",
         strategy_id=spec.id,
         strategy_version=spec.version,
+        strategy_name=spec.name,
+        strategy_category=spec.category,
         start_date=eff_start,
         end_date=eff_end,
         execution_price_mode=exec_mode,
@@ -2290,6 +2292,8 @@ def run_fast_strategy_backtest(
             final_res = replace(
                 inner_res,
                 strategy_version=spec.version,
+                strategy_name=spec.name,
+                strategy_category=spec.category,
                 timing_sec=merged_timing,
             )
             if save:

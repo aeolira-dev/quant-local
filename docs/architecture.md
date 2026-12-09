@@ -8,19 +8,19 @@
 
 ```text
 公开源码仓库（本仓库）                        私人运行目录（由 QUANT_PRIVATE_DIR 指向，缺省 ~/Documents/QuantPrivate）
-├── core/        最小公共数据结构与通用工具    ├── config.toml      渠道优先级、路径与运行设置
-├── data/        多源数据适配器与能力目录      ├── .env             API 密钥（仅本机，绝不入仓）
-├── factors/     公共因子库与因子计算引擎      ├── factors/         私人因子 .py 文件
-├── strategies/  公开策略库与两段式运行器      ├── strategies/      私人策略 .py 文件
-├── ledger/      不可变档案、原名单与模拟盘    ├── data/            本地缓存、健康状态与 history/ 历史库
-├── report/      对话摘要与离线 HTML 渲染器    ├── runs/            不可变运行档案（初选/复核/复盘）
-├── entry/       CLI、零依赖 MCP、定时防重     ├── accounts/        各策略独立前向模拟账本
-├── tests/       单元测试与端到端回归          └── reports/         导出的离线 HTML 研报
-└── docs/        需求、架构、参考与进度
+├── core/        最小公共数据结构与通用工具    ├── index.html       全站根导览入口（历史回测中心 | 模拟盘中心）
+├── data/        多源数据适配器与能力目录      ├── config.toml      渠道优先级、分类映射、路径与运行设置
+├── factors/     公共因子库与因子计算引擎      ├── .env             API 密钥（仅本机，绝不入仓）
+├── strategies/  公开策略库与两段式运行器      ├── factors/         私人因子 .py 文件
+├── ledger/      不可变档案、原名单与模拟盘    ├── strategies/      私人策略 .py 文件
+├── report/      对话摘要与离线 HTML 渲染器    ├── data/            本地缓存、history/、backtests/(index.html & reports/)、research/
+├── entry/       CLI、零依赖 MCP、定时防重     ├── runs/            不可变运行档案（初选/复核/复盘）
+├── tests/       单元测试与端到端回归          ├── accounts/        各策略独立前向模拟账本
+└── docs/        需求、架构、参考与进度        └── reports/         dashboard.html、accounts/ 单策略累计报告与单日研报
 ```
 
 已落地的 Stage 2 平级扩展（保持单向依赖，不破坏既有模块边界）：
-- `backtest/`：严格 PIT 历史回测引擎（离线面板与辅助数据增量回填、全局后复权、跨除权日分红送转整数分结算、精确策略复用模式与 Polars + Rust C-ABI `cdylib` 加速核，与 `ledger/account.py` 0 分对账；`backtest/metrics.py` 完整输出索提诺、卡玛/超额卡玛、绝对/超额最长水下修复交易日数、日超额盈亏比与月度超额胜率等纯标准库无偏风控小指标；结果落 `<private>/data/backtests/` 不触碰 `runs/`/`accounts/`）
+- `backtest/`：严格 PIT 历史回测引擎（离线面板与辅助数据增量回填、全局后复权、跨除权日分红送转整数分结算、精确策略复用模式与 Polars + Rust C-ABI `cdylib` 加速核，与 `ledger/account.py` 0 分对账；`backtest/metrics.py` 完整输出索提诺、卡玛/超额卡玛、绝对/超额最长水下修复交易日数、日超额盈亏比与月度超额胜率等纯标准库无偏风控小指标；结果落 `<private>/data/backtests/` 并支持导出脱敏离线复盘 HTML 报告至 `<private>/data/backtests/reports/`，不触碰 `runs/`/`accounts/`）
 - `news/`：独立新闻/公告与舆情情绪模块（纯标准库接入巨潮 CNINFO 公告、扶摇快讯/个股新闻/专题、Tushare `major_news`；防 101 页回卷与日期级 PIT 过滤、二级去重、反义反转词规则情绪护栏、SQLite 归档 `<private>/data/news/` 及 `TextEvidence` 输出）
 - `entry/channels/`：极薄多渠道推送与对话桥（零依赖 `channels_doctor`、跨平台 SQLite 推送幂等防重 `<private>/data/channels/`、强制 `find_leaks` 零泄漏闸门、Telegram UTF-16 分片与长轮询白名单对话桥、企业微信群机器人/应用、Apprise 函数内惰性推送）
 - `research/`：隔离式自动因子挖掘、单因子七步研究、原生多因子合成研究与同场赛马模块（严格时序 `Train/Valid/Test(OOS)` + `embargo_days` 隔离切分、缺数不填零与 Student-t/Bonferroni/Holm 多重检验闸门；`research/factor_lab.py` 透传全部回测归因/风控小指标并输出增强分年拆解与全周期逐月超额明细；`research/multifactor_lab.py` 支持 `Rank [0,100]` / `Z-Score` 合成、`cap_quantile` 头部截断、`filter_drop` 前端硬踢与 `penalty` 单边扣分、三级消融×调仓频率网格与严格仅样本内盲选冻结主方案、全消融对照方案逐年收益与极端压力区间明细、无行业上限水分对照、持仓只数邻域、同初池随机选股基线与可选 `initial_cash_yuan` 初始资金口径透传（缺省读取 `settings.account_defaults().initial_cash_cents`，未配置回退 `DEFAULT_ACCOUNT_INITIAL_CASH_CENTS`，导出脱敏报告强制剥离绝对金额字段）；复用 `backtest/` OOS 扣费回测、全量实验与多因子研究落 `<private>/data/research/` 及 `experiments.sqlite`（含 `oos_1x_sharpe`/`calmar`/`mdd_pct`/`excess_mdd_pct`/`excess_calmar`/`underwater_days` 无损兼容迁移列与旧档只读 JSON 回填），代码级硬禁止写入 `factors/`/`strategies/`/`runs/`/`accounts/`，并支持异步子进程 `fsjob_`/`mfjob_` 与前向/回测双口径脱敏同场赛马）
@@ -34,7 +34,7 @@
 | `factors` | 发现并加载公开+私人因子、依赖拓扑排序与最小预热计算、截面/窗口计算与缺失原因返回 | `core`, `data`（仅读接口） | 不决定仓位或买卖；不写账本 |
 | `strategies` | 发现并加载公开+私人策略代码、执行 `post_close` / `pre_trade` / `check_exit`、可选显式调用 AI 证据提取 | `core`, `data`, `factors` | 不记账、不渲染网页、不持有用户通知逻辑 |
 | `ledger` | `runs/` 不可变运行归档、`accounts/` 前向模拟账户推进与持久化、原名单 T+N 观察记录、定时防重声明（claim） | `core`, `data`（仅查结算价/状态） | 不重新执行策略选股；不覆盖既有运行与账本 |
-| `report` | 只读 `runs/`、`accounts/` 与隔离研究档案（经回调注入），生成对话框摘要、离线脱敏单文件 HTML 研报、单因子/多因子复盘报告与双向互跳总索引 | `core`, `ledger`（只读接口） | 不导入 `research`/`backtest`/`data`/`factors`/`strategies`/`entry`/`polars`/`sqlite3`；不重新拉行情或另算收益；不泄露本机路径或密钥 |
+| `report` | 只读 `runs/`、`accounts/` 与隔离回测/研究档案（经 `register_*_provider` 回调注入），生成全站根导览、历史回测中心与策略回测报告、三层模拟盘中心（总览/单策略累计报告/单日研报）、单因子/多因子复盘报告与独立公开静态站 | `core`, `ledger`（只读接口） | 不导入 `research`/`backtest`/`data`/`factors`/`strategies`/`entry`/`polars`/`sqlite3`；不重新拉行情或另算收益；不泄露本机路径或密钥 |
 | `entry` | 极薄命令与对话框协议转换（CLI、零依赖 STDIO MCP、系统定时任务生成） | 上述公开服务入口 | 零核心业务规则；不嵌套外部宿主代码 |
 
 **严格解耦红线**：
@@ -122,6 +122,7 @@ META = {
     "name": "20日动量与流动性筛选（公开示例）",
     "version": "1.0.0",
     "visibility": "public",              # public | private
+    "category": "趋势动量",              # 可选：开放式分类字符串；引擎仅内置 multifactor 与缺省 other，本地 config.toml [strategy_categories] 可选配置展示名
     "schedule": {
         "draft": "post_close",           # post_close | none
         "confirm": "pre_open_auction",   # pre_open_auction | post_auction_0926 | pre_close_1450 | none
@@ -160,6 +161,9 @@ META = {
 
 ## 6. 对话入口与离线 HTML 报告
 
-- **CLI**：唯一权威命令集合（如 `data doctor`、`data fetch`、`data history-update`、`strategy list`、`run draft`、`run confirm --auto-sim`、`run check-exit`、`account list/show/init/mark/apply-confirm`、`review`、`report export`、`report export-site`、`schedule generate`、`backtest strategy/panel/backfill/list`、`news collect/brief`、`channel doctor/send/telegram-poll`、`research mine/experiments/arena-forward/factor-study/factor-report/multifactor-study/multifactor-report`）。
-- **零依赖 STDIO MCP**：借鉴 AlphaSift `mcp.py`，使用纯 Python 标准库实现 JSON-RPC 2.0 STDIO MCP 服务端，将核心操作（共 29 个工具，覆盖行情体检、全 28 数据集通用只读查询 `quant_fetch_data`、策略两段式运行、账本管理、静态站导出、历史回测、新闻简报、通道通知、自动因子挖掘、单因子七步研究 `quant_research_factor_study`、单因子复盘报告 `quant_research_factor_report`、原生多因子合成研究 `quant_research_multifactor_study`、多因子离线报告与总索引 `quant_research_multifactor_report` 及前向赛马）暴露为清晰工具，供任何 Agent Harness 或 DSH 直接挂载，无 Node 桥接开销。
-- **离线单文件 HTML 研报与独立公开静态站**：单期研报沿用 WorkBuddy 参考页清晰版式；单因子与多因子离线复盘报告（`report/factor_report.py`、`report/multifactor_report.py`）零外链且仅依赖标准库、`core`、`report.charts`、`report.sanitize`，采用“首屏 4 张人话收益风控主卡 + 紧凑统计速览条 + 默认展开决策主屏（净值曲线、逐年盈亏、月度热力矩阵、多因子各方案核心收益简表与支持 `[实际收益 / 超额收益 / 详细模式]` 纯前端一键切换的多方案逐年/压力区间对比矩阵）+ 默认折叠研究审计抽屉（支持一键全展/收起与目录锚点自动展开，零数据丢失，兼容旧档案零重算重导与无回测优雅回退）”，通过 `register_*_index_provider` 回调注入只读数据并生成紧跟定性评级附带可排序 `OOS 1x 年化收益`（及夏普、最大回撤、超额回撤、超额卡玛与换手率）列的双向互跳可检索总索引页（`data/research/reports/index.html` ↔ `data/research/multifactor_reports/index.html`）；`report/site_export.py` 面向源码仓与私人工作区之外的独立静态站目录（缺省 `~/Documents/QuantPublicSite`），默认仅导出公开策略（支持白名单私仓策略仅导脱敏归一化净值曲线与汇总、严格隐藏源码/参数与资金绝对额），内置纯原生 SVG 曲线与零外链筛选脚本，经原子 staging 与全文件 `find_leaks` 零泄漏闸门后同步并支持仅本地提交（永不推送远程）。
+- **CLI**：唯一权威命令集合（如 `data doctor`、`data fetch`、`data history-update`、`strategy list`、`run draft`、`run confirm --auto-sim`、`run check-exit`、`account list/show/init/mark/apply-confirm`、`review`、`report export`、`report dashboard`、`report portal`、`report export-site`、`schedule generate`、`backtest strategy/panel/backfill/list/report`、`news collect/brief`、`channel doctor/send/telegram-poll`、`research mine/experiments/arena-forward/factor-study/factor-report/multifactor-study/multifactor-report`）。
+- **零依赖 STDIO MCP**：借鉴 AlphaSift `mcp.py`，使用纯 Python 标准库实现 JSON-RPC 2.0 STDIO MCP 服务端，将核心操作（共 31 个工具，覆盖行情体检、全 28 数据集通用只读查询 `quant_fetch_data`、策略两段式运行、账本管理、历史回测与离线回测复盘报告 `quant_backtest_report`、全站统一门户刷新 `quant_refresh_portal`、公开静态站导出、新闻简报、通道通知、自动因子挖掘、单因子七步研究 `quant_research_factor_study`、单因子复盘报告 `quant_research_factor_report`、原生多因子合成研究 `quant_research_multifactor_study`、多因子离线报告与总索引 `quant_research_multifactor_report` 及前向赛马）暴露为清晰工具，供任何 Agent Harness 或 DSH 直接挂载，无 Node 桥接开销。
+- **全站双主入口统一离线 HTML 报告与独立公开静态站**：私人工作区所有离线 HTML 均零外链、纯相对路径互跳并共享顶部导航栏（`report/site_nav.py`：`QUANT LOCAL` + `[ 历史回测中心 ] | [ 模拟盘中心 ]`），由根入口 `<private>/index.html`（`report/portal.py`）统一收口，严格通过 `register_*_provider` 回调注入只读数据以守住 `report/` 单向依赖：
+  - **主入口一 · 历史回测中心**（`<private>/data/backtests/index.html`，`report/backtest_report.py`）：统一聚合 `data/backtests/bt_*.json` 全部完整策略回测与 `data/research/multifactor_studies/mfstudy_*.json` 多因子合成方案，支持检索、排序与开放式策略分类平级分页（引擎仅内置 `multifactor` 与缺省 `other`，其余按策略 `META.category` 自动分组并可选读取本地 `config.toml` `[strategy_categories]` 中文名）；每类策略下可通过 `CategorySubpage` 挂接附属研究子页（默认在 `multifactor` 下挂接单因子体检总索引 `data/research/reports/index.html` 与多因子独立索引 `data/research/multifactor_reports/index.html`，不再将单因子体检提拔为顶层入口）；并为全部 `bt_*.json` 生成脱敏单文件离线复盘 HTML 报告（`data/backtests/reports/<backtest_id>.html`，与 `report/multifactor_report.py` 保持首屏 4 张人话收益风控主卡 + 净值/回撤 SVG + 逐年与月度热力矩阵 + 5 宽基基准 + 2× 滑点自动关联 + 折叠审计抽屉的信息密度，严格通过 `find_leaks` 零泄漏检查）。
+  - **主入口二 · 模拟盘中心**（全策略统一，三层钻取）：第一层全策略横向对比总览 `<private>/reports/dashboard.html`（`report/dashboard.py`，支持活跃/全部/空仓一键切换，直达各策略累计模拟、最新操作单与最新历史回测）；第二层单策略累计模拟盘报告 `<private>/reports/accounts/<strategy_id>__v<version>.html`（`report/account_report.py`，明示「本机自查版 · 含绝对资金与持仓明细 · 严禁直接对外发布」，涵盖独立归一化净值曲线、收益/回撤/费用摘要、持仓与 T+1 解锁状态、历史成交/拒单流水、原名单 T+1/T+3/T+5 观察复盘、历史单日研报归档与最新历史回测一键对照）；第三层单日选股操作单 `<private>/reports/<run_id>.html`（`report/html_renderer.py`，默认工作区导出时自动挂接共享顶栏与返回链路）。
+  - **独立公开静态站隔离边界**（`report/site_export.py`）：面向源码仓与私人工作区之外的独立静态站目录（缺省 `~/Documents/QuantPublicSite`），默认仅导出公开策略（支持白名单私仓策略仅导脱敏归一化净值曲线与汇总、严格隐藏源码/参数与资金绝对额），不受本机私人模拟页与工作区导航污染，经原子 staging 与全文件 `find_leaks` 零泄漏闸门后同步并支持仅本地提交（永不推送远程）。

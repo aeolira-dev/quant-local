@@ -1044,11 +1044,11 @@ class TestCliAndMcpBacktestV3(unittest.TestCase):
 
             srv = QuantMCPServer(settings=settings)
 
-            # 1) Tool count strictly 25, additionalProperties=False, new props declared on quant_run_backtest
+            # 1) Tool count strictly 31, additionalProperties=False, new props declared on quant_run_backtest
             tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
             assert tools_resp is not None
             tools = tools_resp["result"]["tools"]
-            self.assertEqual(len(tools), 29)
+            self.assertEqual(len(tools), 31)
             for t in tools:
                 self.assertIs(t["inputSchema"]["additionalProperties"], False)
 

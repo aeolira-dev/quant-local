@@ -1008,6 +1008,8 @@ class BacktestResult:
     disclaimers: list[str] = field(default_factory=list)
     timing_sec: dict[str, float] = field(default_factory=dict)
     benchmarks: list[BenchmarkComparison] = field(default_factory=list)
+    strategy_name: str | None = None
+    strategy_category: str | None = None
 
     def __post_init__(self) -> None:
         if BACKTEST_BASE_DISCLAIMER not in self.disclaimers:
@@ -1015,7 +1017,7 @@ class BacktestResult:
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可 JSON 落盘的字典。"""
-        return {
+        out: dict[str, Any] = {
             "backtest_id": self.backtest_id,
             "mode": self.mode,
             "backend": self.backend,
@@ -1041,6 +1043,11 @@ class BacktestResult:
             "disclaimers": list(self.disclaimers),
             "timing_sec": dict(self.timing_sec),
         }
+        if self.strategy_name is not None:
+            out["strategy_name"] = self.strategy_name
+        if self.strategy_category is not None:
+            out["strategy_category"] = self.strategy_category
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BacktestResult:
@@ -1070,6 +1077,8 @@ class BacktestResult:
             disclaimers=[str(d) for d in (data.get("disclaimers") or [])],
             timing_sec={str(k): float(v) for k, v in (data.get("timing_sec") or {}).items()},
             benchmarks=[BenchmarkComparison.from_dict(b) for b in (data.get("benchmarks") or [])],
+            strategy_name=data.get("strategy_name"),
+            strategy_category=data.get("strategy_category"),
         )
 
 
@@ -1116,27 +1125,43 @@ def list_backtest_results(settings: Settings) -> list[dict[str, Any]]:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             metrics = data.get("metrics") or {}
+            fees = data.get("fees") or {}
             out.append(
                 {
                     "backtest_id": data.get("backtest_id", path.stem),
                     "mode": data.get("mode"),
                     "backend": data.get("backend"),
                     "strategy_id": data.get("strategy_id"),
+                    "strategy_version": data.get("strategy_version"),
+                    "strategy_name": data.get("strategy_name"),
+                    "strategy_category": data.get("strategy_category"),
+                    "execution_price_mode": data.get("execution_price_mode"),
                     "start_date": data.get("start_date"),
                     "end_date": data.get("end_date"),
+                    "trading_days": metrics.get("trading_days"),
                     "total_return_pct": metrics.get("total_return_pct"),
+                    "annualized_return_pct": metrics.get("annualized_return_pct"),
                     "max_drawdown_pct": metrics.get("max_drawdown_pct"),
                     "sharpe_ratio": metrics.get("sharpe_ratio"),
+                    "sortino_ratio": metrics.get("sortino_ratio"),
+                    "calmar_ratio": metrics.get("calmar_ratio"),
+                    "max_underwater_days": metrics.get("max_underwater_days"),
                     "bilateral_annualized_turnover_pct": metrics.get("bilateral_annualized_turnover_pct"),
+                    "filled_orders_count": metrics.get("filled_orders_count"),
+                    "rejected_orders_count": metrics.get("rejected_orders_count"),
+                    "slippage_bps": fees.get("slippage_bps"),
                     "has_delisted_stocks": data.get("has_delisted_stocks"),
                     "benchmarks": [
                         {
                             "board_code": b.get("board_code"),
                             "name": b.get("name"),
                             "total_return_pct": b.get("total_return_pct"),
+                            "annualized_return_pct": b.get("annualized_return_pct"),
                             "excess_return_pct": b.get("excess_return_pct"),
+                            "excess_annualized_return_pct": b.get("excess_annualized_return_pct"),
                             "information_ratio": b.get("information_ratio"),
                             "excess_max_drawdown_pct": b.get("excess_max_drawdown_pct"),
+                            "is_price_index": b.get("is_price_index"),
                             "missing_reason": b.get("missing_reason"),
                         }
                         for b in (data.get("benchmarks") or [])

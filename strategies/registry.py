@@ -11,7 +11,7 @@ import sys
 from typing import Any, Callable
 
 from core.config import SOURCE_ROOT, Settings
-from core.models import REBALANCE_MODES, normalize_param_labels
+from core.models import REBALANCE_MODES, normalize_param_labels, normalize_strategy_category
 from data.fields import DATASETS
 
 DRAFT_WINDOWS = ("post_close", "none")
@@ -96,6 +96,7 @@ class StrategySpec:
     source_sha256: str | None = None
     rebalance_mode: str | None = None
     param_labels: dict[str, tuple[str, str]] = field(default_factory=dict)
+    category: str | None = None
 
 
 def validate_strategy(
@@ -204,6 +205,11 @@ def validate_strategy(
     except ValueError as exc:
         raise StrategyRegistryError(f"策略 {sid} 的 META.param_labels 无效: {exc}") from exc
 
+    try:
+        category = normalize_strategy_category(meta.get("category"))
+    except ValueError as exc:
+        raise StrategyRegistryError(f"策略 {sid} 的 META.category 无效: {exc}") from exc
+
     return StrategySpec(
         id=sid,
         name=meta["name"].strip(),
@@ -224,6 +230,7 @@ def validate_strategy(
         source_sha256=source_sha256,
         rebalance_mode=rebalance_mode,
         param_labels=param_labels,
+        category=category,
     )
 
 

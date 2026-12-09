@@ -31,6 +31,7 @@ META = {
     "name": "主线概念一进二（09:26竞价确认）",
     "version": "1.0.0",
     "visibility": "public",
+    "category": "短线事件",
     "schedule": {
         "draft": "post_close",
         "confirm": "post_auction_0926",

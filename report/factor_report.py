@@ -36,6 +36,7 @@ from report.sanitize import (
     sanitize_data,
     sanitize_text,
 )
+from report.site_nav import SITE_NAV_CSS, render_site_nav
 
 DEFAULT_FACTOR_INDEX_FILENAME = "index.html"
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
@@ -2992,7 +2993,7 @@ _SCRIPT = """
 """.strip()
 
 
-def render_factor_report_html(view: FactorReportView) -> str:
+def render_factor_report_html(view: FactorReportView, *, include_site_nav: bool = True) -> str:
     """将统一只读视图渲染为离线单文件脱敏 HTML 单因子研究复盘报告（零外部依赖）。"""
     hero_cls = VERDICT_META.get(view.verdict, ("", "v-watch", "b-watch"))[1]
     title = f"单因子研究复盘报告 · {view.factor_id}（{view.factor_name}）"
@@ -3304,6 +3305,21 @@ def render_factor_report_html(view: FactorReportView) -> str:
     )
     preproc_lbl = "去极值 + 申万行业与市值中性化 + 标准化" if view.preprocessed else "未做中性化（原始因子）"
 
+    site_nav_html = (
+        render_site_nav(
+            "../../../",
+            active="backtest",
+            breadcrumbs=(
+                ("历史回测中心", "../../backtests/index.html"),
+                ("多因子策略", "../../backtests/index.html#cat-multifactor"),
+                ("单因子体检总索引", "index.html"),
+                (view.factor_id, None),
+            ),
+        )
+        + "\n"
+        if include_site_nav
+        else ""
+    )
     return (
         "<!doctype html>\n"
         '<html lang="zh-CN">\n'
@@ -3312,10 +3328,11 @@ def render_factor_report_html(view: FactorReportView) -> str:
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
         '<meta name="color-scheme" content="light">\n'
         f"<title>{_esc(title)}</title>\n"
-        f"<style>\n{_CSS}\n</style>\n"
+        f"<style>\n{_CSS}\n{SITE_NAV_CSS}\n</style>\n"
         "</head>\n"
         "<body>\n"
         '<main class="wrap">\n'
+        f"{site_nav_html}"
         '<nav class="top-nav" aria-label="返回总索引"><a href="index.html">← 返回因子总索引</a></nav>\n'
         f'<header class="hero {hero_cls}">\n'
         '  <div class="brand">单因子研究复盘报告 '
@@ -3920,7 +3937,7 @@ def _fmt_short_dt(raw: str) -> str:
         return raw[:16]
 
 
-def render_factor_index_html(view: FactorIndexView) -> str:
+def render_factor_index_html(view: FactorIndexView, *, include_site_nav: bool = True) -> str:
     """将单因子研究总索引只读视图渲染为离线单文件脱敏 HTML（零外链，内联筛选与表头排序）。"""
     vc = view.verdict_counts
     src_breakdown = f"私有 {view.private_count} · 公开 {view.public_count}"
@@ -4124,6 +4141,27 @@ def render_factor_index_html(view: FactorIndexView) -> str:
     )
     glossary_html = _render_glossary_details()
 
+    site_nav_html = (
+        render_site_nav(
+            "../../../",
+            active="backtest",
+            breadcrumbs=(
+                ("历史回测中心", "../../backtests/index.html"),
+                ("多因子策略", "../../backtests/index.html#cat-multifactor"),
+                ("单因子体检总索引", None),
+            ),
+            extra_links=(
+                ("← 返回多因子策略分页", "../../backtests/index.html#cat-multifactor"),
+                ("切换多因子研究总索引 →", "../multifactor_reports/index.html"),
+            ),
+        )
+        + "\n"
+        if include_site_nav
+        else '<nav class="top-nav" aria-label="研究总索引双向导航">'
+        '<span class="small muted">单因子研究总索引（data/research/reports/index.html）</span>'
+        '<a href="../multifactor_reports/index.html">切换多因子研究总索引 →</a>'
+        "</nav>\n"
+    )
     return (
         "<!doctype html>\n"
         '<html lang="zh-CN">\n'
@@ -4132,14 +4170,11 @@ def render_factor_index_html(view: FactorIndexView) -> str:
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
         '<meta name="color-scheme" content="light">\n'
         "<title>单因子研究总索引 · 离线脱敏版</title>\n"
-        f"<style>\n{_CSS}\n</style>\n"
+        f"<style>\n{_CSS}\n{SITE_NAV_CSS}\n</style>\n"
         "</head>\n"
         "<body>\n"
         '<main class="wrap">\n'
-        '<nav class="top-nav" aria-label="研究总索引双向导航">'
-        '<span class="small muted">单因子研究总索引（data/research/reports/index.html）</span>'
-        '<a href="../multifactor_reports/index.html">切换多因子研究总索引 →</a>'
-        "</nav>\n"
+        f"{site_nav_html}"
         '<header class="hero v-watch">\n'
         '  <div class="brand">单因子研究报告体系 '
         '<span class="pill pill-verdict">总索引 · 自动同步</span> '
@@ -4258,7 +4293,8 @@ def export_factor_index(
         ctx=ctx,
         now=now,
     )
-    html_text = render_factor_index_html(view)
+    is_default_idx_dir = dest.parent.resolve() == default_rep_dir.resolve()
+    html_text = render_factor_index_html(view, include_site_nav=is_default_idx_dir)
     html_leaks = find_leaks(html_text, ctx)
     if html_leaks:
         raise ReportError("因子总索引脱敏自检未通过，已中止导出: " + "；".join(html_leaks))
@@ -4352,7 +4388,8 @@ def export_factor_report(
             or _FACTOR_INDEX_DATA_PROVIDER is not None
         )
     )
-    html_text = render_factor_report_html(view)
+    is_default_rep_dir = dest.parent.resolve() == _default_factor_reports_dir(settings).resolve()
+    html_text = render_factor_report_html(view, include_site_nav=is_default_rep_dir)
     chat_summary = render_factor_chat_summary(
         view,
         report_filename=dest.name,

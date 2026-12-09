@@ -27,12 +27,14 @@ from backtest import (
     archive_minute_bars_to_gdrive,
     audit_history_quality,
     backfill_aux_datasets,
+    backtests_dir,
     build_rust_kernel,
     cancel_backtest_job,
     get_backtest_job,
     is_rust_available,
     list_backtest_jobs,
     list_backtest_results,
+    load_backtest_result,
     run_fast_strategy_backtest,
     run_panel_backtest,
     run_strategy_backtest,
@@ -84,6 +86,11 @@ from ledger import (
 )
 from news import collect_news, get_news_brief
 from report import (
+    DEFAULT_BACKTEST_HUB_FILENAME,
+    DEFAULT_DASHBOARD_FILENAME,
+    DEFAULT_PORTAL_FILENAME,
+    ExportedBacktestHub,
+    ExportedBacktestReport,
     ExportedDashboard,
     ExportedFactorIndex,
     ExportedFactorReport,
@@ -91,9 +98,15 @@ from report import (
     ExportedMultiFactorReport,
     ExportedPublicSite,
     ExportedReport,
+    ExportedRootPortal,
     PublicSiteCommitResult,
     build_report_bundle,
     commit_public_site,
+    default_backtest_reports_dir,
+    default_backtests_dir,
+    export_all_account_reports,
+    export_backtest_hub,
+    export_backtest_report,
     export_dashboard,
     export_factor_index,
     export_factor_report,
@@ -101,7 +114,10 @@ from report import (
     export_multifactor_report,
     export_public_site,
     export_report,
+    export_root_portal,
+    register_backtest_hub_provider,
     render_chat_summary,
+    scan_backtest_report_files,
     scan_factor_report_files,
     scan_multifactor_report_files,
 )
@@ -116,6 +132,7 @@ from research import (
     assert_isolated_research_path,
     cancel_factor_study_job,
     cancel_multifactor_study_job,
+    collect_factor_index_inputs,
     compare_forward_accounts,
     get_factor_study_job,
     get_multifactor_study_job,
@@ -182,6 +199,12 @@ _DEFAULT_CONFIG_TOML = """# 个人量化工作区配置文件（位于源码目�
 # title = "量化策略公开战绩与前向跟踪"
 # include_private_ids = []
 # base_url = ""
+#
+# [strategy_categories]
+# 引擎原生内置 "multifactor"（多因子策略）与 "other"（其他/未分类）；
+# 本地策略 META.category 可填任意自定义分类键，在此可选配置中文展示名：
+# timing_rotation = "择时与趋势进攻"
+# event_short = "短线事件与形态"
 
 [account]
 initial_cash_cents = 100_000_000   # 默认初始资金 100 万元（整数分）
@@ -199,6 +222,85 @@ TUSHARE_TOKEN=
 
 class EntryError(Exception):
     """入口参数解析或业务流程编排错误。"""
+
+
+def _collect_strategy_meta_map(
+    settings: Settings,
+    *,
+    strategy_registry: StrategyRegistry | None = None,
+) -> dict[str, dict[str, Any]]:
+    """只读聚合当前工作区全部公开+私人策略的精简元信息（含开放式 category）。"""
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        reg = strategy_registry if strategy_registry is not None else discover_strategies(settings)
+        for spec in reg.list_strategies():
+            out[spec.id] = {
+                "id": spec.id,
+                "name": spec.name,
+                "version": spec.version,
+                "visibility": spec.visibility,
+                "category": spec.category,
+                "description": spec.description,
+            }
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _collect_backtest_hub_inputs(settings: Settings) -> dict[str, Any]:
+    """只读收集主入口一「历史回测中心」所需的跨模块聚合数据，严守 report/ 单向依赖红线。"""
+    try:
+        backtests = list_backtest_results(settings)
+    except Exception:  # noqa: BLE001
+        backtests = []
+    try:
+        mf_studies = list_multifactor_studies(settings, limit=None)
+    except Exception:  # noqa: BLE001
+        mf_studies = []
+    strategy_meta = _collect_strategy_meta_map(settings)
+
+    factor_index_stats: dict[str, Any] = {}
+    try:
+        reg_factors, studies = collect_factor_index_inputs(settings)
+        tested_ids = {str(st.get("factor_id") or "") for st in studies if st.get("factor_id")}
+        rep_map = scan_factor_report_files(research_reports_dir(settings))
+        factor_index_stats = {
+            "total_factors": len(reg_factors),
+            "tested_count": len(tested_ids),
+            "with_report_count": len(rep_map),
+        }
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "backtests": backtests,
+        "multifactor_studies": mf_studies,
+        "strategy_meta": strategy_meta,
+        "factor_index_stats": factor_index_stats,
+    }
+
+
+register_backtest_hub_provider(_collect_backtest_hub_inputs)
+
+
+def _refresh_paper_portal(settings: Settings, *, now: datetime | None = None) -> ExportedDashboard:
+    """增量刷新模拟盘中心（全策略单策略累计报告 + 总览看板）、确保回测中心就绪并刷新根入口。"""
+    dash = export_dashboard(settings, now=now, sync_account_reports=True)
+    hub_file = default_backtests_dir(settings) / DEFAULT_BACKTEST_HUB_FILENAME
+    if not hub_file.is_file():
+        export_backtest_hub(settings, now=now)
+    export_root_portal(settings, now=now)
+    return dash
+
+
+def _refresh_backtest_portal(settings: Settings, *, now: datetime | None = None) -> ExportedBacktestHub:
+    """增量刷新主入口一「历史回测中心」与根入口（若模拟盘看板已存在则顺带同步其历史回测链接，绝不污染空白 reports/）。"""
+    hub = export_backtest_hub(settings, now=now)
+    dash_file = settings.path("reports") / DEFAULT_DASHBOARD_FILENAME
+    if dash_file.is_file():
+        export_dashboard(settings, now=now, sync_account_reports=True)
+    export_root_portal(settings, now=now)
+    return hub
 
 
 def init_workspace(target: str | Path | None = None) -> dict[str, Any]:
@@ -571,7 +673,7 @@ def execute_account_mark(
         now=now_dt,
     )
     updated_state = load_account(settings, strategy_id, version)
-    export_dashboard(settings, now=now_dt)
+    _refresh_paper_portal(settings, now=now_dt)
     return {
         "account_id": snap.account_id,
         "strategy_id": strategy_id,
@@ -898,7 +1000,7 @@ def execute_apply_confirm_sim(
         now=now,
     )
     if not payload.get("skipped"):
-        export_dashboard(settings, now=now)
+        _refresh_paper_portal(settings, now=now)
     return payload
 
 
@@ -1184,7 +1286,7 @@ def execute_draft(
         exported = export_report(settings, archived.run_id, now=now_dt)
         out["report"] = _format_report_info(exported)
     if export_html or (account_mark_info is not None and not account_mark_info.get("skipped")):
-        export_dashboard(settings, now=now_dt)
+        _refresh_paper_portal(settings, now=now_dt)
     return out
 
 
@@ -1356,7 +1458,7 @@ def execute_confirm(
         )
         out["report"] = _format_report_info(exported)
     if export_html or auto_sim:
-        export_dashboard(settings, now=now_dt)
+        _refresh_paper_portal(settings, now=now_dt)
     return out
 
 
@@ -1386,7 +1488,7 @@ def execute_review(
         fetcher=fetcher,
         now=now_dt,
     )
-    export_dashboard(settings, now=now_dt)
+    _refresh_paper_portal(settings, now=now_dt)
     return report.to_dict()
 
 
@@ -1401,7 +1503,7 @@ def execute_export_report(
     include_account_amounts: bool = False,
     now: datetime | None = None,
 ) -> ExportedReport:
-    """导出离线单文件 HTML 研报与对话摘要，并自动刷新本机总览看板。"""
+    """导出离线单文件 HTML 研报与对话摘要，并自动刷新模拟盘中心与全站根入口。"""
     exported = export_report(
         settings,
         run_id,
@@ -1412,7 +1514,7 @@ def execute_export_report(
         include_account_amounts=include_account_amounts,
         now=now,
     )
-    export_dashboard(settings, now=now)
+    _refresh_paper_portal(settings, now=now)
     return exported
 
 
@@ -1423,13 +1525,18 @@ def execute_export_dashboard(
     title: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """生成或刷新本机私人多策略单文件 HTML 总览看板。"""
+    """生成或刷新本机私人多策略单文件 HTML 总览看板（默认路径同步刷新单策略累计模拟报告与全站根入口）。"""
     exported: ExportedDashboard = export_dashboard(
         settings,
         output_path=output_path,
         title=title,
         now=now,
     )
+    if output_path is None:
+        hub_file = default_backtests_dir(settings) / DEFAULT_BACKTEST_HUB_FILENAME
+        if not hub_file.is_file():
+            export_backtest_hub(settings, now=now)
+        export_root_portal(settings, now=now)
     return exported.to_dict()
 
 
@@ -1484,6 +1591,7 @@ def list_strategy_summaries(
             "name": spec.name,
             "version": spec.version,
             "visibility": spec.visibility,
+            "category": spec.category,
             "schedule": {"draft": spec.draft_window, "confirm": spec.confirm_window},
             "factors": list(spec.factors),
             "datasets": list(spec.datasets),
@@ -1695,7 +1803,7 @@ def execute_fetch_data(
 
 def _format_backtest_summary(res: Any) -> dict[str, Any]:
     payload = res.to_dict()
-    return {
+    out: dict[str, Any] = {
         "backtest_id": payload["backtest_id"],
         "mode": payload["mode"],
         "backend": payload["backend"],
@@ -1718,6 +1826,105 @@ def _format_backtest_summary(res: Any) -> dict[str, Any]:
         "disclaimers": payload["disclaimers"],
         "timing_sec": payload["timing_sec"],
     }
+    if payload.get("strategy_name") is not None:
+        out["strategy_name"] = payload["strategy_name"]
+    if payload.get("strategy_category") is not None:
+        out["strategy_category"] = payload["strategy_category"]
+    return out
+
+
+def _load_backtest_payload_raw(settings: Settings, backtest_id: str) -> dict[str, Any]:
+    """只读加载历史回测归档字典（兼容缺字段存量 bt_*.json，严守路径安全）。"""
+    bid = str(backtest_id or "").strip()
+    if not bid or "/" in bid or "\\" in bid or ".." in bid:
+        raise EntryError(f"非法 backtest_id: {backtest_id!r}")
+    try:
+        return load_backtest_result(settings, bid).to_dict()
+    except FileNotFoundError as exc:
+        raise EntryError(str(exc)) from exc
+    except (KeyError, TypeError, ValueError):
+        path = backtests_dir(settings) / f"{bid}.json"
+        if not path.is_file():
+            raise EntryError(f"回测归档不存在: {bid}")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise EntryError(f"回测归档格式无效: {bid}")
+        raw.setdefault("backtest_id", bid)
+        return raw
+
+
+def _match_backtest_2x_stress(
+    backtest_id: str,
+    all_backtests: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """按 (strategy_id, start_date, end_date) 自动匹配同区间 2× 滑点压测对照摘要。"""
+    target = next((b for b in all_backtests if str(b.get("backtest_id") or "") == backtest_id), None)
+    if target is None:
+        return None
+    sid = str(target.get("strategy_id") or "")
+    sd = str(target.get("start_date") or "")
+    ed = str(target.get("end_date") or "")
+    raw_s1 = target.get("slippage_bps")
+    if (
+        not sid
+        or not sd
+        or not ed
+        or isinstance(raw_s1, bool)
+        or not isinstance(raw_s1, (int, float))
+        or float(raw_s1) <= 0.0
+    ):
+        return None
+    s1 = float(raw_s1)
+    matches = [
+        dict(other)
+        for other in all_backtests
+        if str(other.get("backtest_id") or "") != backtest_id
+        and str(other.get("strategy_id") or "") == sid
+        and str(other.get("start_date") or "") == sd
+        and str(other.get("end_date") or "") == ed
+        and not isinstance(other.get("slippage_bps"), bool)
+        and isinstance(other.get("slippage_bps"), (int, float))
+        and float(other["slippage_bps"]) >= s1 * 1.8
+    ]
+    if not matches:
+        return None
+    matches.sort(key=lambda x: str(x.get("generated_at") or ""), reverse=True)
+    return matches[0]
+
+
+def _auto_export_saved_backtest(
+    settings: Settings,
+    res: Any,
+    *,
+    strategy_registry: StrategyRegistry | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """在回测 save=True 落盘 JSON 后自动导出离线脱敏复盘报告并刷新历史回测中心与根入口。"""
+    payload = res.to_dict()
+    bid = str(payload["backtest_id"])
+    sid = str(payload["strategy_id"])
+    meta_map = _collect_strategy_meta_map(settings, strategy_registry=strategy_registry)
+    all_bts = list_backtest_results(settings)
+    stress_2x = _match_backtest_2x_stress(bid, all_bts)
+    exported: ExportedBacktestReport = export_backtest_report(
+        settings,
+        payload,
+        strategy_meta=meta_map.get(sid),
+        stress_2x_summary=stress_2x,
+        overwrite=True,
+        now=now,
+    )
+    _refresh_backtest_portal(settings, now=now)
+    return {
+        "backtest_id": exported.backtest_id,
+        "category_code": exported.category_code,
+        "html_filename": exported.html_filename,
+        "html_path": str(exported.html_path),
+        "report_rel_path": f"data/backtests/reports/{exported.html_filename}",
+        "hub_rel_path": f"data/backtests/{DEFAULT_BACKTEST_HUB_FILENAME}",
+        "portal_rel_path": DEFAULT_PORTAL_FILENAME,
+        "chat_summary": exported.chat_summary,
+    }
 
 
 def execute_backtest_strategy(
@@ -1737,7 +1944,7 @@ def execute_backtest_strategy(
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """执行精确策略复用模式的历史回测（严格 PIT，不污染前向模拟账本）。"""
+    """执行精确策略复用模式的历史回测（严格 PIT，不污染前向模拟账本；save=True 自动导出离线报告并刷新回测中心）。"""
     res = run_strategy_backtest(
         settings,
         strategy_id,
@@ -1754,7 +1961,14 @@ def execute_backtest_strategy(
         progress_callback=progress_callback,
         cancel_check=cancel_check,
     )
-    return _format_backtest_summary(res)
+    out = _format_backtest_summary(res)
+    if save:
+        out["report"] = _auto_export_saved_backtest(
+            settings,
+            res,
+            strategy_registry=strategy_registry,
+        )
+    return out
 
 
 def execute_backtest_panel(
@@ -1775,7 +1989,7 @@ def execute_backtest_panel(
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """执行 Polars 向量化面板 + Rust/Python 整数分高速历史回测（支持按 strategy_id 自动路由）。"""
+    """执行 Polars 向量化面板 + Rust/Python 整数分高速历史回测（save=True 自动导出离线报告并刷新回测中心）。"""
     if build_rust and not is_rust_available():
         build_rust_kernel(release=True)
     res = run_fast_strategy_backtest(
@@ -1794,7 +2008,14 @@ def execute_backtest_panel(
         progress_callback=progress_callback,
         cancel_check=cancel_check,
     )
-    return _format_backtest_summary(res)
+    out = _format_backtest_summary(res)
+    if save:
+        out["report"] = _auto_export_saved_backtest(
+            settings,
+            res,
+            strategy_registry=strategy_registry,
+        )
+    return out
 
 
 def execute_backtest_backfill(
@@ -1961,6 +2182,257 @@ def execute_backtest_list(
     return out
 
 
+def _backfill_backtest_reports(
+    settings: Settings,
+    *,
+    overwrite: bool = False,
+    now: datetime | None = None,
+    skip_backtest_ids: Iterable[str] = (),
+    strategy_registry: StrategyRegistry | None = None,
+) -> list[str]:
+    """为 <private>/data/backtests/bt_*.json 批量零重算补导离线脱敏 HTML 报告（overwrite=True 原位重导）。"""
+    rep_dir = default_backtest_reports_dir(settings)
+    existing_map = scan_backtest_report_files(rep_dir)
+    all_bts = list_backtest_results(settings)
+    meta_map = _collect_strategy_meta_map(settings, strategy_registry=strategy_registry)
+    skip_set = {str(x).strip() for x in skip_backtest_ids if str(x).strip()}
+    backfilled: list[str] = []
+
+    for item in all_bts:
+        bid = str(item.get("backtest_id") or "").strip()
+        if not bid or bid in skip_set:
+            continue
+        matched_existing = existing_map.get(bid)
+        if matched_existing is not None and not overwrite:
+            continue
+        try:
+            payload = _load_backtest_payload_raw(settings, bid)
+        except EntryError:
+            continue
+        sid = str(payload.get("strategy_id") or item.get("strategy_id") or "").strip()
+        stress_2x = _match_backtest_2x_stress(bid, all_bts)
+        dest = (rep_dir / matched_existing) if (overwrite and matched_existing is not None) else None
+        exported = export_backtest_report(
+            settings,
+            payload,
+            strategy_meta=meta_map.get(sid),
+            stress_2x_summary=stress_2x,
+            output_path=dest,
+            overwrite=overwrite,
+            now=now,
+        )
+        existing_map[bid] = exported.html_filename
+        backfilled.append(bid)
+    return backfilled
+
+
+def execute_backtest_report(
+    settings: Settings,
+    *,
+    backtest_id: str | None = None,
+    strategy_id: str | None = None,
+    output_path: str | Path | None = None,
+    overwrite: bool = False,
+    backfill_missing: bool = False,
+    rebuild_hub: bool = True,
+    strategy_registry: StrategyRegistry | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """只读加载历史回测 bt_*.json 导出离线脱敏 HTML 报告并刷新历史回测中心；无目标 ID 时一键刷新中心并支持零重算批量补导。"""
+    bid = backtest_id.strip() if isinstance(backtest_id, str) and backtest_id.strip() else None
+    sid = strategy_id.strip() if isinstance(strategy_id, str) and strategy_id.strip() else None
+    if bid is not None and sid is not None:
+        raise EntryError("backtest_id 与 strategy_id 不能同时指定，请二选一")
+
+    now_dt = _ensure_shanghai_now(now)
+
+    if bid is None and sid is None:
+        backfilled_ids: list[str] = []
+        if backfill_missing:
+            backfilled_ids = _backfill_backtest_reports(
+                settings,
+                overwrite=overwrite,
+                now=now_dt,
+                strategy_registry=strategy_registry,
+            )
+        if output_path is not None:
+            hub: ExportedBacktestHub = export_backtest_hub(
+                settings,
+                output_path=output_path,
+                now=now_dt,
+            )
+            portal_rel: str | None = None
+        else:
+            hub = _refresh_backtest_portal(settings, now=now_dt)
+            portal_rel = DEFAULT_PORTAL_FILENAME
+
+        lines = [
+            f"【历史回测中心已刷新】汇总 {hub.total_records} 条完整策略回测与多因子研究方案"
+            f"（策略回测 {hub.backtest_records_count} / 多因子方案 {hub.multifactor_records_count}），"
+            f"已关联脱敏复盘报告 {hub.with_report_count} 份。",
+        ]
+        if backfilled_ids:
+            act_lbl = "已原位重导/补导策略回测报告" if overwrite else "已零重算补导策略回测报告"
+            lines.append(f"- {act_lbl}：{len(backfilled_ids)} 份")
+        lines.append(f"- 历史回测中心：data/backtests/{hub.html_filename}")
+        if portal_rel:
+            lines.append(f"- 全站根入口：{portal_rel}")
+        return {
+            "mode": "hub_only",
+            "hub_html_filename": hub.html_filename,
+            "hub_html_path": str(hub.html_path),
+            "hub_rel_path": f"data/backtests/{hub.html_filename}",
+            "portal_rel_path": portal_rel,
+            "total_records": hub.total_records,
+            "backtest_records_count": hub.backtest_records_count,
+            "multifactor_records_count": hub.multifactor_records_count,
+            "with_report_count": hub.with_report_count,
+            "categories": list(hub.categories),
+            "backfilled_count": len(backfilled_ids),
+            "backfilled_backtest_ids": backfilled_ids,
+            "chat_summary": "\n".join(lines),
+        }
+
+    all_bts = list_backtest_results(settings)
+    target_bid = bid
+    if target_bid is None:
+        assert sid is not None
+        matched = [b for b in all_bts if str(b.get("strategy_id") or "") == sid]
+        if not matched:
+            raise EntryError(f"未找到策略 {sid!r} 的已落盘历史回测归档，请先运行 backtest --save")
+        matched.sort(key=lambda b: (str(b.get("generated_at") or ""), str(b.get("backtest_id") or "")), reverse=True)
+        target_bid = str(matched[0]["backtest_id"])
+
+    payload = _load_backtest_payload_raw(settings, target_bid)
+    eff_sid = str(payload.get("strategy_id") or sid or "").strip()
+    meta_map = _collect_strategy_meta_map(settings, strategy_registry=strategy_registry)
+    stress_2x = _match_backtest_2x_stress(target_bid, all_bts)
+    exported = export_backtest_report(
+        settings,
+        payload,
+        strategy_meta=meta_map.get(eff_sid),
+        stress_2x_summary=stress_2x,
+        output_path=output_path,
+        overwrite=overwrite,
+        now=now_dt,
+    )
+
+    backfilled_ids = []
+    if backfill_missing:
+        backfilled_ids = _backfill_backtest_reports(
+            settings,
+            overwrite=overwrite,
+            now=now_dt,
+            skip_backtest_ids=(target_bid,),
+            strategy_registry=strategy_registry,
+        )
+
+    hub_rel: str | None = None
+    portal_rel = None
+    is_default_rep_dir = exported.html_path.parent.resolve() == default_backtest_reports_dir(settings).resolve()
+    if rebuild_hub and is_default_rep_dir:
+        hub_after = _refresh_backtest_portal(settings, now=now_dt)
+        hub_rel = f"data/backtests/{hub_after.html_filename}"
+        portal_rel = DEFAULT_PORTAL_FILENAME
+
+    out: dict[str, Any] = {
+        "backtest_id": exported.backtest_id,
+        "strategy_id": exported.strategy_id,
+        "category_code": exported.category_code,
+        "html_filename": exported.html_filename,
+        "html_path": str(exported.html_path),
+        "report_rel_path": f"data/backtests/reports/{exported.html_filename}",
+        "hub_rel_path": hub_rel,
+        "portal_rel_path": portal_rel,
+        "chat_summary": exported.chat_summary,
+    }
+    if backfill_missing:
+        out["backfilled_count"] = len(backfilled_ids)
+        out["backfilled_backtest_ids"] = backfilled_ids
+    return out
+
+
+def execute_refresh_portal(
+    settings: Settings,
+    *,
+    backfill_backtests: bool = True,
+    overwrite_backtests: bool = False,
+    refresh_research_indexes: bool = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """零重算一键重建全站双主入口报告体系（补导 bt_*.json、刷新研究子索引、全部单策略累计模拟报告、两大主入口与根门户）。"""
+    now_dt = _ensure_shanghai_now(now)
+
+    # 1) 先刷新一次现役单策略累计模拟报告，使后续补导的策略回测报告即可自动探测到模拟盘链接
+    account_reports = export_all_account_reports(settings, now=now_dt)
+
+    # 2) 按需零重算补导/重导历史 bt_*.json 离线报告
+    backfilled_bt_ids: list[str] = []
+    if backfill_backtests:
+        backfilled_bt_ids = _backfill_backtest_reports(
+            settings,
+            overwrite=overwrite_backtests,
+            now=now_dt,
+        )
+        if backfilled_bt_ids and account_reports:
+            # 补导完成后回刷一次单策略累计模拟报告，确保双向直达最新历史回测
+            account_reports = export_all_account_reports(settings, now=now_dt)
+
+    # 3) 按需刷新多因子分类下挂的单因子体检与多因子研究子索引（保留既有路径并补齐共享顶栏）
+    factor_idx: ExportedFactorIndex | None = None
+    multifactor_idx: ExportedMultiFactorIndex | None = None
+    if refresh_research_indexes:
+        factor_idx = export_factor_index(settings, now=now_dt)
+        multifactor_idx = export_multifactor_index(settings, now=now_dt)
+
+    # 4) 刷新主入口二（模拟盘中心）、主入口一（历史回测中心）与根入口 <private>/index.html
+    dashboard: ExportedDashboard = export_dashboard(settings, now=now_dt, sync_account_reports=False)
+    backtest_hub: ExportedBacktestHub = export_backtest_hub(settings, now=now_dt)
+    root_portal: ExportedRootPortal = export_root_portal(settings, now=now_dt)
+
+    lines = [
+        f"【全站双主入口统一门户已刷新】根入口 {root_portal.html_filename}",
+        f"- 主入口一 · 历史回测中心：data/backtests/{backtest_hub.html_filename}（共 {backtest_hub.total_records} 条记录：策略回测 {backtest_hub.backtest_records_count} / 多因子方案 {backtest_hub.multifactor_records_count}，已关联报告 {backtest_hub.with_report_count} 份，分类 {', '.join(backtest_hub.categories)}）",
+        f"- 主入口二 · 模拟盘中心：reports/{dashboard.html_filename}（独立模拟账户 {dashboard.accounts_count} 个，已刷新单策略累计模拟报告 {len(account_reports)} 份，持仓 {dashboard.active_positions_count} 笔）",
+    ]
+    if backfilled_bt_ids:
+        act_lbl = "已原位重导/补导历史回测报告" if overwrite_backtests else "已零重算补导历史回测报告"
+        lines.append(f"- {act_lbl}：{len(backfilled_bt_ids)} 份")
+    if factor_idx is not None and multifactor_idx is not None:
+        lines.append(
+            f"- 多因子附属子索引已同步：data/research/reports/{factor_idx.html_filename}（{factor_idx.total_factors} 因子）｜"
+            f"data/research/multifactor_reports/{multifactor_idx.html_filename}（{multifactor_idx.total_schemes} 方案）"
+        )
+
+    return {
+        "generated_at": now_dt.isoformat(),
+        "portal_rel_path": DEFAULT_PORTAL_FILENAME,
+        "portal_html_path": str(root_portal.html_path),
+        "backtest_hub_rel_path": f"data/backtests/{backtest_hub.html_filename}",
+        "backtest_hub_html_path": str(backtest_hub.html_path),
+        "dashboard_rel_path": f"reports/{dashboard.html_filename}",
+        "dashboard_html_path": str(dashboard.html_path),
+        "backtest_total_records": backtest_hub.total_records,
+        "backtest_records_count": backtest_hub.backtest_records_count,
+        "multifactor_records_count": backtest_hub.multifactor_records_count,
+        "backtest_with_report_count": backtest_hub.with_report_count,
+        "categories": list(backtest_hub.categories),
+        "backfilled_backtests_count": len(backfilled_bt_ids),
+        "backfilled_backtest_ids": backfilled_bt_ids,
+        "paper_accounts_count": dashboard.accounts_count,
+        "paper_active_accounts_count": root_portal.paper_active_accounts_count,
+        "account_reports_count": len(account_reports),
+        "account_report_rel_paths": [f"reports/accounts/{a.html_filename}" for a in account_reports],
+        "factor_index_rel_path": f"data/research/reports/{factor_idx.html_filename}" if factor_idx is not None else None,
+        "multifactor_index_rel_path": (
+            f"data/research/multifactor_reports/{multifactor_idx.html_filename}"
+            if multifactor_idx is not None
+            else None
+        ),
+        "chat_summary": "\n".join(lines),
+    }
+
+
 def execute_backtest_job_start(
     settings: Settings,
     *,
@@ -1996,8 +2468,23 @@ def execute_backtest_job_start(
 
 
 def execute_backtest_job_get(settings: Settings, job_id: str) -> dict[str, Any]:
-    """查询单个后台回测任务的实时进度、状态与完成结果摘要。"""
-    return get_backtest_job(settings, job_id)
+    """查询单个后台回测任务的实时进度、状态与完成结果摘要（完成且 save=True 时自动确保回测中心与根入口同步）。"""
+    job = get_backtest_job(settings, job_id)
+    bid = str(job.get("backtest_id") or "").strip()
+    if job.get("status") == "completed" and job.get("save") and bid:
+        hub_file = default_backtests_dir(settings) / DEFAULT_BACKTEST_HUB_FILENAME
+        needs_sync = not hub_file.is_file()
+        if not needs_sync:
+            try:
+                needs_sync = bid not in hub_file.read_text(encoding="utf-8")
+            except OSError:
+                needs_sync = True
+        if needs_sync:
+            try:
+                _refresh_backtest_portal(settings)
+            except Exception:  # noqa: BLE001
+                pass
+    return job
 
 
 def execute_backtest_job_list(
@@ -2410,6 +2897,8 @@ def execute_research_factor_report(
             output_path=resolved_out,
             now=now,
         )
+        if idx.html_path.parent.resolve() == research_reports_dir(settings).resolve():
+            _refresh_backtest_portal(settings, now=now)
         vc = idx.verdict_counts
         summary_lines = [
             f"【单因子研究总索引已刷新】共 {idx.total_factors} 个因子（私有 {idx.private_count} / 公开 {idx.public_count}"
@@ -2510,6 +2999,9 @@ def execute_research_factor_report(
         idx_after = export_factor_index(settings, now=now)
         index_path = idx_after.html_path
         index_filename = idx_after.html_filename
+
+    if index_path is not None and index_path.parent.resolve() == research_reports_dir(settings).resolve():
+        _refresh_backtest_portal(settings, now=now)
 
     out: dict[str, Any] = {
         "report_id": exported.report_id,
@@ -2738,6 +3230,8 @@ def execute_research_multifactor_report(
             output_path=resolved_out,
             now=now,
         )
+        if idx.html_path.parent.resolve() == multifactor_reports_dir(settings).resolve():
+            _refresh_backtest_portal(settings, now=now)
         vc = idx.verdict_counts
         summary_lines = [
             f"【多因子研究总索引已刷新】共 {idx.total_schemes} 份多因子研究方案，已关联报告 {idx.with_report_count} 份，"
@@ -2805,6 +3299,9 @@ def execute_research_multifactor_report(
         idx_after = export_multifactor_index(settings, now=now)
         index_path = idx_after.html_path
         index_filename = idx_after.html_filename
+
+    if index_path is not None and index_path.parent.resolve() == multifactor_reports_dir(settings).resolve():
+        _refresh_backtest_portal(settings, now=now)
 
     out: dict[str, Any] = {
         "study_id": exported.study_id,

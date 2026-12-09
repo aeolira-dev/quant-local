@@ -229,6 +229,36 @@ class Settings:
         """返回当前工作区 [account] 默认资金与费率配置。"""
         return parse_account_defaults(self.config)
 
+    def strategy_category_labels(self) -> dict[str, tuple[str, str]]:
+        """解析可选本地 config.toml 中的 [strategy_categories] 展示名映射（key -> (中文名, 描述)）。"""
+        return parse_strategy_categories(self.config)
+
+
+def parse_strategy_categories(config: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """解析可选 [strategy_categories] 配置节（支持字符串值或 {label, description} 表），非法项优雅忽略或报错。"""
+    raw = config.get("strategy_categories")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError("[strategy_categories] 配置节必须为表对象")
+    out: dict[str, tuple[str, str]] = {}
+    for k, v in raw.items():
+        key = str(k).strip()
+        if not key:
+            continue
+        if isinstance(v, str):
+            lbl = v.strip()
+            if lbl:
+                out[key] = (lbl, "")
+        elif isinstance(v, dict):
+            lbl = str(v.get("label") or v.get("name") or "").strip()
+            desc = str(v.get("description") or "").strip()
+            if lbl:
+                out[key] = (lbl, desc)
+        else:
+            raise ConfigError(f"[strategy_categories].{key} 必须为字符串或包含 label 的表对象")
+    return out
+
 
 def load_settings(root: str | Path | None = None, *, allow_ephemeral: bool = False) -> Settings:
     """加载私人工作区的 config.toml 与 .env（进程环境变量优先）。

@@ -32,6 +32,7 @@ from entry.workspace import (
     execute_backtest_job_list,
     execute_backtest_list,
     execute_backtest_panel,
+    execute_backtest_report,
     execute_backtest_strategy,
     execute_channels_doctor,
     execute_check_exit,
@@ -47,6 +48,7 @@ from entry.workspace import (
     execute_news_brief,
     execute_news_collect,
     execute_notify,
+    execute_refresh_portal,
     execute_research_arena_forward,
     execute_research_experiments,
     execute_research_factor_report,
@@ -604,6 +606,21 @@ def _cmd_report_dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_report_portal(args: argparse.Namespace) -> int:
+    settings = _load_ctx_settings(args)
+    res = execute_refresh_portal(
+        settings,
+        backfill_backtests=not args.no_backfill_backtests,
+        overwrite_backtests=bool(args.overwrite_backtests),
+        refresh_research_indexes=not args.no_research_indexes,
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    print(res["chat_summary"])
+    return 0
+
+
 def _cmd_schedule_generate(args: argparse.Namespace) -> int:
     settings = _load_ctx_settings(args)
     raw_strat = args.strategy
@@ -712,6 +729,9 @@ def _print_backtest_summary(res: dict[str, Any]) -> None:
             )
     for warn in res.get("coverage_warnings") or []:
         print(f"- 警告：{warn}")
+    rep = res.get("report")
+    if isinstance(rep, dict) and rep.get("report_rel_path"):
+        print(f"- 离线脱敏回测报告：{rep['report_rel_path']}｜历史回测中心：{rep.get('hub_rel_path') or 'data/backtests/index.html'}")
 
 
 _PROGRESS_PHASE_LABELS: dict[str, str] = {
@@ -964,6 +984,24 @@ def _cmd_backtest_list(args: argparse.Namespace) -> int:
             f"- {item['backtest_id']}｜{item['strategy_id']} [{item['mode']}/{item['backend']}]｜"
             f"{item['start_date']} ~ {item['end_date']}"
         )
+    return 0
+
+
+def _cmd_backtest_report(args: argparse.Namespace) -> int:
+    settings = _load_ctx_settings(args)
+    res = execute_backtest_report(
+        settings,
+        backtest_id=args.backtest_id,
+        strategy_id=args.strategy,
+        output_path=args.output,
+        overwrite=bool(args.overwrite),
+        backfill_missing=bool(args.backfill_missing),
+        rebuild_hub=not args.no_rebuild_hub,
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    print(res["chat_summary"])
     return 0
 
 
@@ -1657,6 +1695,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_dashboard.add_argument("--title", default=None, help="自定义看板标题")
     p_dashboard.set_defaults(handler=_cmd_report_dashboard)
 
+    p_portal = p_rep_sub.add_parser("portal", parents=[common_flags], help="零重算一键重建全站双主入口报告体系（根入口、历史回测中心、模拟盘总览、单策略累计模拟报告与研究子索引）")
+    p_portal.add_argument("--no-backfill-backtests", action="store_true", help="不自动补导缺失 HTML 的历史 bt_*.json 报告")
+    p_portal.add_argument("--overwrite-backtests", action="store_true", help="对既有策略历史回测 HTML 报告执行原位重导")
+    p_portal.add_argument("--no-research-indexes", action="store_true", help="跳过刷新单因子与多因子研究总索引")
+    p_portal.set_defaults(handler=_cmd_report_portal)
+
     # schedule generate
     p_sched = sub.add_parser("schedule", help="Windows 定时任务脚本生成")
     p_sched_sub = p_sched.add_subparsers(dest="schedule_cmd", required=True)
@@ -1690,7 +1734,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt_strat.add_argument("--rebalance-every", type=int, default=1, help="调仓间隔交易日数（默认 1）")
     p_bt_strat.add_argument("--no-carry-pending-sells", action="store_true", help="关闭跌停/停牌卖单跨日顺延自动重挂（默认开启）")
     p_bt_strat.add_argument("--restatement-cooldown-days", type=int, default=None, help="财务重述公告后禁止新开仓冷静期自然日数（默认读取策略配置，未配置时为 0）")
-    p_bt_strat.add_argument("--save", action="store_true", help="将结果归档至 <private>/data/backtests/")
+    p_bt_strat.add_argument("--save", action="store_true", help="将结果归档至 <private>/data/backtests/ 并自动导出离线复盘报告")
     p_bt_strat.add_argument("--no-progress", action="store_true", help="关闭输出到 stderr 的实时进度提示")
     p_bt_strat.set_defaults(handler=_cmd_backtest_strategy)
 
@@ -1705,7 +1749,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt_panel.add_argument("--no-carry-pending-sells", action="store_true", help="关闭跌停/停牌卖单跨日顺延自动重挂（默认开启）")
     p_bt_panel.add_argument("--restatement-cooldown-days", type=int, default=None, help="财务重述公告后禁止新开仓冷静期自然日数（默认读取策略配置，未配置时为 0）")
     p_bt_panel.add_argument("--build-rust", action="store_true", help="若尚未编译则自动编译 Rust C-ABI 加速核")
-    p_bt_panel.add_argument("--save", action="store_true", help="将结果归档至 <private>/data/backtests/")
+    p_bt_panel.add_argument("--save", action="store_true", help="将结果归档至 <private>/data/backtests/ 并自动导出离线复盘报告")
     p_bt_panel.add_argument("--no-progress", action="store_true", help="关闭输出到 stderr 的实时进度提示")
     p_bt_panel.set_defaults(handler=_cmd_backtest_panel)
 
@@ -1720,6 +1764,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt_list = p_bt_sub.add_parser("list", parents=[common_flags], help="列举已保存的历史回测归档")
     p_bt_list.add_argument("--limit", type=int, default=20, help="返回最大条数（1-100）")
     p_bt_list.set_defaults(handler=_cmd_backtest_list)
+
+    p_bt_rep = p_bt_sub.add_parser("report", parents=[common_flags], help="零重算导出策略历史回测离线脱敏 HTML 报告并刷新历史回测中心")
+    p_bt_rep.add_argument("--backtest-id", default=None, help="已落盘历史回测 ID（bt_...）")
+    p_bt_rep.add_argument("--strategy", default=None, help="可选按策略 ID 导出最新一份历史回测报告（与 --backtest-id 互斥）")
+    p_bt_rep.add_argument("--output", default=None, help="自定义输出 HTML 路径（默认 <private>/data/backtests/reports/<backtest_id>.html）")
+    p_bt_rep.add_argument("--overwrite", action="store_true", help="允许原位覆盖既有 HTML 报告（联用 --backfill-missing 可按最新模板重导全部存量报告）")
+    p_bt_rep.add_argument("--backfill-missing", action="store_true", help="为全部缺失 HTML 的历史 bt_*.json 零重算批量补导复盘报告")
+    p_bt_rep.add_argument("--no-rebuild-hub", action="store_true", help="导出单份报告时不自动刷新历史回测中心与根入口")
+    p_bt_rep.set_defaults(handler=_cmd_backtest_report)
 
     p_bt_jobs = p_bt_sub.add_parser("jobs", parents=[common_flags], help="查询后台异步回测任务列表或单个任务进度")
     p_bt_jobs.add_argument("--job-id", default=None, help="查询指定后台任务 ID 的详细进度与结果")

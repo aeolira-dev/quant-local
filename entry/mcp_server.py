@@ -34,6 +34,7 @@ from entry.workspace import (
     execute_backtest_job_start,
     execute_backtest_list,
     execute_backtest_panel,
+    execute_backtest_report,
     execute_backtest_strategy,
     execute_channels_doctor,
     execute_check_exit,
@@ -46,6 +47,7 @@ from entry.workspace import (
     execute_news_brief,
     execute_news_collect,
     execute_notify,
+    execute_refresh_portal,
     execute_research_arena_forward,
     execute_research_experiments,
     execute_research_factor_report,
@@ -1021,6 +1023,34 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "quant_backtest_report",
+            "description": "只读加载已落盘策略历史回测 bt_*.json，秒级导出零外链离线脱敏 HTML 复盘报告并自动刷新主入口一「历史回测中心」data/backtests/index.html 与根入口 index.html；不传 backtest_id/strategy_id 时一键刷新历史回测中心，支持 backfill_missing=true 零重算批量补导全部历史 bt_*.json。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "backtest_id": {"type": "string", "description": "已落盘历史回测 ID（bt_...）。"},
+                    "strategy_id": {"type": "string", "description": "可选按策略编号自动选取最新一份已落盘历史回测（与 backtest_id 互斥）。"},
+                    "overwrite": {"type": "boolean", "default": False, "description": "是否允许原位覆盖既有 HTML 报告（与 backfill_missing=true 联用时按最新模板批量重导全部 bt_*.json）。"},
+                    "backfill_missing": {"type": "boolean", "default": False, "description": "是否为历史回测库中缺失 HTML 的全部 bt_*.json 执行零重算批量补导。"},
+                    "rebuild_hub": {"type": "boolean", "default": True, "description": "导出单份报告后是否自动刷新历史回测中心与根入口（默认 true）。"},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "quant_refresh_portal",
+            "description": "零重算一键重建全站双主入口离线报告体系：补导历史 bt_*.json 复盘报告、同步多因子分类下挂的单因子/多因子子索引、刷新全部现役账户的第二层单策略累计模拟盘报告、刷新主入口一（历史回测中心）、主入口二（模拟盘中心）与根目录总入口 index.html。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "backfill_backtests": {"type": "boolean", "default": True, "description": "是否为缺失 HTML 的历史 bt_*.json 自动零重算补导复盘报告（默认 true）。"},
+                    "overwrite_backtests": {"type": "boolean", "default": False, "description": "是否对既有策略回测 HTML 执行原位重导（默认 false）。"},
+                    "refresh_research_indexes": {"type": "boolean", "default": True, "description": "是否同步刷新单因子体检总索引与多因子研究总索引（默认 true）。"},
+                },
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -1070,6 +1100,8 @@ class QuantMCPServer:
             "quant_generate_schedule": self._handle_generate_schedule,
             "quant_run_backtest": self._handle_run_backtest,
             "quant_list_backtests": self._handle_list_backtests,
+            "quant_backtest_report": self._handle_backtest_report,
+            "quant_refresh_portal": self._handle_refresh_portal,
             "quant_collect_news": self._handle_collect_news,
             "quant_news_brief": self._handle_news_brief,
             "quant_channels_doctor": self._handle_channels_doctor,
@@ -1116,11 +1148,21 @@ class QuantMCPServer:
     def _clean_mcp_payload(self, payload: Any, settings: Settings | None) -> Any:
         safe = _json_safe(payload)
         if isinstance(safe, dict):
-            safe.pop("health_file", None)
+            for k in (
+                "health_file",
+                "html_path",
+                "index_html_path",
+                "hub_html_path",
+                "portal_html_path",
+                "backtest_hub_html_path",
+                "dashboard_html_path",
+            ):
+                safe.pop(k, None)
             rep = safe.get("report")
             if isinstance(rep, dict):
                 rep.pop("html_path", None)
                 rep.pop("index_html_path", None)
+                rep.pop("hub_html_path", None)
         return sanitize_data(safe, self._sanitize_ctx(settings))
 
     def _handle_data_doctor(self, args: dict[str, Any]) -> tuple[Any, Settings]:
@@ -1526,6 +1568,87 @@ class QuantMCPServer:
             job = execute_backtest_job_get(settings, job_id)
             return {"job": job}, settings
         return execute_backtest_list(settings, limit=limit, include_jobs=include_jobs), settings
+
+    def _handle_backtest_report(self, args: dict[str, Any]) -> tuple[Any, Settings]:
+        settings = self._resolve_settings()
+        backtest_id = _optional_str(args, "backtest_id")
+        strategy_id = _optional_str(args, "strategy_id")
+        overwrite = _optional_bool(args, "overwrite", False)
+        backfill_missing = _optional_bool(args, "backfill_missing", False)
+        rebuild_hub = _optional_bool(args, "rebuild_hub", True)
+        res = execute_backtest_report(
+            settings,
+            backtest_id=backtest_id,
+            strategy_id=strategy_id,
+            overwrite=overwrite,
+            backfill_missing=backfill_missing,
+            rebuild_hub=rebuild_hub,
+            strategy_registry=self._strategy_registry,
+            now=self._current_now(),
+        )
+        if res.get("mode") == "hub_only":
+            return {
+                "mode": "hub_only",
+                "hub_html_filename": res["hub_html_filename"],
+                "hub_rel_path": res["hub_rel_path"],
+                "portal_rel_path": res.get("portal_rel_path"),
+                "total_records": res["total_records"],
+                "backtest_records_count": res["backtest_records_count"],
+                "multifactor_records_count": res["multifactor_records_count"],
+                "with_report_count": res["with_report_count"],
+                "categories": res["categories"],
+                "backfilled_count": res["backfilled_count"],
+                "backfilled_backtest_ids": res["backfilled_backtest_ids"],
+                "chat_summary": res["chat_summary"],
+            }, settings
+
+        out: dict[str, Any] = {
+            "backtest_id": res["backtest_id"],
+            "strategy_id": res["strategy_id"],
+            "category_code": res["category_code"],
+            "html_filename": res["html_filename"],
+            "report_rel_path": res["report_rel_path"],
+            "hub_rel_path": res.get("hub_rel_path"),
+            "portal_rel_path": res.get("portal_rel_path"),
+            "chat_summary": res["chat_summary"],
+        }
+        if "backfilled_count" in res:
+            out["backfilled_count"] = res["backfilled_count"]
+            out["backfilled_backtest_ids"] = res["backfilled_backtest_ids"]
+        return out, settings
+
+    def _handle_refresh_portal(self, args: dict[str, Any]) -> tuple[Any, Settings]:
+        settings = self._resolve_settings()
+        backfill_backtests = _optional_bool(args, "backfill_backtests", True)
+        overwrite_backtests = _optional_bool(args, "overwrite_backtests", False)
+        refresh_research_indexes = _optional_bool(args, "refresh_research_indexes", True)
+        res = execute_refresh_portal(
+            settings,
+            backfill_backtests=backfill_backtests,
+            overwrite_backtests=overwrite_backtests,
+            refresh_research_indexes=refresh_research_indexes,
+            now=self._current_now(),
+        )
+        return {
+            "generated_at": res["generated_at"],
+            "portal_rel_path": res["portal_rel_path"],
+            "backtest_hub_rel_path": res["backtest_hub_rel_path"],
+            "dashboard_rel_path": res["dashboard_rel_path"],
+            "backtest_total_records": res["backtest_total_records"],
+            "backtest_records_count": res["backtest_records_count"],
+            "multifactor_records_count": res["multifactor_records_count"],
+            "backtest_with_report_count": res["backtest_with_report_count"],
+            "categories": res["categories"],
+            "backfilled_backtests_count": res["backfilled_backtests_count"],
+            "backfilled_backtest_ids": res["backfilled_backtest_ids"],
+            "paper_accounts_count": res["paper_accounts_count"],
+            "paper_active_accounts_count": res["paper_active_accounts_count"],
+            "account_reports_count": res["account_reports_count"],
+            "account_report_rel_paths": res["account_report_rel_paths"],
+            "factor_index_rel_path": res.get("factor_index_rel_path"),
+            "multifactor_index_rel_path": res.get("multifactor_index_rel_path"),
+            "chat_summary": res["chat_summary"],
+        }, settings
 
     def _handle_collect_news(self, args: dict[str, Any]) -> tuple[Any, Settings]:
         settings = self._resolve_settings()

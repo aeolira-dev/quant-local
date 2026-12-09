@@ -23,6 +23,7 @@ META = {
     "name": "20日动量与流动性筛选（公开示例）",
     "version": "1.0.0",
     "visibility": "public",
+    "category": "趋势动量",
     "schedule": {
         "draft": "post_close",
         "confirm": "pre_open_auction",

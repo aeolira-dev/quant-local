@@ -30,6 +30,7 @@ META = {
     "name": "主线概念强势趋势（两段式）",
     "version": "1.0.0",
     "visibility": "public",
+    "category": "趋势动量",
     "schedule": {
         "draft": "post_close",
         "confirm": "pre_close_1450",

@@ -14,6 +14,7 @@ from typing import Any, Iterable
 from core.config import Settings
 from core.market import SHANGHAI
 from core.models import ACTION_TYPES, GAP_CODES, ExitAdvice
+from ledger import account_exists, account_id_for
 from report.builder import (
     ACTION_LABELS,
     EXIT_ACTION_LABELS,
@@ -27,6 +28,7 @@ from report.builder import (
     verify_bundle_consistency,
 )
 from report.sanitize import ReportError, build_sanitize_context, find_leaks
+from report.site_nav import SITE_NAV_CSS, render_site_nav
 from report.summary import render_chat_summary
 
 DATASET_LABELS: dict[str, str] = {
@@ -1387,7 +1389,13 @@ _SCRIPT = """
 """.strip()
 
 
-def render_report_html(bundle: ReportBundle) -> str:
+def render_report_html(
+    bundle: ReportBundle,
+    *,
+    site_nav_root: str | None = None,
+    dashboard_href: str | None = None,
+    account_report_href: str | None = None,
+) -> str:
     """将单一事实源 ReportBundle 渲染为离线单文件 HTML 研报（零外部依赖）。"""
     run = bundle.run
     plan = run.plan
@@ -1400,6 +1408,30 @@ def render_report_html(bundle: ReportBundle) -> str:
         else '<span class="pill-warn">本地含金额视图</span>'
     )
     verdict_items = "".join(f"<li>{_esc(b)}</li>" for b in bundle.verdict_bullets)
+
+    site_nav_html = ""
+    extra_css = ""
+    if site_nav_root is not None:
+        extra_css = "\n" + SITE_NAV_CSS
+        crumbs: list[tuple[str, str | None]] = [
+            ("模拟盘中心", dashboard_href),
+            (f"{plan.strategy_name} v{plan.strategy_version}", account_report_href),
+            (f"{plan.as_of_date} {stage_cn}", None),
+        ]
+        sub_links: list[tuple[str, str]] = []
+        if account_report_href:
+            sub_links.append(("← 返回所属策略累计模拟报告", account_report_href))
+        if dashboard_href:
+            sub_links.append(("← 返回模拟盘总览", dashboard_href))
+        site_nav_html = (
+            render_site_nav(
+                site_nav_root,
+                active="paper",
+                breadcrumbs=crumbs,
+                extra_links=sub_links,
+            )
+            + "\n"
+        )
 
     chapters = (
         ("sec-1", "1", "原名单复盘与前向模拟账本", _render_sec1_review_and_account(bundle.prior_review, bundle.account)),
@@ -1431,10 +1463,11 @@ def render_report_html(bundle: ReportBundle) -> str:
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
         '<meta name="color-scheme" content="light">\n'
         f"<title>{_esc(title)}</title>\n"
-        f"<style>\n{_CSS}\n</style>\n"
+        f"<style>\n{_CSS}{extra_css}\n</style>\n"
         "</head>\n"
         "<body>\n"
         '<main class="wrap">\n'
+        f"{site_nav_html}"
         '<header class="hero">\n'
         f'  <div class="brand">离线脱敏研报 {retro_pill} {privacy_pill}</div>\n'
         f'  <h1>{_esc(plan.strategy_name)} · {_esc(stage_cn)}研报</h1>\n'
@@ -1535,7 +1568,23 @@ def export_report(
         raise ReportError("报告统计一致性校验失败: " + "；".join(inconsistencies))
 
     dest = _allocate_output_path(settings, bundle.run.run_id, output_path=output_path, overwrite=overwrite)
-    html_text = render_report_html(bundle)
+    reports_dir = settings.path("reports").expanduser().resolve()
+    is_default_dir = dest.expanduser().resolve().parent == reports_dir
+    site_nav_root: str | None = "../" if is_default_dir else None
+    dashboard_href: str | None = "dashboard.html" if is_default_dir else None
+    account_report_href: str | None = None
+    if is_default_dir:
+        plan = bundle.run.plan
+        if account_exists(settings, plan.strategy_id, plan.strategy_version):
+            acc_id = account_id_for(plan.strategy_id, plan.strategy_version)
+            account_report_href = f"accounts/{acc_id}.html"
+
+    html_text = render_report_html(
+        bundle,
+        site_nav_root=site_nav_root,
+        dashboard_href=dashboard_href,
+        account_report_href=account_report_href,
+    )
     chat_summary = render_chat_summary(bundle, report_filename=dest.name)
 
     ctx = build_sanitize_context(settings, include_account_amounts=include_account_amounts)

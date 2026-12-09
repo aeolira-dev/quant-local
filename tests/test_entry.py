@@ -355,7 +355,10 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertGreaterEqual(json.loads(buf.getvalue())["count"], 1)
 
-            with patch("strategies.runner.data_fetch", side_effect=fetcher):
+            with (
+                patch("strategies.runner.data_fetch", side_effect=fetcher),
+                patch("strategies.runner.fetch_market_context", return_value=None),
+            ):
                 buf = io.StringIO()
                 with patch("sys.stdout", buf):
                     rc = cli_main([
@@ -531,7 +534,7 @@ class McpProtocolTests(unittest.TestCase):
             self.assertEqual(by_id[2][1]["result"], {})
 
             tools = by_id[3][1]["result"]["tools"]
-            self.assertEqual(len(tools), 29)
+            self.assertEqual(len(tools), 31)
             tool_names = {t["name"] for t in tools}
             self.assertTrue(
                 {
@@ -545,6 +548,8 @@ class McpProtocolTests(unittest.TestCase):
                     "quant_export_public_site",
                     "quant_run_backtest",
                     "quant_list_backtests",
+                    "quant_backtest_report",
+                    "quant_refresh_portal",
                     "quant_collect_news",
                     "quant_news_brief",
                     "quant_channels_doctor",
@@ -877,7 +882,7 @@ class McpProtocolTests(unittest.TestCase):
             self.assertEqual(by_id[1][1]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION)
             self.assertEqual(by_id[2][0], "line")
             self.assertEqual(by_id[2][1]["result"], {})
-            self.assertEqual(len(by_id[3][1]["result"]["tools"]), 29)
+            self.assertEqual(len(by_id[3][1]["result"]["tools"]), 31)
             acc_res = by_id[4][1]["result"]
             self.assertFalse(acc_res["isError"])
             self.assertEqual(json.loads(acc_res["content"][0]["text"])["count"], 0)

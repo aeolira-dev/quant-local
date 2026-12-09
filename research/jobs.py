@@ -686,6 +686,72 @@ def start_multifactor_study_job(
     return out
 
 
+def _refresh_portal_after_research_job(settings: Settings) -> None:
+    """在后台单因子/多因子研究报告导出后，按同向依赖只读同步历史回测中心与根入口（不污染空白 reports/）。"""
+    try:
+        from backtest.metrics import list_backtest_results
+        from report.backtest_report import export_backtest_hub
+        from report.dashboard import DEFAULT_DASHBOARD_FILENAME, export_dashboard
+        from report.factor_report import scan_factor_report_files
+        from report.portal import export_root_portal
+        from research.store import (
+            collect_factor_index_inputs,
+            list_multifactor_studies,
+            research_reports_dir,
+        )
+        from strategies import discover_strategies
+
+        backtests = list_backtest_results(settings)
+        mf_studies = list_multifactor_studies(settings, limit=None)
+        strategy_meta: dict[str, dict[str, Any]] = {}
+        try:
+            reg = discover_strategies(settings)
+            for spec in reg.list_strategies():
+                strategy_meta[spec.id] = {
+                    "id": spec.id,
+                    "name": spec.name,
+                    "version": spec.version,
+                    "visibility": spec.visibility,
+                    "category": spec.category,
+                    "description": spec.description,
+                }
+        except Exception:  # noqa: BLE001
+            pass
+
+        sf_stats: dict[str, Any] = {}
+        try:
+            reg_factors, studies = collect_factor_index_inputs(settings)
+            tested_ids = {str(st.get("factor_id") or "") for st in studies if st.get("factor_id")}
+            rep_map = scan_factor_report_files(research_reports_dir(settings))
+            sf_stats = {
+                "total_factors": len(reg_factors),
+                "tested_count": len(tested_ids),
+                "with_report_count": len(rep_map),
+            }
+        except Exception:  # noqa: BLE001
+            pass
+
+        export_backtest_hub(
+            settings,
+            backtests=backtests,
+            multifactor_studies=mf_studies,
+            strategy_meta=strategy_meta,
+            factor_index_stats=sf_stats,
+        )
+        dash_file = settings.path("reports") / DEFAULT_DASHBOARD_FILENAME
+        if dash_file.is_file():
+            export_dashboard(settings, sync_account_reports=True)
+        export_root_portal(
+            settings,
+            backtests=backtests,
+            multifactor_studies=mf_studies,
+            strategy_meta=strategy_meta,
+            factor_index_stats=sf_stats,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _run_multifactor_job_worker(
     settings: Settings,
     job_id: str,
@@ -758,6 +824,7 @@ def _run_multifactor_job_worker(
             report_filename = exported.html_filename
             index_html_filename = exported.index_html_filename
             report_chat_summary = exported.chat_summary
+            _refresh_portal_after_research_job(settings)
 
         done_iso = now_shanghai().isoformat()
         record["status"] = "completed"
@@ -925,6 +992,7 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
             report_filename = exported.html_filename
             index_html_filename = exported.index_html_filename
             report_chat_summary = exported.chat_summary
+            _refresh_portal_after_research_job(settings)
 
         done_iso = now_shanghai().isoformat()
         record["status"] = "completed"

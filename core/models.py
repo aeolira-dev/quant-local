@@ -210,6 +210,35 @@ PLAN_STAGES = ("draft", "confirm")
 REBALANCE_MODES = ("standard", "buffered_top_n")
 TEXT_SENTIMENTS = ("positive", "negative", "neutral", "unknown")
 
+NATIVE_MULTIFACTOR_CATEGORY = "multifactor"
+DEFAULT_STRATEGY_CATEGORY = "other"
+BUILTIN_STRATEGY_CATEGORIES: tuple[str, ...] = (
+    NATIVE_MULTIFACTOR_CATEGORY,
+    DEFAULT_STRATEGY_CATEGORY,
+)
+STRATEGY_CATEGORY_LABELS: dict[str, tuple[str, str]] = {
+    NATIVE_MULTIFACTOR_CATEGORY: ("多因子策略", "引擎原生单/多因子截面研究、合成打分与缓冲调仓组合"),
+    DEFAULT_STRATEGY_CATEGORY: ("其他 / 未分类", "尚未声明 category 的历史策略与回测归档"),
+}
+
+
+def normalize_strategy_category(raw: Any) -> str | None:
+    """校验并规范化开放式策略主分类字符串（允许任意非空单行标识或中文分类名，禁止路径分隔符与控制字符）。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"策略 category 必须为非空字符串或 None，收到: {raw!r}")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("策略 category 不能为空字符串")
+    if len(cleaned) > 64:
+        raise ValueError(f"策略 category 长度不能超过 64 个字符: {raw!r}")
+    if any(ch in cleaned for ch in ("/", "\\", "\r", "\n", "\t")) or any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError(f"策略 category 不能包含路径分隔符或控制字符: {raw!r}")
+    if cleaned.lower() in (NATIVE_MULTIFACTOR_CATEGORY, DEFAULT_STRATEGY_CATEGORY):
+        return cleaned.lower()
+    return cleaned
+
 
 def _check_finite_number(value: Any, name: str, *, positive: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):

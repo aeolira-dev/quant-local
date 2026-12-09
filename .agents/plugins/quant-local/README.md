@@ -5,7 +5,7 @@ Open-source Antigravity plugin bundle for **Quant Local** — a decoupled local 
 ## What Is Included
 
 - `plugin.json`: Antigravity plugin manifest (`quant-local`).
-- `skills/quant-local/SKILL.md`: Agent skill covering all 29 MCP tools and 28 A-share datasets.
+- `skills/quant-local/SKILL.md`: Agent skill covering all 31 MCP tools and 28 A-share datasets.
 - `mcp_config.example.json`: Portable MCP server template launching `python -m entry mcp`.
 
 ## Open-Source Setup (Zero Private Assets Required)

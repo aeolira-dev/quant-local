@@ -35,6 +35,7 @@ from report.sanitize import (
     find_leaks,
     sanitize_data,
 )
+from report.site_nav import SITE_NAV_CSS, render_site_nav
 
 DEFAULT_MULTIFACTOR_INDEX_FILENAME = "index.html"
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
@@ -2395,7 +2396,7 @@ _REPORT_SCRIPT = """
 """.strip()
 
 
-def render_multifactor_report_html(view: MultiFactorReportView) -> str:
+def render_multifactor_report_html(view: MultiFactorReportView, *, include_site_nav: bool = True) -> str:
     """渲染单份离线脱敏多因子研究复盘 HTML 报告（决策主屏置顶 + 审计抽屉折叠，纯内联 SVG，零外链）。"""
     hero_cls = VERDICT_META.get(view.verdict, ("", "v-watch", "b-watch", 1))[1]
     title = f"多因子合成研究报告 · {view.scheme_id}（{view.scheme_name}）"
@@ -2639,6 +2640,28 @@ def render_multifactor_report_html(view: MultiFactorReportView) -> str:
         appendix_slim["backtests"] = bts
     appendix_json = json.dumps(appendix_slim, ensure_ascii=False, indent=2)
 
+    site_nav_html = (
+        render_site_nav(
+            "../../../",
+            active="backtest",
+            breadcrumbs=(
+                ("历史回测中心", "../../backtests/index.html"),
+                ("多因子策略", "../../backtests/index.html#cat-multifactor"),
+                (view.scheme_name, None),
+            ),
+            extra_links=(
+                ("← 返回历史回测中心", "../../backtests/index.html"),
+                ("多因子独立总索引", "index.html"),
+                ("切换单因子研究总索引 →", "../reports/index.html"),
+            ),
+        )
+        + "\n"
+        if include_site_nav
+        else '<nav class="top-nav" aria-label="索引导航">'
+        '<a href="index.html">← 返回多因子研究总索引</a>'
+        '<a href="../reports/index.html">切换单因子研究总索引 →</a>'
+        "</nav>\n"
+    )
     scoring_cn = _SCORING_LABELS.get(view.scoring_method, view.scoring_method)
     return (
         "<!doctype html>\n"
@@ -2648,14 +2671,11 @@ def render_multifactor_report_html(view: MultiFactorReportView) -> str:
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
         '<meta name="color-scheme" content="light">\n'
         f"<title>{_esc(title)}</title>\n"
-        f"<style>\n{_CSS}\n</style>\n"
+        f"<style>\n{_CSS}\n{SITE_NAV_CSS}\n</style>\n"
         "</head>\n"
         "<body>\n"
         '<main class="wrap">\n'
-        '<nav class="top-nav" aria-label="索引导航">'
-        '<a href="index.html">← 返回多因子研究总索引</a>'
-        '<a href="../reports/index.html">切换单因子研究总索引 →</a>'
-        "</nav>\n"
+        f"{site_nav_html}"
         f'<header class="hero {hero_cls}">\n'
         '  <div class="brand">多因子合成研究复盘报告 '
         f'<span class="pill pill-verdict">{_esc(view.verdict_label)}</span> '
@@ -3037,7 +3057,7 @@ _MF_INDEX_SCRIPT = """
 """.strip()
 
 
-def render_multifactor_index_html(view: MultiFactorIndexView) -> str:
+def render_multifactor_index_html(view: MultiFactorIndexView, *, include_site_nav: bool = True) -> str:
     """渲染离线可检索多因子研究总索引 HTML（含点击评级卡片、筛选排序、折叠样本内全量网格与单因子双向互跳）。"""
     vc = view.verdict_counts
     cards_html = (
@@ -3206,6 +3226,27 @@ def render_multifactor_index_html(view: MultiFactorIndexView) -> str:
             "</details>"
         )
 
+    site_nav_html = (
+        render_site_nav(
+            "../../../",
+            active="backtest",
+            breadcrumbs=(
+                ("历史回测中心", "../../backtests/index.html"),
+                ("多因子策略", "../../backtests/index.html#cat-multifactor"),
+                ("多因子研究独立总索引", None),
+            ),
+            extra_links=(
+                ("← 返回历史回测中心", "../../backtests/index.html#cat-multifactor"),
+                ("← 切换单因子研究总索引", "../reports/index.html"),
+            ),
+        )
+        + "\n"
+        if include_site_nav
+        else '<nav class="top-nav" aria-label="研究总索引双向导航">'
+        '<a href="../reports/index.html">← 切换单因子研究总索引</a>'
+        '<span class="small muted">多因子研究总索引（data/research/multifactor_reports/index.html）</span>'
+        "</nav>\n"
+    )
     return (
         "<!doctype html>\n"
         '<html lang="zh-CN">\n'
@@ -3214,14 +3255,11 @@ def render_multifactor_index_html(view: MultiFactorIndexView) -> str:
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
         '<meta name="color-scheme" content="light">\n'
         "<title>多因子合成研究总索引 · 离线脱敏版</title>\n"
-        f"<style>\n{_CSS}\n</style>\n"
+        f"<style>\n{_CSS}\n{SITE_NAV_CSS}\n</style>\n"
         "</head>\n"
         "<body>\n"
         '<main class="wrap">\n'
-        '<nav class="top-nav" aria-label="研究总索引双向导航">'
-        '<a href="../reports/index.html">← 切换单因子研究总索引</a>'
-        '<span class="small muted">多因子研究总索引（data/research/multifactor_reports/index.html）</span>'
-        "</nav>\n"
+        f"{site_nav_html}"
         '<header class="hero v-watch">\n'
         '  <div class="brand">多因子合成研究体系 '
         '<span class="pill pill-verdict">总索引 · 自动同步</span> '
@@ -3329,7 +3367,8 @@ def export_multifactor_index(
         ctx=ctx,
         now=now,
     )
-    html_text = render_multifactor_index_html(view)
+    is_default_idx_dir = dest.parent.resolve() == default_rep_dir.resolve()
+    html_text = render_multifactor_index_html(view, include_site_nav=is_default_idx_dir)
     html_leaks = find_leaks(html_text, ctx)
     if html_leaks:
         raise ReportError("多因子研究总索引脱敏自检未通过，已中止导出: " + "；".join(html_leaks))
@@ -3403,7 +3442,8 @@ def export_multifactor_report(
             or _MULTIFACTOR_INDEX_DATA_PROVIDER is not None
         )
     )
-    html_text = render_multifactor_report_html(view)
+    is_default_rep_dir = dest.parent.resolve() == _default_multifactor_reports_dir(settings).resolve()
+    html_text = render_multifactor_report_html(view, include_site_nav=is_default_rep_dir)
     chat_summary = render_multifactor_chat_summary(
         view,
         report_filename=dest.name,

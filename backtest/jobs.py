@@ -590,9 +590,74 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
             raise BacktestCancelledError("后台回测任务已取消")
 
         summary = _format_backtest_result_summary(res)
+        report_filename: str | None = None
+        if save:
+            from backtest.metrics import list_backtest_results
+            from report.backtest_report import (
+                export_backtest_hub,
+                export_backtest_report,
+                get_backtest_hub_provider,
+            )
+            from report.portal import export_root_portal
+            from strategies import discover_strategies
+
+            smeta: dict[str, Any] | None = None
+            try:
+                reg = discover_strategies(settings)
+                if reg.has(res.strategy_id):
+                    spec = reg.require(res.strategy_id)
+                    smeta = {
+                        "id": spec.id,
+                        "name": spec.name,
+                        "version": spec.version,
+                        "category": spec.category,
+                        "description": spec.description,
+                    }
+            except Exception:  # noqa: BLE001
+                smeta = None
+
+            all_bts = list_backtest_results(settings)
+            stress_2x = None
+            cur_s1 = res.fees.get("slippage_bps") if isinstance(res.fees, dict) else None
+            if isinstance(cur_s1, (int, float)) and not isinstance(cur_s1, bool) and float(cur_s1) > 0.0:
+                matches = [
+                    b
+                    for b in all_bts
+                    if str(b.get("backtest_id") or "") != res.backtest_id
+                    and str(b.get("strategy_id") or "") == res.strategy_id
+                    and str(b.get("start_date") or "") == res.start_date
+                    and str(b.get("end_date") or "") == res.end_date
+                    and isinstance(b.get("slippage_bps"), (int, float))
+                    and not isinstance(b.get("slippage_bps"), bool)
+                    and float(b["slippage_bps"]) >= float(cur_s1) * 1.8
+                ]
+                if matches:
+                    matches.sort(key=lambda x: str(x.get("generated_at") or ""), reverse=True)
+                    stress_2x = matches[0]
+
+            exported = export_backtest_report(
+                settings,
+                res.to_dict(),
+                strategy_meta=smeta,
+                stress_2x_summary=stress_2x,
+                overwrite=True,
+            )
+            report_filename = exported.html_filename
+            summary["report"] = {
+                "backtest_id": exported.backtest_id,
+                "category_code": exported.category_code,
+                "html_filename": exported.html_filename,
+                "report_rel_path": f"data/backtests/reports/{exported.html_filename}",
+                "chat_summary": exported.chat_summary,
+            }
+            if get_backtest_hub_provider() is not None:
+                export_backtest_hub(settings)
+                export_root_portal(settings)
+
         done_iso = now_shanghai().isoformat()
         record["status"] = "completed"
         record["backtest_id"] = res.backtest_id
+        record["report_filename"] = report_filename
         record["result"] = summary
         record["error"] = None
         record["finished_at"] = done_iso
