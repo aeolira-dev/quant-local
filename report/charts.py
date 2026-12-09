@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import html
+import json
 import math
 from typing import Any, Sequence
 
@@ -20,6 +21,248 @@ PALETTE: tuple[str, ...] = (
     "#64748b",  # 石板灰（等权 / 中性）
     "#16a34a",  # 绿（做空底组 / 负向）
 )
+
+CHART_INTERACTIVE_CSS = """
+.chart-stage{position:relative}
+.chart-interactive .chart-svg{user-select:none;-webkit-user-select:none}
+.chart-tooltip{position:absolute;top:12px;left:12px;z-index:20;pointer-events:none;background:rgba(15,23,42,.93);color:#f8fafc;border:1px solid rgba(148,163,184,.32);border-radius:8px;padding:7px 10px;font-size:12px;line-height:1.5;box-shadow:0 8px 20px rgba(15,23,42,.22);white-space:nowrap;min-width:152px}
+.chart-tooltip .ct-date{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.8px;font-weight:700;color:#fde68a;margin-bottom:3px;padding-bottom:3px;border-bottom:1px solid rgba(148,163,184,.25)}
+.chart-tooltip .ct-row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:2px}
+.chart-tooltip .ct-lbl{display:inline-flex;align-items:center;gap:6px;color:#e2e8f0}
+.chart-tooltip .ct-dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:0 0 auto}
+.chart-tooltip .ct-val{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:700;color:#ffffff}
+.chart-tooltip .ct-excess{margin-top:4px;padding-top:4px;border-top:1px dashed rgba(148,163,184,.32)}
+.chart-tooltip .ct-excess .ct-lbl{color:#cbd5e1}
+.chart-tooltip .ct-val.ct-pos{color:#fda4af}
+.chart-tooltip .ct-val.ct-neg{color:#86efac}
+@media print{.chart-tooltip,.chart-crosshair,.chart-hover-dot{display:none!important}}
+""".strip()
+
+CHART_SYNC_SCRIPT = """
+(() => {
+  if (window.__quantChartSyncInit) return;
+  window.__quantChartSyncInit = true;
+  const boxes = Array.from(document.querySelectorAll('.svg-box.chart-interactive'));
+  if (!boxes.length) return;
+
+  const fmtVal = (val, fmtStr, showCum) => {
+    const clean = Math.abs(val) < 1e-12 ? 0 : val;
+    const m = /\\{:(\\+)?\\.(\\d+)f\\}(.*)$/.exec(fmtStr || '{:.3f}');
+    let out;
+    if (m) {
+      const signed = Boolean(m[1]);
+      const digits = Number(m[2]);
+      const suffix = m[3] || '';
+      out = (signed && clean > 0 ? '+' : '') + clean.toFixed(digits) + suffix;
+    } else {
+      out = String(clean);
+    }
+    if (showCum) {
+      const cum = (clean - 1) * 100;
+      const cumClean = Math.abs(cum) < 1e-9 ? 0 : cum;
+      const sign = cumClean > 0 ? '+' : '';
+      out += '（累计 ' + sign + cumClean.toFixed(2) + '%）';
+    }
+    return out;
+  };
+
+  const findDateIdx = (labels, targetDate, fallbackRatio) => {
+    const n = labels.length;
+    if (n <= 1) return 0;
+    let lo = 0;
+    let hi = n - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const v = labels[mid];
+      if (v === targetDate) return mid;
+      if (v < targetDate) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    if (lo <= 0) return 0;
+    if (lo >= n) return n - 1;
+    return Math.max(0, Math.min(n - 1, Math.round(fallbackRatio * (n - 1))));
+  };
+
+  const charts = [];
+  const groups = new Map();
+
+  for (const box of boxes) {
+    const dataEl = box.querySelector('script.chart-data[type="application/json"]');
+    const svg = box.querySelector('svg.chart-svg');
+    const stage = box.querySelector('.chart-stage') || box;
+    const crosshair = svg ? svg.querySelector('.chart-crosshair') : null;
+    const tooltip = box.querySelector('.chart-tooltip');
+    if (!dataEl || !svg || !crosshair) continue;
+    let data;
+    try {
+      data = JSON.parse(dataEl.textContent || '{}');
+    } catch (_e) {
+      continue;
+    }
+    if (!Array.isArray(data.x_labels) || data.x_labels.length < 2) continue;
+    const dots = Array.from(svg.querySelectorAll('.chart-hover-dot'));
+    const syncGroup = box.dataset.syncGroup || '';
+    const item = { box, stage, svg, data, crosshair, dots, tooltip, syncGroup };
+    charts.push(item);
+    if (syncGroup) {
+      if (!groups.has(syncGroup)) groups.set(syncGroup, []);
+      groups.get(syncGroup).push(item);
+    }
+  }
+
+  const hideChart = (c) => {
+    c.crosshair.style.display = 'none';
+    for (const d of c.dots) d.style.display = 'none';
+    if (c.tooltip) c.tooltip.hidden = true;
+  };
+
+  const renderChartAt = (c, targetDate, ratio, directIdx) => {
+    const d = c.data;
+    const n = d.x_labels.length;
+    let idx = directIdx;
+    if (idx === null || idx < 0 || idx >= n || d.x_labels[idx] !== targetDate) {
+      idx = findDateIdx(d.x_labels, targetDate, ratio);
+    }
+    const xSvg = d.pad_left + (idx / Math.max(1, n - 1)) * d.plot_w;
+    c.crosshair.setAttribute('x1', xSvg.toFixed(1));
+    c.crosshair.setAttribute('x2', xSvg.toFixed(1));
+    c.crosshair.setAttribute('y1', String(d.pad_top));
+    c.crosshair.setAttribute('y2', String(d.pad_top + d.plot_h));
+    c.crosshair.style.display = '';
+
+    const ySpan = (d.y_max - d.y_min) || 1;
+    let anchorYSvg = d.pad_top + d.plot_h * 0.35;
+    let hasAnchor = false;
+    const rows = [];
+    let stratVal = null;
+    const benchVals = [];
+
+    for (let si = 0; si < (d.series || []).length; si += 1) {
+      const s = d.series[si];
+      const dot = c.dots[si];
+      const v = Array.isArray(s.values) ? s.values[idx] : null;
+      if (v === null || v === undefined || !Number.isFinite(Number(v))) {
+        if (dot) dot.style.display = 'none';
+        continue;
+      }
+      const num = Number(v);
+      const ySvg = d.pad_top + (1 - (num - d.y_min) / ySpan) * d.plot_h;
+      if (dot) {
+        dot.setAttribute('cx', xSvg.toFixed(1));
+        dot.setAttribute('cy', ySvg.toFixed(1));
+        dot.style.display = '';
+      }
+      if (!hasAnchor) {
+        anchorYSvg = ySvg;
+        hasAnchor = true;
+      }
+      if (s.role === 'strategy' && stratVal === null) {
+        stratVal = num;
+      } else if (s.role === 'benchmark') {
+        benchVals.push({
+          label: s.short_label || s.label || '基准',
+          val: num,
+          isPrimary: Boolean(s.is_primary_benchmark),
+        });
+      }
+      rows.push({
+        label: s.label || ('序列' + (si + 1)),
+        color: s.color || '#e11d48',
+        text: fmtVal(num, s.y_format || d.y_format, Boolean(s.show_cum_return)),
+      });
+    }
+
+    if (c.tooltip && rows.length) {
+      c.tooltip.textContent = '';
+      const dateDiv = document.createElement('div');
+      dateDiv.className = 'ct-date';
+      dateDiv.textContent = d.x_labels[idx];
+      c.tooltip.appendChild(dateDiv);
+      for (const r of rows) {
+        const rowDiv = document.createElement('div');
+        rowDiv.className = 'ct-row';
+        const lblSpan = document.createElement('span');
+        lblSpan.className = 'ct-lbl';
+        const dotEl = document.createElement('i');
+        dotEl.className = 'ct-dot';
+        dotEl.style.background = r.color;
+        lblSpan.appendChild(dotEl);
+        lblSpan.appendChild(document.createTextNode(r.label));
+        const valSpan = document.createElement('span');
+        valSpan.className = 'ct-val';
+        valSpan.textContent = r.text;
+        rowDiv.appendChild(lblSpan);
+        rowDiv.appendChild(valSpan);
+        c.tooltip.appendChild(rowDiv);
+      }
+      if (stratVal !== null && benchVals.length) {
+        for (let bi = 0; bi < benchVals.length; bi += 1) {
+          const bv = benchVals[bi];
+          const exPct = (stratVal - bv.val) * 100;
+          const exClean = Math.abs(exPct) < 1e-9 ? 0 : exPct;
+          const exSign = exClean > 0 ? '+' : '';
+          const exRow = document.createElement('div');
+          exRow.className = bi === 0 ? 'ct-row ct-excess' : 'ct-row';
+          const lblSpan = document.createElement('span');
+          lblSpan.className = 'ct-lbl';
+          lblSpan.textContent = '相对 ' + bv.label + ' 超额';
+          const valSpan = document.createElement('span');
+          valSpan.className = 'ct-val ' + (exClean > 0 ? 'ct-pos' : (exClean < 0 ? 'ct-neg' : ''));
+          valSpan.textContent = exSign + exClean.toFixed(2) + '%';
+          exRow.appendChild(lblSpan);
+          exRow.appendChild(valSpan);
+          c.tooltip.appendChild(exRow);
+        }
+      }
+      c.tooltip.hidden = false;
+      const svgRect = c.svg.getBoundingClientRect();
+      const stageW = c.stage.clientWidth || svgRect.width || d.width;
+      const stageH = c.stage.clientHeight || svgRect.height || d.height;
+      const scaleX = (svgRect.width || d.width) / d.width;
+      const scaleY = (svgRect.height || d.height) / d.height;
+      const xPx = xSvg * scaleX;
+      const yPx = anchorYSvg * scaleY;
+      const tipW = c.tooltip.offsetWidth || 180;
+      const tipH = c.tooltip.offsetHeight || 52;
+      let left = xPx + 14;
+      if (left + tipW > stageW - 8) left = Math.max(8, xPx - tipW - 14);
+      const top = Math.max(8, Math.min(stageH - tipH - 8, yPx - tipH * 0.5));
+      c.tooltip.style.left = left.toFixed(0) + 'px';
+      c.tooltip.style.top = top.toFixed(0) + 'px';
+    } else if (c.tooltip) {
+      c.tooltip.hidden = true;
+    }
+  };
+
+  for (const c of charts) {
+    const peers = c.syncGroup ? (groups.get(c.syncGroup) || [c]) : [c];
+    const handleClientX = (clientX) => {
+      const rect = c.svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((clientX - rect.left) / rect.width) * c.data.width;
+      const ratio = Math.max(0, Math.min(1, (svgX - c.data.pad_left) / c.data.plot_w));
+      const n = c.data.x_labels.length;
+      const idx = Math.max(0, Math.min(n - 1, Math.round(ratio * (n - 1))));
+      const targetDate = c.data.x_labels[idx];
+      for (const peer of peers) {
+        renderChartAt(peer, targetDate, ratio, peer === c ? idx : idx);
+      }
+    };
+    const handleLeave = () => {
+      for (const peer of peers) hideChart(peer);
+    };
+    c.svg.addEventListener('mousemove', (ev) => handleClientX(ev.clientX));
+    c.svg.addEventListener('mouseleave', handleLeave);
+    c.svg.addEventListener('touchstart', (ev) => {
+      if (ev.touches && ev.touches.length) handleClientX(ev.touches[0].clientX);
+    }, { passive: true });
+    c.svg.addEventListener('touchmove', (ev) => {
+      if (ev.touches && ev.touches.length) handleClientX(ev.touches[0].clientX);
+    }, { passive: true });
+    c.svg.addEventListener('touchend', handleLeave);
+  }
+})();
+""".strip()
 
 
 def _esc(val: Any) -> str:
@@ -35,6 +278,11 @@ def _is_finite(val: Any) -> bool:
     )
 
 
+def _safe_json_for_script(obj: Any) -> str:
+    """序列化紧凑 JSON 并转义 '</'，避免在 <script type="application/json"> 中触发标签提前闭合。"""
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+
+
 def render_line_chart_svg(
     series_list: Sequence[dict[str, Any]],
     *,
@@ -47,12 +295,14 @@ def render_line_chart_svg(
     y_floor: float | None = None,
     regions: Sequence[dict[str, Any]] = (),
     empty_message: str = "暂无可绘制的时序数据。",
+    sync_group: str | None = None,
+    interactive: bool = True,
 ) -> str:
-    """绘制支持多曲线叠加、分段背景区与参考虚线的纯内联 SVG 折线图。
+    """绘制支持多曲线叠加、分段背景区、参考虚线与可选跨图鼠标联动交互的纯内联 SVG 折线图。
 
     `series_list` 每项结构：
       {"label": str, "points": [(x_str, y_float), ...], "color"?: str, "dashed"?: bool,
-       "fill_rgba"?: str, "stroke_width"?: float}
+       "fill_rgba"?: str, "stroke_width"?: float, "tooltip_format"?: str, "show_cum_return"?: bool}
     `regions` 每项结构：
       {"label": str, "start_x": str, "end_x": str, "fill": str}
     """
@@ -74,6 +324,11 @@ def render_line_chart_svg(
                 "dashed": bool(item.get("dashed", False)),
                 "fill_rgba": item.get("fill_rgba"),
                 "stroke_width": float(item.get("stroke_width", 2.1)),
+                "tooltip_format": str(item.get("tooltip_format") or y_format),
+                "show_cum_return": bool(item.get("show_cum_return", False)),
+                "role": str(item["role"]).strip() if item.get("role") else None,
+                "short_label": str(item["short_label"]).strip() if item.get("short_label") else None,
+                "is_primary_benchmark": bool(item.get("is_primary_benchmark", False)),
                 "points": clean_pts,
             }
         )
@@ -134,8 +389,12 @@ def render_line_chart_svg(
                 return i
         return 0
 
+    norm_sync = str(sync_group).strip() if isinstance(sync_group, str) and sync_group.strip() else None
+    box_cls = "svg-box chart-interactive" if interactive else "svg-box"
+    sync_attr = f' data-sync-group="{_esc(norm_sync)}"' if (interactive and norm_sync) else ""
+
     parts: list[str] = [
-        '<div class="svg-box">',
+        f'<div class="{box_cls}"{sync_attr}>',
         f'<div class="svg-head"><span class="svg-title">{_esc(title)}</span><div class="svg-legend">',
     ]
     for s in valid_series:
@@ -146,6 +405,9 @@ def render_line_chart_svg(
             f'{_esc(s["label"])} <b>{_esc(y_format.format(last_y))}</b></span>'
         )
     parts.append("</div></div>")
+
+    if interactive:
+        parts.append('<div class="chart-stage" style="position:relative">')
 
     parts.append(
         f'<svg class="chart-svg" viewBox="0 0 {width} {height}" role="img" aria-label="{_esc(title)}">'
@@ -234,7 +496,7 @@ def render_line_chart_svg(
             f'<polyline fill="none" stroke="{_esc(s["color"])}" stroke-width="{s["stroke_width"]:.1f}" '
             f'stroke-linejoin="round" stroke-linecap="round"{dash_attr} points="{poly}"/>'
         )
-        # 抽样挂载少量悬停提示点，兼顾交互体验与 HTML 轻量化
+        # 抽样挂载少量悬停提示点，兼顾无 JS 降级体验与 HTML 轻量化
         step = max(1, len(coords) // 36)
         dot_indices = sorted({*range(0, len(coords), step), len(coords) - 1})
         for di in dot_indices:
@@ -245,7 +507,68 @@ def render_line_chart_svg(
                 f'stroke="#ffffff" stroke-width="0.9"><title>{_esc(tip)}</title></circle>'
             )
 
-    parts.append("</svg></div>")
+    if interactive:
+        parts.append(
+            f'<line class="chart-crosshair" x1="{pad_left}" y1="{pad_top}" '
+            f'x2="{pad_left}" y2="{pad_top + plot_h}" stroke="#475569" stroke-width="1.2" '
+            f'stroke-dasharray="4 3" pointer-events="none" style="display:none"/>'
+        )
+        for s_idx, s in enumerate(valid_series):
+            parts.append(
+                f'<circle class="chart-hover-dot" data-series-idx="{s_idx}" '
+                f'cx="{pad_left}" cy="{pad_top}" r="4" fill="{_esc(s["color"])}" '
+                f'stroke="#ffffff" stroke-width="1.8" pointer-events="none" style="display:none"/>'
+            )
+        parts.append(
+            f'<rect class="chart-hit-area" x="{pad_left}" y="{pad_top}" '
+            f'width="{plot_w}" height="{plot_h}" fill="transparent" style="cursor:crosshair"/>'
+        )
+        parts.append("</svg>")
+        parts.append('<div class="chart-tooltip" hidden></div>')
+        parts.append("</div>")
+
+        series_payload: list[dict[str, Any]] = []
+        for s in valid_series:
+            vals_aligned: list[float | None] = [None] * len(x_labels)
+            for xd, yv in s["points"]:
+                vals_aligned[x_to_idx[xd]] = round(yv, 6)
+            entry: dict[str, Any] = {
+                "label": s["label"],
+                "color": s["color"],
+                "y_format": s["tooltip_format"],
+                "show_cum_return": s["show_cum_return"],
+                "values": vals_aligned,
+            }
+            if s["role"]:
+                entry["role"] = s["role"]
+            if s["short_label"]:
+                entry["short_label"] = s["short_label"]
+            if s["is_primary_benchmark"]:
+                entry["is_primary_benchmark"] = True
+            series_payload.append(entry)
+        chart_payload = {
+            "title": title,
+            "sync_group": norm_sync,
+            "width": width,
+            "height": height,
+            "pad_left": pad_left,
+            "pad_right": pad_right,
+            "pad_top": pad_top,
+            "pad_bottom": pad_bottom,
+            "plot_w": plot_w,
+            "plot_h": plot_h,
+            "y_min": round(y_min, 8),
+            "y_max": round(y_max, 8),
+            "y_format": y_format,
+            "x_labels": x_labels,
+            "series": series_payload,
+        }
+        parts.append(
+            f'<script type="application/json" class="chart-data">{_safe_json_for_script(chart_payload)}</script>'
+        )
+        parts.append("</div>")
+    else:
+        parts.append("</svg></div>")
     return "".join(parts)
 
 

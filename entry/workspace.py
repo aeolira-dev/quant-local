@@ -116,6 +116,7 @@ from report import (
     export_report,
     export_root_portal,
     register_backtest_hub_provider,
+    register_benchmark_bars_provider,
     render_chat_summary,
     scan_backtest_report_files,
     scan_factor_report_files,
@@ -205,6 +206,16 @@ _DEFAULT_CONFIG_TOML = """# 个人量化工作区配置文件（位于源码目�
 # 本地策略 META.category 可填任意自定义分类键，在此可选配置中文展示名：
 # timing_rotation = "择时与趋势进攻"
 # event_short = "短线事件与形态"
+#
+# [strategy_families]
+# 可选：无需修改历史只读 bt_*.json，即可按 strategy_id 或 family_id 统一归组与标注变体：
+# [strategy_families.my_strategy_v1]
+# family_id = "my_family"
+# family_name = "示例策略家族"
+# family_desc = "一句话核心逻辑说明"
+# variant_label = "标准版"
+# is_extension = false
+# variant_order = 10
 
 [account]
 initial_cash_cents = 100_000_000   # 默认初始资金 100 万元（整数分）
@@ -229,7 +240,7 @@ def _collect_strategy_meta_map(
     *,
     strategy_registry: StrategyRegistry | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """只读聚合当前工作区全部公开+私人策略的精简元信息（含开放式 category）。"""
+    """只读聚合当前工作区全部公开+私人策略的精简元信息（含开放式 category 与家族元数据）。"""
     out: dict[str, dict[str, Any]] = {}
     try:
         reg = strategy_registry if strategy_registry is not None else discover_strategies(settings)
@@ -240,6 +251,13 @@ def _collect_strategy_meta_map(
                 "version": spec.version,
                 "visibility": spec.visibility,
                 "category": spec.category,
+                "family_id": spec.family_id,
+                "family_name": spec.family_name,
+                "family_desc": spec.family_desc,
+                "variant_label": spec.variant_label,
+                "is_extension": spec.is_extension,
+                "variant_order": spec.variant_order,
+                "factors": list(spec.factors),
                 "description": spec.description,
             }
     except Exception:  # noqa: BLE001
@@ -280,7 +298,105 @@ def _collect_backtest_hub_inputs(settings: Settings) -> dict[str, Any]:
     }
 
 
+def _load_local_benchmark_bars_for_report(
+    settings: Settings,
+    board_codes: Sequence[str],
+    start_date: str,
+    end_date: str,
+) -> dict[str, list[dict[str, Any]]]:
+    """只读加载本地 board_index_bars/*.parquet 指数日线收盘价（供详报净值图叠加基准虚线，缺失优雅降级为空）。"""
+    codes = [str(c).strip().upper() for c in board_codes if str(c).strip()]
+    sd = str(start_date or "").strip()
+    ed = str(end_date or "").strip()
+    if not codes or not sd or not ed:
+        return {}
+    try:
+        start_yr = int(sd[:4])
+        end_yr = int(ed[:4])
+    except (TypeError, ValueError):
+        return {}
+
+    data_dir = settings.path("data")
+    cand_dirs = (
+        data_dir / "history" / "aux" / "board_index_bars",
+        data_dir / "cloud_archive" / "aux" / "board_index_bars",
+    )
+
+    def _select_parquet_files(d: Path) -> list[str]:
+        if not d.is_dir():
+            return []
+        chosen: list[str] = []
+        for p in sorted(d.glob("*.parquet")):
+            stem = p.stem
+            if stem.startswith("year="):
+                yr_part = stem.split("=", 1)[1]
+                if yr_part.isdigit():
+                    yr_i = int(yr_part)
+                    if not (start_yr <= yr_i <= end_yr):
+                        continue
+            chosen.append(str(p))
+        return chosen
+
+    dir_files = [files for files in (_select_parquet_files(d) for d in cand_dirs) if files]
+    if not dir_files:
+        return {}
+
+    try:
+        import polars as pl
+    except Exception:  # noqa: BLE001
+        return {}
+
+    def _norm_day(raw_day: Any) -> str:
+        s = str(raw_day or "").strip()
+        if len(s) == 8 and s.isdigit():
+            return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+        return s[:10]
+
+    by_code_day: dict[str, dict[str, float]] = {}
+    sd_compact = sd.replace("-", "")
+    ed_compact = ed.replace("-", "")
+    for files in dir_files:
+        try:
+            lf = pl.scan_parquet(files)
+            schema_names = lf.collect_schema().names()
+            if "board_code" not in schema_names or "trade_date" not in schema_names or "close" not in schema_names:
+                continue
+            td_str = pl.col("trade_date").cast(pl.String).str.replace_all("-", "")
+            sub = (
+                lf.filter(
+                    pl.col("board_code").cast(pl.String).str.to_uppercase().is_in(codes)
+                    & (td_str >= sd_compact)
+                    & (td_str <= ed_compact)
+                )
+                .select(["board_code", "trade_date", "close"])
+                .collect()
+            )
+            for row in sub.iter_rows(named=True):
+                bc = str(row["board_code"]).strip().upper()
+                td = _norm_day(row["trade_date"])
+                c_val = row.get("close")
+                if not bc or not td or c_val is None:
+                    continue
+                try:
+                    fv = float(c_val)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv) and fv > 0.0:
+                    day_map = by_code_day.setdefault(bc, {})
+                    if td not in day_map:
+                        day_map[td] = fv
+        except Exception:  # noqa: BLE001
+            continue
+
+    return {
+        bc: [{"trade_date": td, "close": day_map[td]} for td in sorted(day_map.keys())]
+        for bc, day_map in by_code_day.items()
+        if day_map
+    }
+
+
 register_backtest_hub_provider(_collect_backtest_hub_inputs)
+register_benchmark_bars_provider(_load_local_benchmark_bars_for_report)
 
 
 def _refresh_paper_portal(settings: Settings, *, now: datetime | None = None) -> ExportedDashboard:
@@ -1830,6 +1946,9 @@ def _format_backtest_summary(res: Any) -> dict[str, Any]:
         out["strategy_name"] = payload["strategy_name"]
     if payload.get("strategy_category") is not None:
         out["strategy_category"] = payload["strategy_category"]
+    for fkey in ("family_id", "family_name", "family_desc", "variant_label", "is_extension", "variant_order"):
+        if payload.get(fkey) is not None:
+            out[fkey] = payload[fkey]
     return out
 
 

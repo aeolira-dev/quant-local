@@ -233,6 +233,10 @@ class Settings:
         """解析可选本地 config.toml 中的 [strategy_categories] 展示名映射（key -> (中文名, 描述)）。"""
         return parse_strategy_categories(self.config)
 
+    def strategy_family_configs(self) -> dict[str, dict[str, Any]]:
+        """解析可选本地 config.toml 中的 [strategy_families] 策略家族归组与变体标注映射。"""
+        return parse_strategy_families(self.config)
+
 
 def parse_strategy_categories(config: dict[str, Any]) -> dict[str, tuple[str, str]]:
     """解析可选 [strategy_categories] 配置节（支持字符串值或 {label, description} 表），非法项优雅忽略或报错。"""
@@ -257,6 +261,118 @@ def parse_strategy_categories(config: dict[str, Any]) -> dict[str, tuple[str, st
                 out[key] = (lbl, desc)
         else:
             raise ConfigError(f"[strategy_categories].{key} 必须为字符串或包含 label 的表对象")
+    return out
+
+
+def _extract_family_entry_fields(
+    table: dict[str, Any],
+    context_label: str,
+) -> dict[str, Any]:
+    """提取并校验单条 [strategy_families] 映射表中的已知可选字段。"""
+    entry: dict[str, Any] = {}
+    raw_fid = table.get("family_id")
+    if raw_fid is not None:
+        if not isinstance(raw_fid, str) or not raw_fid.strip():
+            raise ConfigError(f"{context_label}.family_id 必须为非空字符串")
+        entry["family_id"] = raw_fid.strip()
+
+    raw_fname = table.get("family_name")
+    if raw_fname is None:
+        raw_fname = table.get("name")
+    if raw_fname is None:
+        raw_fname = table.get("label")
+    if raw_fname is not None:
+        if not isinstance(raw_fname, str) or not raw_fname.strip():
+            raise ConfigError(f"{context_label}.family_name 必须为非空字符串")
+        entry["family_name"] = raw_fname.strip()
+
+    raw_fdesc = table.get("family_desc")
+    if raw_fdesc is None:
+        raw_fdesc = table.get("description")
+    if raw_fdesc is None:
+        raw_fdesc = table.get("desc")
+    if raw_fdesc is not None:
+        if not isinstance(raw_fdesc, str):
+            raise ConfigError(f"{context_label}.family_desc 必须为字符串")
+        cleaned_desc = raw_fdesc.strip()
+        if cleaned_desc:
+            entry["family_desc"] = cleaned_desc
+
+    raw_vlabel = table.get("variant_label")
+    if raw_vlabel is None:
+        raw_vlabel = table.get("variant")
+    if raw_vlabel is not None:
+        if not isinstance(raw_vlabel, str) or not raw_vlabel.strip():
+            raise ConfigError(f"{context_label}.variant_label 必须为非空字符串")
+        entry["variant_label"] = raw_vlabel.strip()
+
+    if "is_extension" in table and table["is_extension"] is not None:
+        raw_ext = table["is_extension"]
+        if type(raw_ext) is not bool:
+            raise ConfigError(f"{context_label}.is_extension 必须为布尔值，收到: {raw_ext!r}")
+        entry["is_extension"] = raw_ext
+
+    if "variant_order" in table and table["variant_order"] is not None:
+        raw_ord = table["variant_order"]
+        if isinstance(raw_ord, bool) or not isinstance(raw_ord, int):
+            raise ConfigError(f"{context_label}.variant_order 必须为整数，收到: {raw_ord!r}")
+        entry["variant_order"] = raw_ord
+
+    raw_cat = table.get("category")
+    if raw_cat is not None:
+        if not isinstance(raw_cat, str) or not raw_cat.strip():
+            raise ConfigError(f"{context_label}.category 必须为非空字符串")
+        entry["category"] = raw_cat.strip()
+
+    return entry
+
+
+def parse_strategy_families(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """解析可选 [strategy_families] 配置节（支持按 strategy_id / family_id 平铺或嵌套 variants 子表）。"""
+    raw = config.get("strategy_families")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError("[strategy_families] 配置节必须为表对象")
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        key = str(k).strip()
+        if not key:
+            continue
+        if isinstance(v, str):
+            lbl = v.strip()
+            if lbl:
+                out[key] = {"family_name": lbl}
+        elif isinstance(v, dict):
+            base_entry = _extract_family_entry_fields(v, f"[strategy_families].{key}")
+            if base_entry:
+                out[key] = {**out.get(key, {}), **base_entry}
+            raw_variants = v.get("variants")
+            if raw_variants is not None:
+                if not isinstance(raw_variants, dict):
+                    raise ConfigError(f"[strategy_families].{key}.variants 必须为表对象")
+                fam_defaults: dict[str, Any] = {"family_id": base_entry.get("family_id") or key}
+                for inherited_key in ("family_name", "family_desc", "category"):
+                    if inherited_key in base_entry:
+                        fam_defaults[inherited_key] = base_entry[inherited_key]
+                for vk, vv in raw_variants.items():
+                    vkey = str(vk).strip()
+                    if not vkey:
+                        continue
+                    if isinstance(vv, str):
+                        vlbl = vv.strip()
+                        v_entry = {"variant_label": vlbl} if vlbl else {}
+                    elif isinstance(vv, dict):
+                        v_entry = _extract_family_entry_fields(
+                            vv, f"[strategy_families].{key}.variants.{vkey}"
+                        )
+                    else:
+                        raise ConfigError(
+                            f"[strategy_families].{key}.variants.{vkey} 必须为字符串或表对象"
+                        )
+                    out[vkey] = {**fam_defaults, **out.get(vkey, {}), **v_entry}
+        else:
+            raise ConfigError(f"[strategy_families].{key} 必须为字符串或表对象")
     return out
 
 

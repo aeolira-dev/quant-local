@@ -991,5 +991,313 @@ class PrivateDashboardTests(unittest.TestCase):
             self.assertIn("截至 2026-12-01 收盘净值，盘中未重算", html_relay)
 
 
+class InteractiveChartsAndBacktestReportStructureTests(unittest.TestCase):
+    """验证互动联动 SVG 折线图原语、图 2A 基准叠加、以及所有品类回测详报统一的 1→6 章节骨架与第 5 节专属插槽。"""
+
+    def test_render_line_chart_svg_sync_group_crosshair_dots_tooltip_and_zero_external_links(self) -> None:
+        from report.charts import CHART_INTERACTIVE_CSS, CHART_SYNC_SCRIPT, render_line_chart_svg
+
+        pts_a = [("2025-01-02", 1.0), ("2025-01-03", 1.04), ("2025-01-06", 1.02), ("2025-01-07", 1.08)]
+        pts_b = [("2025-01-02", 1.0), ("2025-01-03", 1.01), ("2025-01-06", 0.99), ("2025-01-07", 1.03)]
+        html_nav = render_line_chart_svg(
+            [
+                {"label": "演示策略", "points": pts_a, "color": "#e11d48", "role": "strategy", "show_cum_return": True},
+                {
+                    "label": "中证1000全收益",
+                    "points": pts_b,
+                    "color": "#2563eb",
+                    "dashed": True,
+                    "role": "benchmark",
+                    "is_primary_benchmark": True,
+                    "show_cum_return": True,
+                },
+            ],
+            width=920,
+            height=290,
+            title="测试净值对比",
+            y_format="{:.3f}",
+            sync_group="bt-nav-dd",
+            interactive=True,
+        )
+        self.assertIn('data-sync-group="bt-nav-dd"', html_nav)
+        self.assertIn('class="chart-crosshair"', html_nav)
+        self.assertIn('stroke="#475569"', html_nav)
+        self.assertIn('stroke-dasharray="4 3"', html_nav)
+        self.assertEqual(html_nav.count('class="chart-hover-dot"'), 2)
+        self.assertIn('class="chart-tooltip" hidden', html_nav)
+        self.assertIn('<script type="application/json" class="chart-data">', html_nav)
+        self.assertIn('stroke-dasharray="5 3"', html_nav)
+
+        # 解析内联 JSON 载荷并校验几何与对齐字段完整
+        m = re.search(r'<script type="application/json" class="chart-data">(.*?)</script>', html_nav, re.S)
+        self.assertIsNotNone(m)
+        payload = json.loads(m.group(1))
+        self.assertEqual(payload["x_labels"], ["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07"])
+        self.assertEqual(payload["width"], 920)
+        self.assertIn("pad_left", payload)
+        self.assertIn("plot_w", payload)
+        self.assertIn("y_min", payload)
+        self.assertIn("y_max", payload)
+        self.assertEqual(len(payload["series"]), 2)
+        self.assertEqual(payload["series"][0]["role"], "strategy")
+        self.assertEqual(payload["series"][1]["role"], "benchmark")
+
+        # 关闭 interactive=False 时兼容旧纯静态输出，不含交互覆盖层
+        html_static = render_line_chart_svg(
+            [{"label": "静态序列", "points": pts_a}],
+            interactive=False,
+        )
+        self.assertNotIn('class="chart-crosshair"', html_static)
+        self.assertNotIn('class="chart-tooltip"', html_static)
+
+        # 零外链检查
+        for snippet in (html_nav, CHART_INTERACTIVE_CSS, CHART_SYNC_SCRIPT):
+            self.assertNotIn("http://", snippet)
+            self.assertNotIn("https://", snippet)
+            self.assertNotIn("//cdn", snippet)
+
+    def _build_synthetic_bt_payload(
+        self,
+        *,
+        category: str,
+        strategy_id: str,
+        strategy_name: str,
+        span_years: int = 1,
+        params: dict | None = None,
+    ) -> dict:
+        from datetime import date, timedelta
+
+        start_d = date(2020, 1, 2) if span_years >= 4 else date(2024, 11, 1)
+        n_days = 1040 if span_years >= 4 else 60
+        nav_series = []
+        eq = 100_000_000
+        cur = start_d
+        for i in range(n_days):
+            while cur.weekday() >= 5:
+                cur += timedelta(days=1)
+            step = 0.004 if (i % 7) not in (2, 5) else -0.005
+            eq = int(round(eq * (1.0 + step)))
+            # 交替构造满仓/保底/空仓以覆盖择时仓位分布统计
+            if i % 10 < 6:
+                mv, pos_n = int(eq * 0.92), 10
+            elif i % 10 < 9:
+                mv, pos_n = int(eq * 0.40), 4
+            else:
+                mv, pos_n = 0, 0
+            nav_series.append(
+                {
+                    "trading_day": cur.isoformat(),
+                    "equity_cents": eq,
+                    "cash_cents": max(0, eq - mv),
+                    "market_value_cents": mv,
+                    "positions_count": pos_n,
+                    "total_return_pct": round((eq / 100_000_000 - 1.0) * 100.0, 4),
+                }
+            )
+            cur += timedelta(days=1)
+
+        trades = [
+            {"trading_day": nav_series[2]["trading_day"], "symbol": "000001.SZ", "side": "buy", "filled_shares": 1000, "raw_price": 12.0, "reject_code": None, "note": "买入"},
+            {"trading_day": nav_series[5]["trading_day"], "symbol": "000001.SZ", "side": "sell", "filled_shares": 1000, "raw_price": 12.6, "reject_code": None, "note": "止盈"},
+            {"trading_day": nav_series[6]["trading_day"], "symbol": "000002.SZ", "side": "buy", "filled_shares": 0, "raw_price": 15.0, "reject_code": "LIMIT_UP_BLOCKED", "reject_reason": "涨停无法买入"},
+            {"trading_day": nav_series[7]["trading_day"], "symbol": "000003.SZ", "side": "sell", "filled_shares": 0, "raw_price": 9.8, "reject_code": "T1_LOCKED", "reject_reason": "T+1锁仓"},
+        ]
+        return {
+            "backtest_id": f"bt_{strategy_id}_test",
+            "mode": "panel_vectorized",
+            "backend": "python",
+            "strategy_id": strategy_id,
+            "strategy_version": "1.0.0",
+            "strategy_name": strategy_name,
+            "strategy_category": category,
+            "execution_price_mode": "open",
+            "start_date": nav_series[0]["trading_day"],
+            "end_date": nav_series[-1]["trading_day"],
+            "initial_cash_cents": 100_000_000,
+            "fees": {"commission_rate_bps": 1.0, "slippage_bps": 10.0},
+            "params": params or {"top_n": 15},
+            "metrics": {
+                "trading_days": len(nav_series),
+                "total_return_pct": nav_series[-1]["total_return_pct"],
+                "annualized_return_pct": 21.5,
+                "max_drawdown_pct": 12.4,
+                "max_drawdown_start": nav_series[5]["trading_day"],
+                "max_drawdown_end": nav_series[10]["trading_day"],
+                "max_drawdown_recovery_days": 14,
+                "max_underwater_days": 22,
+                "sharpe_ratio": 1.48,
+                "sortino_ratio": 2.05,
+                "calmar_ratio": 1.73,
+                "bilateral_annualized_turnover_pct": 850.0,
+                "filled_orders_count": 2,
+                "rejected_orders_count": 2,
+                "buy_count": 1,
+                "sell_count": 1,
+                "reject_counts_by_code": {"LIMIT_UP_BLOCKED": 1, "T1_LOCKED": 1},
+            },
+            "benchmarks": [
+                {
+                    "board_code": "H00852.CSI",
+                    "name": "中证1000全收益",
+                    "total_return_pct": 8.0,
+                    "annualized_return_pct": 6.5,
+                    "max_drawdown_pct": 15.0,
+                    "sharpe_ratio": 0.45,
+                    "excess_return_pct": 12.0,
+                    "excess_annualized_return_pct": 15.0,
+                    "information_ratio": 1.32,
+                    "excess_max_drawdown_pct": 6.2,
+                    "is_price_index": False,
+                    "missing_reason": None,
+                },
+                {
+                    "board_code": "H00300.CSI",
+                    "name": "沪深300全收益",
+                    "total_return_pct": 5.0,
+                    "annualized_return_pct": 4.2,
+                    "max_drawdown_pct": 11.0,
+                    "sharpe_ratio": 0.35,
+                    "excess_return_pct": 15.0,
+                    "excess_annualized_return_pct": 17.3,
+                    "information_ratio": 1.15,
+                    "excess_max_drawdown_pct": 7.5,
+                    "is_price_index": False,
+                    "missing_reason": None,
+                },
+            ],
+            "nav_series": nav_series,
+            "trades": trades,
+            "gaps": [],
+            "coverage_warnings": [],
+            "disclaimers": ["历史回测仅供参考"],
+            "generated_at": "2026-01-15T10:00:00+08:00",
+        }
+
+    def test_unified_6_section_order_category_slots_and_benchmark_overlay(self) -> None:
+        from report.backtest_report import build_backtest_report_view, render_backtest_report_html
+
+        cases = (
+            (
+                "multifactor",
+                "mf_strat_demo",
+                "演示多因子选股",
+                "multifactor",
+                {"top_n": 20, "rebalance_every_n_days": 5, "max_industry_weight": 0.25},
+                {"factors": ["demo_mom_20", "demo_liq_20"], "description": "等权多因子横截面选股"},
+                ("多因子选股专属剖析", "demo_mom_20", "单因子体检总索引", "底层因子与合成研究快捷入口"),
+            ),
+            (
+                "timing_rotation",
+                "timing_strat_demo",
+                "演示择时控仓",
+                "timing_rotation",
+                {"benchmark_code": "000300.SH", "ma_window": 20, "floor_position_ratio": 0.4},
+                {"description": "均线迟滞择时并保留40%底仓"},
+                ("择时与轮动专属剖析", "满仓 / 高仓位天数占比", "保底 / 控仓天数占比", "空仓 / 现金防守天数占比", "日均股票仓位", "择时开关与仓位控制参数"),
+            ),
+            (
+                "mainline_short",
+                "short_strat_demo",
+                "演示主线短线",
+                "mainline_short",
+                {"max_positions": 5, "stop_loss_pct": 0.06},
+                {"description": "主线龙头短线接力"},
+                ("主线与短线专属剖析", "持仓周期与交易频率特征", "LIMIT_UP_BLOCKED", "T1_LOCKED", "买单拦截率", "卖单拦截率"),
+            ),
+            (
+                "other",
+                "generic_strat_demo",
+                "演示通用策略",
+                "generic",
+                {"lookback": 30},
+                {"description": "通用测试策略"},
+                ("策略参数与特征摘要", "lookback"),
+            ),
+        )
+
+        for cat_code, sid, sname, expected_slot, params, smeta, expected_tokens in cases:
+            payload = self._build_synthetic_bt_payload(
+                category=cat_code,
+                strategy_id=sid,
+                strategy_name=sname,
+                span_years=4 if cat_code == "multifactor" else 1,
+                params=params,
+            )
+            # 为第一条构造基准收盘价以验证图 2A 叠加虚线；其余传 None 验证无数据时优雅降级
+            bench_bars = None
+            if cat_code == "multifactor":
+                bench_bars = {
+                    "H00852.CSI": [
+                        {"trade_date": pt["trading_day"], "close": 1000.0 + idx * 0.6}
+                        for idx, pt in enumerate(payload["nav_series"])
+                    ],
+                    "H00300.CSI": [
+                        {"trade_date": pt["trading_day"], "close": 4000.0 + idx * 1.2}
+                        for idx, pt in enumerate(payload["nav_series"])
+                    ],
+                }
+            mf_links = (
+                (
+                    {
+                        "title": "单因子体检总索引",
+                        "badge": "单因子研究",
+                        "description": "查看单因子体检",
+                        "href": "../../research/reports/index.html",
+                    },
+                )
+                if cat_code == "multifactor"
+                else ()
+            )
+            view = build_backtest_report_view(
+                payload,
+                strategy_meta=smeta,
+                benchmark_bars_by_code=bench_bars,
+                multifactor_links=mf_links,
+            )
+            html_out = render_backtest_report_html(view, include_site_nav=False)
+
+            # 1) 严格验证 1→6 固定章节顺序
+            positions = [html_out.find(f'data-report-section="{n}"') for n in range(1, 7)]
+            for idx, pos in enumerate(positions, start=1):
+                self.assertGreater(pos, 0, msg=f"{cat_code} 缺失第 {idx} 节")
+            self.assertEqual(positions, sorted(positions), msg=f"{cat_code} 章节顺序非 1→6: {positions}")
+
+            # 2) 验证第 5 节品类插槽命中预期内容
+            self.assertIn(f'data-category-slot="{expected_slot}"', html_out)
+            for tok in expected_tokens:
+                self.assertIn(tok, html_out, msg=f"{cat_code} 第 5 节缺少预期内容 {tok}")
+
+            # 3) 验证图 2A/2B 共享 sync_group="bt-nav-dd"、宽度/边距严格一致且同步脚本仅注入一次
+            self.assertEqual(html_out.count('data-sync-group="bt-nav-dd"'), 2)
+            self.assertEqual(html_out.count("window.__quantChartSyncInit = true"), 1)
+            chart_jsons = [
+                json.loads(m)
+                for m in re.findall(r'<script type="application/json" class="chart-data">(.*?)</script>', html_out, re.S)
+            ]
+            self.assertEqual(len(chart_jsons), 2)
+            self.assertEqual(chart_jsons[0]["width"], chart_jsons[1]["width"])
+            self.assertEqual(chart_jsons[0]["pad_left"], chart_jsons[1]["pad_left"])
+            self.assertEqual(chart_jsons[0]["plot_w"], chart_jsons[1]["plot_w"])
+            self.assertEqual(chart_jsons[0]["x_labels"], chart_jsons[1]["x_labels"])
+
+            if cat_code == "multifactor":
+                # 跨度 >= 4 年自动追加前半段/后半段分段对照 + 基准虚线归一化起点 1.000
+                self.assertIn("前半段（早期区间）", html_out)
+                self.assertIn("后半段（近年区间）", html_out)
+                self.assertEqual(len(chart_jsons[0]["series"]), 3)
+                self.assertEqual(chart_jsons[0]["series"][1]["values"][0], 1.0)
+                self.assertEqual(chart_jsons[0]["series"][2]["values"][0], 1.0)
+            else:
+                # 缺基准日线时优雅降级仅绘制策略曲线，不报错
+                self.assertEqual(len(chart_jsons[0]["series"]), 1)
+
+            # 4) 零外链且零 *_cents 资金泄漏
+            parser = _SectionAndAssetParser()
+            parser.feed(html_out)
+            self.assertEqual(parser.external_urls, [])
+            self.assertNotIn("100000000", html_out)
+            self.assertNotIn("market_value_cents", html_out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -901,6 +901,145 @@ class TestRiskSubMetricsMathAndEdges(unittest.TestCase):
         self.assertIsNone(restored_b.excess_profit_loss_ratio)
         self.assertIsNone(restored_b.monthly_excess_win_rate_pct)
 
+    def test_max_drawdown_recovery_days_and_legacy_list_derivation_and_family_meta(self) -> None:
+        """验证最大回撤修复交易日数（已修复 / 截至期末未修复 / 零回撤）及旧档案零重算推导与家族元数据透传。"""
+        import json
+        import tempfile
+        from pathlib import Path
+        from backtest.metrics import (
+            BacktestMetrics,
+            BacktestResult,
+            list_backtest_results,
+            save_backtest_result,
+        )
+        from core.config import load_settings
+        from entry.workspace import init_workspace
+        from ledger import FeeConfig
+
+        initial_cash = 1_000_000
+
+        # 1) 已修复场景：peak day0=1050000 -> trough day1=945000 (-10%) -> day2=980000 -> day3=1040000 -> day4=1060000(首次>=1050000)
+        #    修复耗时 = 4 - 1 = 3 个交易日
+        days_rec = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"]
+        eq_rec = [1_050_000, 945_000, 980_000, 1_040_000, 1_060_000]
+        nav_rec = [
+            BacktestNavPoint(d, eq, 0, eq, 0, 0, (eq / initial_cash - 1.0) * 100.0)
+            for d, eq in zip(days_rec, eq_rec)
+        ]
+        m_rec = compute_backtest_metrics(initial_cash, nav_rec, [])
+        self.assertEqual(m_rec.max_drawdown_pct, 10.0)
+        self.assertEqual(m_rec.max_drawdown_start, "2026-01-05")
+        self.assertEqual(m_rec.max_drawdown_end, "2026-01-06")
+        self.assertEqual(m_rec.max_drawdown_recovery_days, 3)
+        self.assertEqual(m_rec.max_underwater_days, 3)
+        self.assertEqual(BacktestMetrics.from_dict(m_rec.to_dict()).max_drawdown_recovery_days, 3)
+
+        # 2) 截至期末未修复场景 -> 返回 None（严禁静默填零）
+        eq_unrec = [1_050_000, 945_000, 960_000, 980_000, 1_000_000]
+        nav_unrec = [
+            BacktestNavPoint(d, eq, 0, eq, 0, 0, (eq / initial_cash - 1.0) * 100.0)
+            for d, eq in zip(days_rec, eq_unrec)
+        ]
+        m_unrec = compute_backtest_metrics(initial_cash, nav_unrec, [])
+        self.assertEqual(m_unrec.max_drawdown_pct, 10.0)
+        self.assertIsNone(m_unrec.max_drawdown_recovery_days)
+        self.assertEqual(m_unrec.max_underwater_days, 4)
+        self.assertIsNone(BacktestMetrics.from_dict(m_unrec.to_dict()).max_drawdown_recovery_days)
+
+        # 3) 零回撤（单调上涨）-> max_drawdown_recovery_days = 0
+        eq_up = [1_010_000, 1_020_000, 1_030_000]
+        nav_up = [
+            BacktestNavPoint(d, eq, 0, eq, 0, 0, (eq / initial_cash - 1.0) * 100.0)
+            for d, eq in zip(days_rec[:3], eq_up)
+        ]
+        m_up = compute_backtest_metrics(initial_cash, nav_up, [])
+        self.assertEqual(m_up.max_drawdown_pct, 0.0)
+        self.assertEqual(m_up.max_drawdown_recovery_days, 0)
+
+        # 4) 旧版 metrics 字典缺少 max_drawdown_recovery_days 安全反序列化为 None；
+        #    list_backtest_results 对旧 bt_*.json 零重算从 nav_series 推导修复天数并透传新版家族字段
+        legacy_m = m_rec.to_dict()
+        legacy_m.pop("max_drawdown_recovery_days", None)
+        self.assertIsNone(BacktestMetrics.from_dict(legacy_m).max_drawdown_recovery_days)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_mdd_rec"
+            init_workspace(root)
+            settings = load_settings(root)
+
+            # 新版含 family_* 的 bt_*.json
+            bt_new = BacktestResult(
+                backtest_id="bt_fam_new_01",
+                mode="panel_vectorized",
+                backend="python",
+                strategy_id="strat_core_v1",
+                strategy_version="1.0.0",
+                strategy_name="演示核心策略",
+                strategy_category="multifactor",
+                execution_price_mode="open",
+                start_date=days_rec[0],
+                end_date=days_rec[-1],
+                generated_at=datetime(2026, 1, 10, 10, 0, tzinfo=SHANGHAI),
+                universe_count=100,
+                has_delisted_stocks=False,
+                delisted_symbol_count=0,
+                initial_cash_cents=initial_cash,
+                fees={"commission_rate_bps": 1.0, "min_commission_cents": 500, "stamp_tax_rate_bps": 5.0, "slippage_bps": 10.0},
+                params={"top_n": 15},
+                metrics=m_rec,
+                nav_series=nav_rec,
+                trades=[],
+                benchmarks=[],
+                family_id="demo_family",
+                family_name="演示多因子母策略",
+                family_desc="等权合成演示母策略",
+                variant_label="核心·15股进攻",
+                is_extension=True,
+                variant_order=1,
+            )
+            save_backtest_result(settings, bt_new)
+
+            # 旧版不含 max_drawdown_recovery_days / family_* 的 bt_*.json（含已修复与未修复各一份）
+            for bid, nav_pts in (("bt_legacy_recovered", nav_rec), ("bt_legacy_unrecovered", nav_unrec)):
+                legacy_doc = {
+                    "backtest_id": bid,
+                    "mode": "panel_vectorized",
+                    "backend": "python",
+                    "strategy_id": f"legacy_{bid}",
+                    "start_date": days_rec[0],
+                    "end_date": days_rec[-1],
+                    "initial_cash_cents": initial_cash,
+                    "fees": {"slippage_bps": 10.0},
+                    "metrics": {
+                        "trading_days": len(nav_pts),
+                        "total_return_pct": nav_pts[-1].total_return_pct,
+                        "annualized_return_pct": 12.0,
+                        "max_drawdown_pct": 10.0,
+                        "sharpe_ratio": 1.1,
+                    },
+                    "nav_series": [p.to_dict() for p in nav_pts],
+                    "generated_at": "2026-01-10T10:00:00+08:00",
+                }
+                (root / "data" / "backtests" / f"{bid}.json").write_text(
+                    json.dumps(legacy_doc, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+
+            listed = {item["backtest_id"]: item for item in list_backtest_results(settings)}
+            self.assertEqual(listed["bt_fam_new_01"]["family_id"], "demo_family")
+            self.assertEqual(listed["bt_fam_new_01"]["family_name"], "演示多因子母策略")
+            self.assertEqual(listed["bt_fam_new_01"]["variant_label"], "核心·15股进攻")
+            self.assertEqual(listed["bt_fam_new_01"]["variant_order"], 1)
+            self.assertIs(listed["bt_fam_new_01"]["is_extension"], True)
+            self.assertEqual(listed["bt_fam_new_01"]["max_drawdown_recovery_days"], 3)
+
+            # 旧档案零重算从 nav_series 推导出修复天数与最长水下天数，且缺失 is_extension 保持 None 供策略 META 回退
+            self.assertEqual(listed["bt_legacy_recovered"]["max_drawdown_recovery_days"], 3)
+            self.assertEqual(listed["bt_legacy_recovered"]["max_underwater_days"], 3)
+            self.assertIsNone(listed["bt_legacy_recovered"]["is_extension"])
+            self.assertIsNone(listed["bt_legacy_unrecovered"]["max_drawdown_recovery_days"])
+            self.assertEqual(listed["bt_legacy_unrecovered"]["max_underwater_days"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

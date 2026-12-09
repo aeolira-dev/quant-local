@@ -707,18 +707,20 @@ class BacktestReportAndHubTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 批量零重算补导全部历史 bt_*.json 并刷新回测中心
+            # 批量零重算补导全部历史 bt_*.json 并刷新回测中心（3 份均导出详报，但 2x 伴生行自动折叠进 1x 主行）
             res = execute_backtest_report(settings, backfill_missing=True)
             self.assertEqual(res["mode"], "hub_only")
             self.assertEqual(res["backfilled_count"], 3)
-            self.assertEqual(res["backtest_records_count"], 3)
-            self.assertEqual(res["with_report_count"], 3)
+            self.assertEqual(res["backtest_records_count"], 2)
+            self.assertEqual(res["with_report_count"], 2)
 
             ctx = build_sanitize_context(settings, include_account_amounts=False)
             rep_1x_path = root / "data" / "backtests" / "reports" / "bt_demo_momentum_liquid_1x.html"
+            rep_2x_path = root / "data" / "backtests" / "reports" / "bt_demo_momentum_liquid_2x.html"
             rep_leg_path = root / "data" / "backtests" / "reports" / f"{legacy_id}.html"
             hub_path = root / "data" / "backtests" / "index.html"
             self.assertTrue(rep_1x_path.is_file())
+            self.assertTrue(rep_2x_path.is_file())
             self.assertTrue(rep_leg_path.is_file())
             self.assertTrue(hub_path.is_file())
 
@@ -734,16 +736,24 @@ class BacktestReportAndHubTests(unittest.TestCase):
                 self.assertNotIn("100000000", doc_text)
                 self.assertNotIn("150000", doc_text)
 
-            # 首屏卡片、SVG 曲线、逐年/月度矩阵、5 基准与 2x 滑点配对均存在
+            # 2x 伴生行不再独立占行，而是折叠为 1x 主行收益率单元格内的可点击压测链接
+            self.assertNotIn('data-record-id="bt_demo_momentum_liquid_2x"', html_hub)
+            self.assertIn('data-record-id="bt_demo_momentum_liquid_1x"', html_hub)
+            self.assertIn('class="stress-link" href="reports/bt_demo_momentum_liquid_2x.html"', html_hub)
+            self.assertIn("2×滑点(20bp):", html_hub)
+
+            # 首屏卡片、SVG 曲线、逐年/月度矩阵、5 基准与 2x 滑点配对均存在，且严格遵循 1→6 章节顺序
             self.assertIn("<svg", html_1x)
             self.assertIn("中证1000全收益", html_1x)
             self.assertIn("沪深300", html_1x)
             self.assertIn("2024", html_1x)
             self.assertIn("2025", html_1x)
             self.assertIn("2×", html_1x)
-            # 历史旧档案无报错回退 other 分类
+            self.assertEqual(html_1x.count('data-sync-group="bt-nav-dd"'), 2)
+            # 历史旧档案无 family_* / sortino / calmar 无报错回退 other 分类且不填零
             self.assertIn("其他 / 未分类", html_leg)
             self.assertIn("legacy_unregistered_strat", html_hub)
+            self.assertIn("索提诺 — · 卡玛 —", html_hub)
             # 确认未在空白 reports/ 中凭空创建模拟盘看板（隔离约束）
             self.assertEqual(list((root / "reports").glob("*.html")), [])
 
@@ -909,6 +919,228 @@ class BacktestReportAndHubTests(unittest.TestCase):
             self.assertIn("../research/multifactor_reports/index.html", hub_html)
             self.assertIn('data-subpage-panel="timing_rotation"', hub_html)
             self.assertIn("../research/timing_notes.html", hub_html)
+            # 4) 未跑回测的内置示例策略空分类（趋势动量 / trend_momentum）自动隐藏，不渲染 0 条空标签
+            self.assertNotIn("趋势动量", hub_html)
+            self.assertNotIn('data-cat-tab="trend_momentum"', hub_html)
+
+    def test_hub_excel_family_rowspan_extensions_metrics_benchmark_overlay_and_empty_tab_hiding(self) -> None:
+        """端到端校验：策略 META 家族字段校验、config.toml [strategy_families] 归组、Excel 合并大格 rowspan、
+        可折叠拓展区、核心指标列（修复天数/Sortino/Calmar）、默认仅展示 bt_* 开关及本地 parquet 基准虚线叠加。"""
+        import re
+        import polars as pl
+        from strategies.registry import StrategyRegistryError, validate_strategy
+
+        # 1) 验证策略 META 放行可选家族元数据并对非法类型报错
+        good_meta = {
+            "id": "demo_family_core",
+            "name": "演示家族核心版",
+            "version": "1.0.0",
+            "visibility": "private",
+            "description": "演示家族核心策略",
+            "schedule": {"draft": "post_close", "confirm": "none"},
+            "factors": [],
+            "datasets": ["daily_bars"],
+            "params": {"top_n": 15},
+            "uses_ai_evidence": False,
+            "category": "multifactor",
+            "family_id": "demo_funnel",
+            "family_name": "演示漏斗家族",
+            "family_desc": "等权漏斗多因子选股母策略",
+            "variant_label": "漏斗·15股进攻",
+            "is_extension": False,
+            "variant_order": 1,
+        }
+        spec_ok = validate_strategy(
+            good_meta,
+            screen_post_close=lambda ctx, params: [],
+            expected_visibility="private",
+            source_path=Path("/tmp/demo_family_core.py"),
+            source_sha256="a" * 64,
+        )
+        self.assertEqual(spec_ok.family_id, "demo_funnel")
+        self.assertEqual(spec_ok.variant_label, "漏斗·15股进攻")
+        self.assertEqual(spec_ok.variant_order, 1)
+        self.assertFalse(spec_ok.is_extension)
+
+        bad_meta = dict(good_meta, is_extension="yes")
+        with self.assertRaises(StrategyRegistryError):
+            validate_strategy(
+                bad_meta,
+                screen_post_close=lambda ctx, params: [],
+                expected_visibility="private",
+                source_path=Path("/tmp/demo_bad.py"),
+                source_sha256="b" * 64,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_excel_hub"
+            init_workspace(root)
+            cfg = root / "config.toml"
+            cfg.write_text(
+                cfg.read_text(encoding="utf-8")
+                + '\n[strategy_families.demo_funnel]\n'
+                + 'family_name = "演示漏斗家族"\n'
+                + 'family_desc = "等权漏斗多因子核心母策略"\n'
+                + 'category = "multifactor"\n'
+                + '\n[strategy_families.demo_funnel.variants.strat_funnel_15]\n'
+                + 'variant_label = "漏斗·15股进攻"\n'
+                + 'variant_order = 1\n'
+                + 'is_extension = false\n'
+                + '\n[strategy_families.demo_funnel.variants.strat_funnel_timing40]\n'
+                + 'variant_label = "漏斗·均线40%保底"\n'
+                + 'variant_order = 2\n'
+                + 'is_extension = false\n'
+                + '\n[strategy_families.demo_funnel.variants.strat_funnel_ablation]\n'
+                + 'variant_label = "漏斗·对照消融微调"\n'
+                + 'variant_order = 10\n'
+                + 'is_extension = true\n',
+                encoding="utf-8",
+            )
+            settings = load_settings(root)
+
+            from dataclasses import replace as dc_replace
+
+            # 2) 构造同一家族下 2 个核心版本（其中一个是 timing_rotation 控仓变体，应被统一归入家族唯一主分类 multifactor）
+            #    + 1 个 is_extension=True 拓展变体（且构造未修复回撤边界）+ 1 份 2x 伴生压测 + 1 份 mfstudy_*
+            bt_core1_1x = _make_sample_backtest_result(
+                backtest_id="bt_funnel_15_1x",
+                strategy_id="strat_funnel_15",
+                strategy_name="演示漏斗15股",
+                strategy_category="multifactor",
+                slippage_bps=10.0,
+                return_scale=1.0,
+            )
+            bt_core1_1x.metrics = dc_replace(
+                bt_core1_1x.metrics,
+                max_drawdown_recovery_days=18,
+                max_underwater_days=26,
+                sortino_ratio=1.92,
+                calmar_ratio=1.45,
+            )
+
+            bt_core1_2x = _make_sample_backtest_result(
+                backtest_id="bt_funnel_15_2x",
+                strategy_id="strat_funnel_15",
+                strategy_name="演示漏斗15股",
+                strategy_category="multifactor",
+                slippage_bps=20.0,
+                return_scale=0.85,
+            )
+
+            bt_core2 = _make_sample_backtest_result(
+                backtest_id="bt_funnel_timing40_1x",
+                strategy_id="strat_funnel_timing40",
+                strategy_name="演示漏斗择时40%保底",
+                strategy_category="timing_rotation",
+                slippage_bps=10.0,
+                return_scale=0.92,
+            )
+            bt_core2.metrics = dc_replace(
+                bt_core2.metrics,
+                max_drawdown_recovery_days=12,
+                max_underwater_days=19,
+                sortino_ratio=2.15,
+                calmar_ratio=1.88,
+            )
+
+            bt_ext = _make_sample_backtest_result(
+                backtest_id="bt_funnel_ablation_1x",
+                strategy_id="strat_funnel_ablation",
+                strategy_name="演示漏斗消融对照",
+                strategy_category="multifactor",
+                slippage_bps=10.0,
+                return_scale=0.70,
+            )
+            bt_ext.metrics = dc_replace(
+                bt_ext.metrics,
+                max_drawdown_recovery_days=None,
+                max_underwater_days=42,
+                sortino_ratio=None,
+                calmar_ratio=0.62,
+            )
+
+            for bt_item in (bt_core1_1x, bt_core1_2x, bt_core2, bt_ext):
+                save_backtest_result(settings, bt_item)
+
+            mf_payload = _make_sample_multifactor_study_payload()
+            save_multifactor_study_record(settings, mf_payload)
+            execute_research_multifactor_report(settings, study_id=mf_payload["study_id"])
+
+            # 3) 写入本地 data/history/aux/board_index_bars/year=2024.parquet 与 year=2025.parquet，验证零重算基准虚线叠加
+            bb_dir = root / "data" / "history" / "aux" / "board_index_bars"
+            bb_dir.mkdir(parents=True, exist_ok=True)
+            rows_2024: list[dict] = []
+            rows_2025: list[dict] = []
+            for idx, pt in enumerate(bt_core1_1x.nav_series):
+                d = pt.trading_day
+                target = rows_2024 if d.startswith("2024-") else rows_2025
+                target.append({"board_code": "H00852.CSI", "trade_date": d, "close": 5000.0 + idx * 12.0})
+                target.append({"board_code": "H00300.CSI", "trade_date": d, "close": 4000.0 + idx * 6.0})
+            if rows_2024:
+                pl.DataFrame(rows_2024).write_parquet(bb_dir / "year=2024.parquet")
+            if rows_2025:
+                pl.DataFrame(rows_2025).write_parquet(bb_dir / "year=2025.parquet")
+
+            res = execute_backtest_report(settings, backfill_missing=True)
+            # 4 份 bt_* 全部导出离线报告，其中 1 份 2x 伴生行被自动折叠 -> 主表 3 条 bt_* + 1 条 mfstudy_*
+            self.assertEqual(res["backfilled_count"], 4)
+            self.assertEqual(res["backtest_records_count"], 3)
+
+            hub_html = (root / "data" / "backtests" / "index.html").read_text(encoding="utf-8")
+            rep_core1_html = (root / "data" / "backtests" / "reports" / "bt_funnel_15_1x.html").read_text(encoding="utf-8")
+
+            # A) Excel 合并大格 rowspan：demo_funnel 有 2 个核心行 + 1 个拓展折叠开关行 -> 初始 rowspan="3"
+            self.assertIn('<tbody class="family-group" data-family="demo_funnel" data-category="multifactor"', hub_html)
+            self.assertIn('<td class="cell-family" rowspan="3"><div class="fam-name">演示漏斗家族</div>', hub_html)
+            self.assertIn('<td class="cell-category" rowspan="3"><span class="badge b-cat">多因子策略</span></td>', hub_html)
+            # 确认同一家族内定时变体已统一归入 multifactor，不再拆出 timing_rotation 空标签或多余家族
+            self.assertNotIn('data-cat-tab="timing_rotation"', hub_html)
+            self.assertNotIn('data-cat-tab="trend_momentum"', hub_html)
+            # 核心版本按 variant_order 排定顺序：漏斗·15股进攻 在 漏斗·均线40%保底 之前
+            pos_v1 = hub_html.find("漏斗·15股进攻")
+            pos_v2 = hub_html.find("漏斗·均线40%保底")
+            self.assertGreater(pos_v1, 0)
+            self.assertGreater(pos_v2, pos_v1)
+            # 可折叠拓展区开关行 + 默认 hidden 的拓展行
+            self.assertIn("▶ 展开微调与对照拓展（1 项）", hub_html)
+            self.assertIn('class="ext-row" data-hub-row="1" data-record-id="bt_funnel_ablation_1x"', hub_html)
+            self.assertIn('data-extension="1"', hub_html)
+
+            # B) 核心 8 列内容：2x 折叠进 1x 收益率栏、已修复与未修复回撤、Sortino/Calmar（缺数显示 —）
+            self.assertNotIn('data-record-id="bt_funnel_15_2x"', hub_html)
+            self.assertIn('class="stress-link" href="reports/bt_funnel_15_2x.html"', hub_html)
+            self.assertIn("修复 18 交易日 · 最长水下 26 日", hub_html)
+            self.assertIn("截至期末未修复 · 最长水下 42 日", hub_html)
+            self.assertIn("索提诺 +1.92 · 卡玛 +1.45", hub_html)
+            self.assertIn("索提诺 — · 卡玛 +0.62", hub_html)
+            self.assertIn("查看详报", hub_html)
+
+            # C) 默认策略回测筛选开关（含多因子研究草案默认未勾选，但多因子草案及附属研究子页入口均完整保留）
+            self.assertIn('id="hub-include-mf"', hub_html)
+            self.assertNotIn('id="hub-include-mf" checked', hub_html)
+            self.assertIn("含多因子研究草案", hub_html)
+            self.assertIn("多因子合成研究方案", hub_html)
+            self.assertIn('data-subpage-panel="multifactor"', hub_html)
+
+            # D) 单策略详报图 2A 已从本地 board_index_bars/*.parquet 自动叠加 H00852.CSI 与 H00300.CSI 虚线并归一化为 1.000
+            chart_jsons = [
+                json.loads(m)
+                for m in re.findall(r'<script type="application/json" class="chart-data">(.*?)</script>', rep_core1_html, re.S)
+            ]
+            self.assertEqual(len(chart_jsons), 2)
+            self.assertEqual(len(chart_jsons[0]["series"]), 3)
+            self.assertEqual(chart_jsons[0]["series"][1]["values"][0], 1.0)
+            self.assertEqual(chart_jsons[0]["series"][2]["values"][0], 1.0)
+            self.assertIn("H00852.CSI", rep_core1_html)
+            self.assertIn("H00300.CSI", rep_core1_html)
+            self.assertIn('data-category-slot="multifactor"', rep_core1_html)
+
+            # E) 脱敏零泄漏与零外链验证
+            ctx = build_sanitize_context(settings, include_account_amounts=False)
+            for txt in (hub_html, rep_core1_html):
+                self.assertEqual(find_leaks(txt, ctx), [])
+                self.assertNotIn("http://", txt)
+                self.assertNotIn("https://", txt)
 
 
 class FullSiteUnifiedPortalEndToEndTests(unittest.TestCase):

@@ -2132,15 +2132,15 @@ def _render_sec6_gates_and_limitations(view: MultiFactorReportView) -> str:
 
 
 _CSS = """
-:root{color-scheme:light;--ink:#0f172a;--ink2:#334155;--ink3:#64748b;--line:#e2e8f0;--bg:#f5f7fa;--card:#ffffff;--up:#e11d48;--down:#16a34a;--gold:#b45309;--goldbg:#fffbeb;--blue:#2563eb}
+:root{color-scheme:light;--ink:#0f172a;--ink2:#334155;--ink3:#64748b;--line:#e2e8f0;--bg:#f5f7fa;--card:#ffffff;--up:#e11d48;--down:#16a34a;--gold:#b45309;--goldbg:#fffbeb;--blue:#2563eb;--amber:#d97706}
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);line-height:1.7;font-size:14.2px;padding:0 0 56px}
-.wrap{max-width:1280px;margin:0 auto;padding:24px 18px 0}
-header.hero{background:linear-gradient(135deg,#0f172a 0%,#1e293b 55%,#7f1d1d 100%);color:#fff;border-radius:16px;padding:26px 28px;box-shadow:0 10px 28px rgba(15,23,42,.18);margin-bottom:16px}
+.wrap{max-width:1280px;margin:0 auto;padding:20px 18px 0}
+header.hero{background:linear-gradient(135deg,#0f172a 0%,#1e3a8a 100%);color:#fff;border-radius:16px;padding:24px 28px;box-shadow:0 10px 28px rgba(15,23,42,.18);margin-bottom:16px}
 header.hero.v-pass{background:linear-gradient(135deg,#0f172a 0%,#064e3b 100%)}
 header.hero.v-watch{background:linear-gradient(135deg,#0f172a 0%,#1e3a8a 100%)}
 header.hero.v-reject{background:linear-gradient(135deg,#0f172a 0%,#7f1d1d 100%)}
-header.hero .brand{font-size:12.5px;letter-spacing:1.5px;color:#cbd5e1;font-weight:700;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header.hero .brand{font-size:12.5px;letter-spacing:1.4px;color:#cbd5e1;font-weight:700;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 header.hero h1{margin:8px 0 6px;font-size:24px;font-weight:800;color:#fff;line-height:1.35}
 header.hero .meta{font-size:13px;color:#cbd5e1;margin-top:8px;line-height:1.85}
 header.hero .meta b{color:#fff}
@@ -2151,6 +2151,7 @@ header.hero code{background:rgba(255,255,255,.12);color:#fef3c7;border:1px solid
 .hero-flaws b{color:#fecaca}
 .hero-flaws ul{margin:4px 0 0 18px}
 .pill{display:inline-block;font-size:11.5px;font-weight:700;padding:2px 9px;border-radius:999px}
+.pill-cat{background:#dbeafe;color:#1e3a8a}
 .pill-safe{background:rgba(255,255,255,.16);color:#fef3c7}
 .pill-verdict{background:#fef08a;color:#111827}
 .profit-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 12px}
@@ -2159,8 +2160,8 @@ header.hero code{background:rgba(255,255,255,.12);color:#fef3c7;border:1px solid
 .profit-card.gold-top{border-top-color:#d97706;background:linear-gradient(180deg,#fffdf5,#ffffff)}
 .profit-card.blue-top{border-top-color:#2563eb;background:linear-gradient(180deg,#f8fbff,#ffffff)}
 .profit-card .pc-k{font-size:12px;font-weight:700;color:var(--ink3);margin-bottom:6px;line-height:1.4}
-.profit-card .pc-v{font-size:25px;font-weight:800;letter-spacing:-.4px;line-height:1.2;color:var(--ink);display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
-.profit-card .pc-v .pc-sub-badge{font-size:12.2px;font-weight:700;padding:2px 7px;border-radius:5px;background:#f1f5f9;color:var(--ink2)}
+.profit-card .pc-v{font-size:24px;font-weight:800;letter-spacing:-.4px;line-height:1.2;color:var(--ink);display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.profit-card .pc-v .pc-sub-badge{font-size:12px;font-weight:700;padding:2px 7px;border-radius:5px;background:#f1f5f9;color:var(--ink2)}
 .profit-card .pc-sub{font-size:12.2px;color:var(--ink2);margin-top:8px;line-height:1.55;overflow-wrap:anywhere}
 .profit-card .pc-sub2{font-size:11.6px;color:var(--ink3);margin-top:3px;line-height:1.45;overflow-wrap:anywhere}
 .stats-ribbon{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:0 0 14px}

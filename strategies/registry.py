@@ -97,6 +97,38 @@ class StrategySpec:
     rebalance_mode: str | None = None
     param_labels: dict[str, tuple[str, str]] = field(default_factory=dict)
     category: str | None = None
+    family_id: str | None = None
+    family_name: str | None = None
+    family_desc: str | None = None
+    variant_label: str | None = None
+    is_extension: bool = False
+    variant_order: int | None = None
+
+
+def _normalize_optional_single_line(
+    raw: Any,
+    field_name: str,
+    *,
+    max_len: int = 128,
+    forbid_slashes: bool = False,
+    allow_empty_as_none: bool = False,
+) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise StrategyRegistryError(f"META.{field_name} 必须为字符串或 None，收到: {raw!r}")
+    cleaned = raw.strip()
+    if not cleaned:
+        if allow_empty_as_none:
+            return None
+        raise StrategyRegistryError(f"META.{field_name} 不能为空字符串")
+    if len(cleaned) > max_len:
+        raise StrategyRegistryError(f"META.{field_name} 长度不能超过 {max_len} 个字符")
+    if any(ch in cleaned for ch in ("\r", "\n", "\t")) or any(ord(ch) < 32 for ch in cleaned):
+        raise StrategyRegistryError(f"META.{field_name} 不能包含控制字符")
+    if forbid_slashes and any(ch in cleaned for ch in ("/", "\\")):
+        raise StrategyRegistryError(f"META.{field_name} 不能包含路径分隔符")
+    return cleaned
 
 
 def validate_strategy(
@@ -210,6 +242,31 @@ def validate_strategy(
     except ValueError as exc:
         raise StrategyRegistryError(f"策略 {sid} 的 META.category 无效: {exc}") from exc
 
+    family_id = _normalize_optional_single_line(
+        meta.get("family_id"), "family_id", max_len=64, forbid_slashes=True
+    )
+    family_name = _normalize_optional_single_line(meta.get("family_name"), "family_name", max_len=128)
+    family_desc = _normalize_optional_single_line(
+        meta.get("family_desc"), "family_desc", max_len=240, allow_empty_as_none=True
+    )
+    variant_label = _normalize_optional_single_line(meta.get("variant_label"), "variant_label", max_len=128)
+
+    raw_is_ext = meta.get("is_extension")
+    if raw_is_ext is None:
+        is_extension = False
+    elif type(raw_is_ext) is bool:
+        is_extension = raw_is_ext
+    else:
+        raise StrategyRegistryError(f"META.is_extension 必须为布尔值: {raw_is_ext!r}")
+
+    raw_vorder = meta.get("variant_order")
+    if raw_vorder is None:
+        variant_order: int | None = None
+    elif not isinstance(raw_vorder, bool) and isinstance(raw_vorder, int):
+        variant_order = raw_vorder
+    else:
+        raise StrategyRegistryError(f"META.variant_order 必须为整数: {raw_vorder!r}")
+
     return StrategySpec(
         id=sid,
         name=meta["name"].strip(),
@@ -231,6 +288,12 @@ def validate_strategy(
         rebalance_mode=rebalance_mode,
         param_labels=param_labels,
         category=category,
+        family_id=family_id,
+        family_name=family_name,
+        family_desc=family_desc,
+        variant_label=variant_label,
+        is_extension=is_extension,
+        variant_order=variant_order,
     )
 
 

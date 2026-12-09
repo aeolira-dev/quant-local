@@ -11,8 +11,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime
 import html
 import json
 import math
@@ -29,7 +29,11 @@ from core.models import (
     GAP_CODES,
     NATIVE_MULTIFACTOR_CATEGORY,
 )
-from report.charts import render_line_chart_svg
+from report.charts import (
+    CHART_INTERACTIVE_CSS,
+    CHART_SYNC_SCRIPT,
+    render_line_chart_svg,
+)
 from report.sanitize import (
     ReportError,
     SanitizeContext,
@@ -138,6 +142,12 @@ _MF_VERDICT_BADGES: dict[str, tuple[str, str]] = {
 BacktestHubDataProvider = Callable[[Settings], Mapping[str, Any]]
 _BACKTEST_HUB_PROVIDER: BacktestHubDataProvider | None = None
 
+BenchmarkBarsProvider = Callable[
+    [Settings, Sequence[str], str, str],
+    Mapping[str, Sequence[Mapping[str, Any]]],
+]
+_BENCHMARK_BARS_PROVIDER: BenchmarkBarsProvider | None = None
+
 
 def register_backtest_hub_provider(provider: BacktestHubDataProvider) -> None:
     """由上层入口装配注册只读历史回测中心数据提供者，严守 report/ 单向依赖红线。"""
@@ -148,6 +158,17 @@ def register_backtest_hub_provider(provider: BacktestHubDataProvider) -> None:
 def get_backtest_hub_provider() -> BacktestHubDataProvider | None:
     """返回已注册的只读历史回测中心数据提供者（未注册返回 None）。"""
     return _BACKTEST_HUB_PROVIDER
+
+
+def register_benchmark_bars_provider(provider: BenchmarkBarsProvider) -> None:
+    """由上层入口装配注册本地基准指数日线只读提供者（供图 1A 叠加基准曲线，严守 report/ 单向依赖）。"""
+    global _BENCHMARK_BARS_PROVIDER
+    _BENCHMARK_BARS_PROVIDER = provider
+
+
+def get_benchmark_bars_provider() -> BenchmarkBarsProvider | None:
+    """返回已注册的本地基准指数日线只读提供者（未注册返回 None）。"""
+    return _BENCHMARK_BARS_PROVIDER
 
 
 def _esc(val: Any) -> str:
@@ -450,6 +471,182 @@ def _downsample_curve(points: list[tuple[str, float]], *, max_points: int = 360)
     return [points[i] for i in sorted(selected)]
 
 
+def _downsample_aligned_curves(
+    nav_pts: list[tuple[str, float]],
+    dd_pts: list[tuple[str, float]],
+    *,
+    max_points: int = 360,
+) -> tuple[list[tuple[str, float]], list[tuple[str, float]]]:
+    """对净值曲线与水下回撤曲线执行联合下采样，确保两图共享完全一致的交易日 x_labels 以保证联动竖线像素级对齐。"""
+    n = min(len(nav_pts), len(dd_pts))
+    if n <= max_points:
+        return nav_pts[:n], dd_pts[:n]
+    step = max(1, (n - 2) // (max_points - 2))
+    selected = {0, n - 1}
+    for i in range(0, n, step):
+        selected.add(i)
+    selected.add(min(range(n), key=lambda idx: nav_pts[idx][1]))
+    selected.add(max(range(n), key=lambda idx: nav_pts[idx][1]))
+    selected.add(min(range(n), key=lambda idx: dd_pts[idx][1]))
+    selected.add(max(range(n), key=lambda idx: dd_pts[idx][1]))
+    indices = sorted(selected)
+    return [nav_pts[i] for i in indices], [dd_pts[i] for i in indices]
+
+
+def _derive_drawdown_stats_from_nav(
+    nav_series: Sequence[Mapping[str, Any]],
+    initial_cash_cents: float,
+) -> tuple[str | None, str | None, int | None, int | None]:
+    """从原始 nav_series 纯标准库推导 (max_drawdown_start, max_drawdown_end, max_drawdown_recovery_days, max_underwater_days)。"""
+    if not nav_series or initial_cash_cents <= 0.0:
+        return None, None, None, None
+    ordered = sorted(
+        (p for p in nav_series if isinstance(p, Mapping) and p.get("trading_day")),
+        key=lambda p: str(p["trading_day"]),
+    )
+    if not ordered:
+        return None, None, None, None
+
+    vals: list[tuple[str, float]] = []
+    use_equity = all(_opt_float(p.get("equity_cents")) is not None for p in ordered)
+    if use_equity:
+        peak_val = float(initial_cash_cents)
+        for p in ordered:
+            eq = _opt_float(p.get("equity_cents"))
+            if eq is not None:
+                vals.append((str(p["trading_day"]), eq))
+    else:
+        peak_val = 1.0
+        for p in ordered:
+            eq = _opt_float(p.get("equity_cents"))
+            tot = _opt_float(p.get("total_return_pct"))
+            if eq is not None:
+                v = eq / initial_cash_cents
+            elif tot is not None:
+                v = 1.0 + tot / 100.0
+            else:
+                continue
+            if math.isfinite(v):
+                vals.append((str(p["trading_day"]), v))
+    if not vals:
+        return None, None, None, None
+
+    peak_day: str | None = vals[0][0]
+    max_dd = 0.0
+    dd_start: str | None = None
+    dd_end: str | None = None
+    dd_peak_val = peak_val
+    dd_end_idx: int | None = None
+    cur_uw = 0
+    max_uw = 0
+    for idx, (day, v) in enumerate(vals):
+        if v >= peak_val:
+            if v > peak_val:
+                peak_val = v
+                peak_day = day
+            cur_uw = 0
+        elif peak_val > 0.0:
+            cur_uw += 1
+            if cur_uw > max_uw:
+                max_uw = cur_uw
+            dd = (1.0 - v / peak_val) * 100.0
+            if dd > max_dd:
+                max_dd = dd
+                dd_start = peak_day
+                dd_end = day
+                dd_peak_val = peak_val
+                dd_end_idx = idx
+
+    dd_rec: int | None = None
+    if dd_end_idx is None:
+        dd_rec = 0
+    else:
+        for j in range(dd_end_idx + 1, len(vals)):
+            if vals[j][1] >= dd_peak_val:
+                dd_rec = j - dd_end_idx
+                break
+    return dd_start, dd_end, dd_rec, max_uw
+
+
+def _select_overlay_benchmark_specs(
+    benchmarks: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, str, bool]]:
+    """选出图 1A 可叠加的基准指数规格 [(board_code, display_name, is_primary), ...]（最多 2 条）。"""
+    pb = _pick_primary_benchmark(benchmarks)
+    if pb is None:
+        return []
+    pb_code = str(pb.get("board_code") or "").strip().upper()
+    if not pb_code:
+        return []
+    pb_name = str(pb.get("name") or pb_code).strip() or pb_code
+    specs: list[tuple[str, str, bool]] = [(pb_code, pb_name, True)]
+
+    if pb_code != "H00300.CSI":
+        h300_name = "沪深300全收益"
+        for b in benchmarks:
+            if isinstance(b, Mapping) and str(b.get("board_code") or "").strip().upper() == "H00300.CSI":
+                cand_name = str(b.get("name") or "").strip()
+                if cand_name:
+                    h300_name = cand_name
+                break
+        specs.append(("H00300.CSI", h300_name, False))
+    return specs
+
+
+def _align_benchmark_curves(
+    nav_curve: Sequence[tuple[str, float]],
+    bench_specs: Sequence[tuple[str, str, bool]],
+    benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None,
+    *,
+    ctx: SanitizeContext,
+) -> tuple[dict[str, Any], ...]:
+    """将本地宽基指数收盘价按策略净值曲线交易日对齐并归一化为起点 1.000（缺数优雅降级跳过）。"""
+    if len(nav_curve) < 2 or not bench_specs or not isinstance(benchmark_bars_by_code, Mapping):
+        return ()
+
+    bars_upper: dict[str, Sequence[Mapping[str, Any]]] = {
+        str(k).strip().upper(): v
+        for k, v in benchmark_bars_by_code.items()
+        if str(k).strip() and isinstance(v, Sequence)
+    }
+    if not bars_upper:
+        return ()
+
+    nav_days = [str(d) for d, _ in nav_curve]
+    curves: list[dict[str, Any]] = []
+    for code, raw_name, is_primary in bench_specs:
+        rows = bars_upper.get(code.upper())
+        if not rows:
+            continue
+        close_by_day: dict[str, float] = {}
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            td = str(row.get("trade_date") or "").strip()
+            c_val = _opt_float(row.get("close"))
+            if td and c_val is not None and c_val > 0.0:
+                close_by_day[td] = c_val
+        aligned_days = [d for d in nav_days if d in close_by_day]
+        if len(aligned_days) < 2:
+            continue
+        base_close = close_by_day[aligned_days[0]]
+        if base_close <= 0.0:
+            continue
+        norm_pts = tuple((d, round(close_by_day[d] / base_close, 6)) for d in aligned_days)
+        clean_name = sanitize_text(raw_name, ctx)
+        curves.append(
+            {
+                "board_code": sanitize_text(code, ctx),
+                "name": clean_name,
+                "color": "#2563eb" if is_primary else "#64748b",
+                "stroke_width": 1.7 if is_primary else 1.5,
+                "is_primary": is_primary,
+                "points": norm_pts,
+            }
+        )
+    return tuple(curves)
+
+
 def _compute_nav_breakdowns(
     nav_series: Sequence[Mapping[str, Any]],
     initial_cash_cents: float,
@@ -594,13 +791,416 @@ def _compute_nav_breakdowns(
         )
 
     overall_avg_pos = round(sum(pos_counts) / len(pos_counts), 2) if pos_counts else None
+    ds_nav, ds_dd = _downsample_aligned_curves(nav_pts, dd_pts)
     return (
-        _downsample_curve(nav_pts),
-        _downsample_curve(dd_pts),
+        ds_nav,
+        ds_dd,
         yearly_breakdown,
         monthly_breakdown,
         overall_avg_pos,
     )
+
+
+def _resolve_category_slot_kind(cat_code: str, cat_label: str) -> str:
+    """将开放式策略分类路由至第 5 节品类专属剖析插槽（multifactor / timing_rotation / mainline_short / generic）。"""
+    code_l = (cat_code or "").strip().lower()
+    lbl = (cat_label or "").strip()
+    if code_l == NATIVE_MULTIFACTOR_CATEGORY or "多因子" in lbl:
+        return "multifactor"
+    if (
+        code_l == "timing_rotation"
+        or any(k in lbl for k in ("择时", "轮动"))
+        or any(k in code_l for k in ("timing", "rotation"))
+    ):
+        return "timing_rotation"
+    if (
+        code_l in ("mainline_short", "event_short", "short_term", "concept_short")
+        or any(k in lbl for k in ("主线", "短线", "打板", "接力", "一进二", "事件"))
+        or any(k in code_l for k in ("mainline", "short", "event"))
+    ):
+        return "mainline_short"
+    return "generic"
+
+
+def _compute_segment_metrics(
+    nav_pairs: Sequence[tuple[str, float]],
+    anchor_nav: float,
+    *,
+    label: str,
+    rf_annual: float = 0.02,
+) -> dict[str, Any] | None:
+    if not nav_pairs or anchor_nav <= 1e-12:
+        return None
+    n_days = len(nav_pairs)
+    end_nav = nav_pairs[-1][1]
+    tot_ret = (end_nav / anchor_nav - 1.0) * 100.0
+    if end_nav <= 0.0:
+        ann_ret = -100.0
+    else:
+        ann_ret = ((end_nav / anchor_nav) ** (TRADING_DAYS_PER_YEAR / n_days) - 1.0) * 100.0
+
+    peak = anchor_nav
+    max_dd = 0.0
+    dd_peak = anchor_nav
+    dd_end_idx: int | None = None
+    cur_uw = 0
+    max_uw = 0
+    daily_rets: list[float] = []
+    prev = anchor_nav
+    for idx, (_d, nv) in enumerate(nav_pairs):
+        if prev > 1e-12:
+            daily_rets.append(nv / prev - 1.0)
+        prev = nv
+        if nv >= peak:
+            if nv > peak:
+                peak = nv
+            cur_uw = 0
+        elif peak > 1e-12:
+            cur_uw += 1
+            if cur_uw > max_uw:
+                max_uw = cur_uw
+            dd = (1.0 - nv / peak) * 100.0
+            if dd > max_dd:
+                max_dd = dd
+                dd_peak = peak
+                dd_end_idx = idx
+
+    dd_rec: int | None = None
+    if dd_end_idx is None:
+        dd_rec = 0
+    else:
+        for j in range(dd_end_idx + 1, n_days):
+            if nav_pairs[j][1] >= dd_peak:
+                dd_rec = j - dd_end_idx
+                break
+
+    sharpe: float | None = None
+    sortino: float | None = None
+    if len(daily_rets) >= 2:
+        mean_r = sum(daily_rets) / len(daily_rets)
+        var_r = sum((r - mean_r) ** 2 for r in daily_rets) / (len(daily_rets) - 1)
+        std_r = math.sqrt(max(0.0, var_r))
+        rf_daily = (1.0 + rf_annual) ** (1.0 / TRADING_DAYS_PER_YEAR) - 1.0
+        if std_r > 1e-12:
+            sharpe = round(((mean_r - rf_daily) / std_r) * math.sqrt(TRADING_DAYS_PER_YEAR), 4)
+        ds_std = math.sqrt(sum(min(0.0, r - rf_daily) ** 2 for r in daily_rets) / len(daily_rets))
+        if ds_std > 1e-12:
+            sortino = round(((mean_r - rf_daily) / ds_std) * math.sqrt(TRADING_DAYS_PER_YEAR), 4)
+    calmar = round(ann_ret / max_dd, 4) if max_dd > 1e-9 else None
+    return {
+        "label": label,
+        "start_date": nav_pairs[0][0],
+        "end_date": nav_pairs[-1][0],
+        "trading_days": n_days,
+        "total_return_pct": round(tot_ret, 4),
+        "annualized_return_pct": round(ann_ret, 4),
+        "max_drawdown_pct": round(max_dd, 4),
+        "max_drawdown_recovery_days": dd_rec,
+        "max_underwater_days": max_uw,
+        "sharpe_ratio": sharpe,
+        "sortino_ratio": sortino,
+        "calmar_ratio": calmar,
+    }
+
+
+def _compute_stage_breakdown(
+    nav_series: Sequence[Mapping[str, Any]],
+    initial_cash_cents: float,
+    *,
+    rf_annual: float = 0.02,
+) -> tuple[dict[str, Any], ...]:
+    """当回测跨度 >= 4 年时，基于 nav_series 自动拆出前半段与后半段简明对照（零绝对金额）。"""
+    if not nav_series or initial_cash_cents <= 0.0:
+        return ()
+    ordered = sorted(
+        (p for p in nav_series if isinstance(p, Mapping) and p.get("trading_day")),
+        key=lambda p: str(p["trading_day"]),
+    )
+    pairs: list[tuple[str, float]] = []
+    for pt in ordered:
+        d = str(pt["trading_day"])
+        eq = _opt_float(pt.get("equity_cents"))
+        tot = _opt_float(pt.get("total_return_pct"))
+        if eq is not None and eq >= 0.0:
+            nav = eq / initial_cash_cents
+        elif tot is not None:
+            nav = 1.0 + tot / 100.0
+        else:
+            continue
+        if math.isfinite(nav):
+            pairs.append((d, nav))
+    if len(pairs) < 40:
+        return ()
+
+    is_long_span = len(pairs) >= 4 * 240
+    if not is_long_span:
+        try:
+            span_days = (date.fromisoformat(pairs[-1][0]) - date.fromisoformat(pairs[0][0])).days
+            is_long_span = span_days >= 4 * 365 - 10
+        except ValueError:
+            is_long_span = False
+    if not is_long_span:
+        return ()
+
+    mid = len(pairs) // 2
+    if mid < 20 or (len(pairs) - mid) < 20:
+        return ()
+    first_seg = _compute_segment_metrics(
+        pairs[:mid],
+        1.0,
+        label="前半段（早期区间）",
+        rf_annual=rf_annual,
+    )
+    second_seg = _compute_segment_metrics(
+        pairs[mid:],
+        pairs[mid - 1][1],
+        label="后半段（近年区间）",
+        rf_annual=rf_annual,
+    )
+    return tuple(seg for seg in (first_seg, second_seg) if seg is not None)
+
+
+def _compute_position_distribution(nav_series: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """基于 nav_series 计算脱敏仓位档位分布统计（满仓/高仓位、保底/低仓位、空仓天数占比及日均仓位与持仓只数）。"""
+    if not nav_series:
+        return None
+    total_days = 0
+    ratios: list[float] = []
+    high_days = 0
+    mid_low_days = 0
+    cash_days = 0
+    pos_counts: list[int] = []
+    pos_active_days = 0
+    pos_empty_days = 0
+
+    for pt in nav_series:
+        if not isinstance(pt, Mapping) or not pt.get("trading_day"):
+            continue
+        total_days += 1
+        eq = _opt_float(pt.get("equity_cents"))
+        mv = _opt_float(pt.get("market_value_cents"))
+        pc = _opt_int(pt.get("positions_count"))
+        if pc is not None:
+            pos_counts.append(pc)
+            if pc > 0:
+                pos_active_days += 1
+            else:
+                pos_empty_days += 1
+        if eq is not None and eq > 0.0 and mv is not None and mv >= 0.0:
+            ratio = max(0.0, min(1.5, mv / eq))
+            ratios.append(ratio)
+            if ratio >= 0.70:
+                high_days += 1
+            elif ratio >= 0.01:
+                mid_low_days += 1
+            else:
+                cash_days += 1
+
+    if total_days == 0:
+        return None
+    avg_pos = round(sum(pos_counts) / len(pos_counts), 2) if pos_counts else None
+    if ratios:
+        n_r = len(ratios)
+        return {
+            "total_days": total_days,
+            "has_exposure_ratio": True,
+            "high_days": high_days,
+            "high_pct": round(high_days / n_r * 100.0, 1),
+            "mid_low_days": mid_low_days,
+            "mid_low_pct": round(mid_low_days / n_r * 100.0, 1),
+            "cash_days": cash_days,
+            "cash_pct": round(cash_days / n_r * 100.0, 1),
+            "avg_exposure_pct": round(sum(ratios) / n_r * 100.0, 1),
+            "avg_positions": avg_pos,
+        }
+    if pos_counts:
+        n_p = len(pos_counts)
+        return {
+            "total_days": total_days,
+            "has_exposure_ratio": False,
+            "high_days": None,
+            "high_pct": None,
+            "mid_low_days": None,
+            "mid_low_pct": None,
+            "cash_days": pos_empty_days,
+            "cash_pct": round(pos_empty_days / n_p * 100.0, 1),
+            "active_days": pos_active_days,
+            "active_pct": round(pos_active_days / n_p * 100.0, 1),
+            "avg_exposure_pct": None,
+            "avg_positions": avg_pos,
+        }
+    return None
+
+
+def _compute_short_term_profile(
+    raw_trades: Sequence[Mapping[str, Any]],
+    nav_series: Sequence[Mapping[str, Any]],
+    trading_days: int,
+    avg_positions: float | None,
+) -> dict[str, Any]:
+    """统计短线/主线策略的交易频率、持仓周期估算及买单/卖单风控拦截占比（全量脱敏，零绝对金额）。"""
+    day_to_idx: dict[str, int] = {}
+    for idx, pt in enumerate(
+        sorted(
+            (p for p in nav_series if isinstance(p, Mapping) and p.get("trading_day")),
+            key=lambda p: str(p["trading_day"]),
+        )
+    ):
+        day_to_idx[str(pt["trading_day"])] = idx
+
+    buy_filled = 0
+    buy_rejected = 0
+    sell_filled = 0
+    sell_rejected = 0
+    buy_reject_by_code: dict[str, int] = defaultdict(int)
+    sell_reject_by_code: dict[str, int] = defaultdict(int)
+    open_buy_days: dict[str, list[str]] = defaultdict(list)
+    hold_spans: list[int] = []
+
+    ordered_trades = sorted(
+        (tr for tr in raw_trades if isinstance(tr, Mapping)),
+        key=lambda tr: str(tr.get("trading_day") or ""),
+    )
+    for tr in ordered_trades:
+        side = str(tr.get("side") or "").strip().lower()
+        sym = str(tr.get("symbol") or "").strip()
+        td = str(tr.get("trading_day") or "").strip()
+        rej_code = tr.get("reject_code")
+        filled_sh = _opt_int(tr.get("filled_shares")) or 0
+        is_filled = rej_code is None and filled_sh > 0
+        if side == "buy":
+            if is_filled:
+                buy_filled += 1
+                if sym and td:
+                    open_buy_days[sym].append(td)
+            else:
+                buy_rejected += 1
+                buy_reject_by_code[str(rej_code or "UNKNOWN")] += 1
+        elif side == "sell":
+            if is_filled:
+                sell_filled += 1
+                if sym and td and open_buy_days.get(sym):
+                    entry_td = open_buy_days[sym].pop(0)
+                    if entry_td in day_to_idx and td in day_to_idx:
+                        hold_spans.append(max(1, day_to_idx[td] - day_to_idx[entry_td]))
+                    else:
+                        try:
+                            delta_cal = (date.fromisoformat(td) - date.fromisoformat(entry_td)).days
+                            hold_spans.append(max(1, delta_cal))
+                        except ValueError:
+                            pass
+            else:
+                sell_rejected += 1
+                sell_reject_by_code[str(rej_code or "UNKNOWN")] += 1
+
+    buy_total = buy_filled + buy_rejected
+    sell_total = sell_filled + sell_rejected
+    filled_total = buy_filled + sell_filled
+    ann_trades = round(filled_total * (TRADING_DAYS_PER_YEAR / trading_days), 1) if trading_days > 0 else None
+    avg_interval = round(trading_days / filled_total, 2) if (trading_days > 0 and filled_total > 0) else None
+
+    avg_hold: float | None = None
+    median_hold: float | None = None
+    if hold_spans:
+        hold_spans.sort()
+        avg_hold = round(sum(hold_spans) / len(hold_spans), 1)
+        m = len(hold_spans)
+        median_hold = (
+            float(hold_spans[m // 2])
+            if m % 2 == 1
+            else round((hold_spans[m // 2 - 1] + hold_spans[m // 2]) * 0.5, 1)
+        )
+
+    return {
+        "buy_submitted": buy_total,
+        "buy_filled": buy_filled,
+        "buy_rejected": buy_rejected,
+        "buy_reject_rate_pct": round(buy_rejected / buy_total * 100.0, 1) if buy_total > 0 else None,
+        "sell_submitted": sell_total,
+        "sell_filled": sell_filled,
+        "sell_rejected": sell_rejected,
+        "sell_reject_rate_pct": round(sell_rejected / sell_total * 100.0, 1) if sell_total > 0 else None,
+        "buy_reject_by_code": dict(sorted(buy_reject_by_code.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "sell_reject_by_code": dict(sorted(sell_reject_by_code.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "ann_filled_trades": ann_trades,
+        "avg_days_between_trades": avg_interval,
+        "closed_roundtrips": len(hold_spans),
+        "avg_hold_days": avg_hold,
+        "median_hold_days": median_hold,
+        "avg_positions": avg_positions,
+    }
+
+
+def _collect_multifactor_slot_links(
+    settings: Settings,
+    dest_dir: Path,
+    *,
+    strategy_id: str,
+    family_id: str | None,
+    params: Mapping[str, Any],
+    ctx: SanitizeContext,
+) -> tuple[dict[str, Any], ...]:
+    """为多因子策略详报第 5 节构造零断链相对路径快捷入口（单因子总索引 / 多因子总索引 / 关联 mfstudy 详报）。"""
+    cards: list[dict[str, Any]] = []
+    data_dir = settings.path("data").expanduser().resolve()
+
+    sf_idx = (data_dir / "research" / "reports" / "index.html").resolve()
+    sf_href = rel_href(dest_dir, sf_idx) if sf_idx.is_file() else None
+    cards.append(
+        {
+            "title": "单因子体检总索引",
+            "badge": "底层因子体检",
+            "description": "查阅各候选因子的 PIT 样本外 RankIC、IC 衰减、分层单调性与排雷体检明细。",
+            "href": sf_href,
+            "status_note": "进入总索引 →" if sf_href else "尚未生成（导出单因子报告后就绪）",
+        }
+    )
+
+    mf_dir = (data_dir / "research" / "multifactor_reports").resolve()
+    mf_idx = (mf_dir / "index.html").resolve()
+    mf_href = rel_href(dest_dir, mf_idx) if mf_idx.is_file() else None
+    cards.append(
+        {
+            "title": "多因子合成消融总索引",
+            "badge": "样本内消融网格",
+            "description": "查阅多因子合成方案的三级消融、调仓频率横评与样本外稳健性研究档案。",
+            "href": mf_href,
+            "status_note": "进入总索引 →" if mf_href else "尚未生成（导出多因子研究报告后就绪）",
+        }
+    )
+
+    # 若工作区存在与当前策略关联的 mfstudy_*.html，挂接直达卡片（仅在目标文件真实存在时）
+    if mf_dir.is_dir():
+        cand_tokens = [
+            str(tok).strip().lower()
+            for tok in (params.get("scheme_id"), params.get("study_id"), strategy_id, family_id)
+            if tok and str(tok).strip()
+        ]
+        matched_file: Path | None = None
+        if cand_tokens:
+            for p in sorted(mf_dir.glob("*.html"), key=lambda f: f.name, reverse=True):
+                if p.name.startswith(".") or p.name == "index.html":
+                    continue
+                low_name = p.name.lower()
+                if any(tok in low_name for tok in cand_tokens):
+                    matched_file = p
+                    break
+        if matched_file is not None and matched_file.is_file():
+            m_href = rel_href(dest_dir, matched_file)
+            if m_href:
+                cards.append(
+                    {
+                        "title": "关联多因子合成研究报告",
+                        "badge": "关联 mfstudy 详报",
+                        "description": sanitize_text(
+                            f"已匹配同源多因子合成研究报告（{matched_file.name}），可对照查看底层因子权重与消融明细。",
+                            ctx,
+                        ),
+                        "href": m_href,
+                        "status_note": "查看研究报告 →",
+                    }
+                )
+    return tuple(cards)
 
 
 # ---------------------------------------------------------------------------
@@ -679,6 +1279,18 @@ class BacktestReportView:
     disclaimers: tuple[str, ...]
     timing_sec: dict[str, float]
     raw_appendix: dict[str, Any]
+    max_drawdown_recovery_days: int | None = None
+    benchmark_curves: tuple[dict[str, Any], ...] = ()
+    family_name: str | None = None
+    family_desc: str | None = None
+    variant_label: str | None = None
+    strategy_desc: str = ""
+    strategy_factors: tuple[str, ...] = ()
+    stage_breakdown: tuple[dict[str, Any], ...] = ()
+    category_slot_kind: str = "generic"
+    position_distribution: dict[str, Any] | None = None
+    short_term_profile: dict[str, Any] | None = None
+    multifactor_links: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -712,11 +1324,14 @@ def build_backtest_report_view(
     *,
     strategy_meta: Mapping[str, Any] | None = None,
     custom_category_labels: Mapping[str, tuple[str, str]] | None = None,
+    family_config: Mapping[str, Any] | None = None,
     stress_2x_summary: Mapping[str, Any] | None = None,
+    benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    multifactor_links: Sequence[Mapping[str, Any]] = (),
     ctx: SanitizeContext | None = None,
     now: datetime | None = None,
 ) -> BacktestReportView:
-    """从 bt_*.json 字典组装脱敏策略历史回测复盘视图（兼容无 category/name 旧档案）。"""
+    """从 bt_*.json 字典组装脱敏策略历史回测复盘视图（兼容无 category/name 旧档案与零重算基准叠加）。"""
     if not isinstance(payload, Mapping):
         raise ReportError("回测报告 payload 必须为字典对象")
     eff_ctx = ctx or build_sanitize_context(None, include_account_amounts=False)
@@ -729,6 +1344,7 @@ def build_backtest_report_view(
         raise ReportError("回测 payload 缺少 backtest_id")
     sid = str(payload.get("strategy_id") or "unknown").strip() or "unknown"
     meta_map = strategy_meta if isinstance(strategy_meta, Mapping) else {}
+    fam_cfg = family_config if isinstance(family_config, Mapping) else {}
     raw_sname = (
         payload.get("strategy_name")
         or meta_map.get("name")
@@ -739,7 +1355,7 @@ def build_backtest_report_view(
     sver = str(sver_raw).strip() if sver_raw else None
 
     cat_raw = _resolve_strategy_category(
-        explicit_category=payload.get("strategy_category"),
+        explicit_category=fam_cfg.get("category") or payload.get("strategy_category"),
         strategy_meta=meta_map,
         strategy_id=sid,
     )
@@ -749,6 +1365,21 @@ def build_backtest_report_view(
     )
     cat_label = sanitize_text(cat_label, eff_ctx)
     cat_desc = sanitize_text(cat_desc, eff_ctx)
+
+    raw_fname = fam_cfg.get("family_name") or payload.get("family_name") or meta_map.get("family_name")
+    fname = sanitize_text(str(raw_fname).strip(), eff_ctx) if raw_fname and str(raw_fname).strip() else None
+    raw_fdesc = fam_cfg.get("family_desc") or payload.get("family_desc") or meta_map.get("family_desc")
+    fdesc = sanitize_text(str(raw_fdesc).strip(), eff_ctx) if raw_fdesc and str(raw_fdesc).strip() else None
+    raw_vlabel = fam_cfg.get("variant_label") or payload.get("variant_label") or meta_map.get("variant_label")
+    vlabel = sanitize_text(str(raw_vlabel).strip(), eff_ctx) if raw_vlabel and str(raw_vlabel).strip() else None
+    raw_sdesc = fdesc or meta_map.get("description") or cat_desc or ""
+    sdesc = sanitize_text(str(raw_sdesc).strip(), eff_ctx) if raw_sdesc else ""
+    raw_factors = meta_map.get("factors")
+    strat_factors = tuple(
+        sanitize_text(str(f).strip(), eff_ctx)
+        for f in (raw_factors if isinstance(raw_factors, Sequence) and not isinstance(raw_factors, (str, bytes)) else ())
+        if str(f).strip()
+    )
 
     raw_metrics = payload.get("metrics") if isinstance(payload.get("metrics"), Mapping) else {}
     init_cents = _opt_float(payload.get("initial_cash_cents")) or _opt_float(raw_metrics.get("initial_cash_cents")) or 100_000_000.0
@@ -772,6 +1403,8 @@ def build_backtest_report_view(
         init_cents,
         rf_annual=rf_annual,
     )
+    stage_bd = _compute_stage_breakdown(raw_nav, init_cents, rf_annual=rf_annual)
+    pos_dist = _compute_position_distribution(raw_nav)
 
     ann_ret = _opt_float(raw_metrics.get("annualized_return_pct"))
     mdd_pct = _opt_float(raw_metrics.get("max_drawdown_pct"))
@@ -779,14 +1412,44 @@ def build_backtest_report_view(
     if calmar is None and ann_ret is not None and mdd_pct is not None and mdd_pct > 1e-9:
         calmar = round(ann_ret / mdd_pct, 4)
 
+    dd_start = str(raw_metrics["max_drawdown_start"]) if raw_metrics.get("max_drawdown_start") else None
+    dd_end = str(raw_metrics["max_drawdown_end"]) if raw_metrics.get("max_drawdown_end") else None
+    has_rec_key = "max_drawdown_recovery_days" in raw_metrics
+    dd_rec_days = _opt_int(raw_metrics.get("max_drawdown_recovery_days"))
+    max_uw = _opt_int(raw_metrics.get("max_underwater_days"))
+    if raw_nav and (
+        not has_rec_key
+        or max_uw is None
+        or (mdd_pct is not None and mdd_pct > 1e-9 and (dd_start is None or dd_end is None))
+    ):
+        d_s, d_e, d_rec, d_uw = _derive_drawdown_stats_from_nav(raw_nav, init_cents)
+        if dd_start is None:
+            dd_start = d_s
+        if dd_end is None:
+            dd_end = d_e
+        if not has_rec_key:
+            dd_rec_days = d_rec
+        if max_uw is None:
+            max_uw = d_uw
+
     raw_benchmarks = payload.get("benchmarks") if isinstance(payload.get("benchmarks"), Sequence) else ()
     clean_benchmarks: list[dict[str, Any]] = []
     for b in raw_benchmarks:
         if isinstance(b, Mapping):
             clean_benchmarks.append(dict(sanitize_data(_strip_sensitive_keys(dict(b)), eff_ctx)))
     primary_bench = _pick_primary_benchmark(clean_benchmarks)
+    overlay_specs = _select_overlay_benchmark_specs(clean_benchmarks)
+    bench_curves = _align_benchmark_curves(
+        nav_curve,
+        overlay_specs,
+        benchmark_bars_by_code,
+        ctx=eff_ctx,
+    )
 
     raw_trades = payload.get("trades") if isinstance(payload.get("trades"), Sequence) else ()
+    tdays_eff = _opt_int(raw_metrics.get("trading_days")) or len(raw_nav)
+    short_profile = _compute_short_term_profile(raw_trades, raw_nav, tdays_eff, avg_pos)
+
     trades_sample: list[dict[str, Any]] = []
     tail_trades = list(raw_trades)[-200:]
     for tr in reversed(tail_trades):
@@ -862,6 +1525,13 @@ def build_backtest_report_view(
     if bi_to is None and one_way_to is not None:
         bi_to = round(one_way_to * 2.0, 4)
 
+    slot_kind = _resolve_category_slot_kind(cat_code, cat_label)
+    clean_mf_links = tuple(
+        dict(sanitize_data(dict(item), eff_ctx))
+        for item in multifactor_links
+        if isinstance(item, Mapping)
+    )
+
     return BacktestReportView(
         backtest_id=sanitize_text(bt_id, eff_ctx),
         strategy_id=sanitize_text(sid, eff_ctx),
@@ -877,7 +1547,7 @@ def build_backtest_report_view(
         execution_price_label=_EXEC_PRICE_LABELS.get(exec_mode, exec_mode),
         start_date=str(payload.get("start_date") or ""),
         end_date=str(payload.get("end_date") or ""),
-        trading_days=_opt_int(raw_metrics.get("trading_days")) or len(raw_nav),
+        trading_days=tdays_eff,
         universe_count=_opt_int(payload.get("universe_count")) or 0,
         has_delisted_stocks=bool(payload.get("has_delisted_stocks")),
         delisted_symbol_count=_opt_int(payload.get("delisted_symbol_count")) or 0,
@@ -887,14 +1557,14 @@ def build_backtest_report_view(
         total_return_pct=_opt_float(raw_metrics.get("total_return_pct")),
         annualized_return_pct=ann_ret,
         max_drawdown_pct=mdd_pct,
-        max_drawdown_start=str(raw_metrics["max_drawdown_start"]) if raw_metrics.get("max_drawdown_start") else None,
-        max_drawdown_end=str(raw_metrics["max_drawdown_end"]) if raw_metrics.get("max_drawdown_end") else None,
+        max_drawdown_start=dd_start,
+        max_drawdown_end=dd_end,
         annualized_volatility_pct=_opt_float(raw_metrics.get("annualized_volatility_pct")),
         sharpe_ratio=_opt_float(raw_metrics.get("sharpe_ratio")),
         sortino_ratio=_opt_float(raw_metrics.get("sortino_ratio")),
         calmar_ratio=calmar,
         risk_free_rate_annual=rf_annual,
-        max_underwater_days=_opt_int(raw_metrics.get("max_underwater_days")),
+        max_underwater_days=max_uw,
         filled_orders_count=_opt_int(raw_metrics.get("filled_orders_count")) or 0,
         rejected_orders_count=_opt_int(raw_metrics.get("rejected_orders_count")) or 0,
         buy_count=_opt_int(raw_metrics.get("buy_count")) or 0,
@@ -930,6 +1600,18 @@ def build_backtest_report_view(
         disclaimers=clean_disclaimers,
         timing_sec=clean_timing,
         raw_appendix=dict(appendix_raw),
+        max_drawdown_recovery_days=dd_rec_days,
+        benchmark_curves=bench_curves,
+        family_name=fname,
+        family_desc=fdesc,
+        variant_label=vlabel,
+        strategy_desc=sdesc,
+        strategy_factors=strat_factors,
+        stage_breakdown=stage_bd,
+        category_slot_kind=slot_kind,
+        position_distribution=pos_dist,
+        short_term_profile=short_profile,
+        multifactor_links=clean_mf_links,
     )
 
 
@@ -1049,11 +1731,36 @@ th[aria-sort="ascending"] .sort-ind,th[aria-sort="descending"] .sort-ind{{color:
 .lg-item{{display:inline-flex;align-items:center;gap:5px}}
 .lg-swatch{{display:inline-block;width:14px;height:3px;border-radius:2px}}
 .chart-svg{{width:100%;height:auto;display:block}}
+{CHART_INTERACTIVE_CSS}
+.hub-table{{border:1px solid var(--line)}}
+.hub-table thead th{{border-right:1px solid #e2e8f0}}
+.hub-table thead th:last-child{{border-right:none}}
+tbody.family-group{{border-bottom:2px solid #cbd5e1}}
+tbody.family-group:last-of-type{{border-bottom:none}}
+td.cell-family{{background:#f8fafc;border-right:1px solid var(--line);vertical-align:middle;min-width:170px;max-width:240px}}
+td.cell-category{{background:#f8fafc;border-right:1px solid var(--line);vertical-align:middle;white-space:nowrap}}
+tbody.family-group tr:hover td.cell-family,tbody.family-group tr:hover td.cell-category{{background:#f8fafc}}
+.fam-name{{font-size:13.6px;font-weight:800;color:var(--ink);line-height:1.4}}
+.fam-desc{{font-size:11.6px;color:var(--ink3);margin-top:4px;line-height:1.45}}
+.variant-link{{color:var(--ink);font-weight:700;text-decoration:none}}
+.variant-link:hover{{color:#1d4ed8;text-decoration:underline}}
+.stress-link{{color:#2563eb;text-decoration:none;border-bottom:1px dashed #93c5fd}}
+.stress-link:hover{{color:#1e40af;border-bottom-style:solid}}
+tr.ext-toggle-row td.ext-toggle-cell{{background:#f8fafc;padding:6px 10px;border-top:1px dashed #cbd5e1}}
+.btn-ext-toggle{{font:inherit;font-size:12px;font-weight:700;color:#475569;background:#ffffff;border:1px solid #cbd5e1;border-radius:6px;padding:3px 10px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}}
+.btn-ext-toggle:hover{{background:#eff6ff;border-color:#93c5fd;color:#1d4ed8}}
+tr.ext-row{{background:#fcfcfd}}
+tr.ext-row:hover{{background:#f1f5f9}}
+tr.ext-row td.cell-variant{{padding-left:16px;border-left:3px solid #cbd5e1}}
+.b-ext{{background:#f1f5f9;color:#475569;border:1px solid #cbd5e1}}
 .toolbar{{display:none;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0;font-size:12.5px}}
 .js .toolbar{{display:flex}}
 .filter-lbl{{color:var(--ink2);font-weight:600}}
-.toolbar input,.toolbar select{{font:inherit;padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:var(--ink)}}
-.toolbar input{{min-width:220px}}
+.toolbar input[type="search"],.toolbar select{{font:inherit;padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:var(--ink)}}
+.toolbar input[type="search"]{{min-width:220px}}
+.toggle-chk{{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:var(--ink2);font-weight:600;cursor:pointer;user-select:none}}
+.toggle-chk:hover{{border-color:#94a3b8;color:var(--ink)}}
+.toggle-chk input[type="checkbox"]{{margin:0;width:14px;height:14px;accent-color:#0f172a;cursor:pointer}}
 .btn-reset{{font:inherit;padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#f8fafc;color:var(--ink2);cursor:pointer}}
 .btn-reset:hover{{background:#e2e8f0}}
 .count-pill{{color:var(--ink3);margin-left:auto}}
@@ -1064,7 +1771,7 @@ summary{{cursor:pointer;padding:12px 16px;font-size:13.5px;font-weight:700;color
 pre{{white-space:pre-wrap;overflow-wrap:anywhere;font:11.8px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#f8fafc;padding:12px;border-radius:6px;border:1px solid var(--line);margin-top:6px;max-height:460px;overflow:auto}}
 footer{{text-align:center;font-size:12px;color:var(--ink3);padding:20px 14px 0;border-top:1px solid var(--line);margin-top:18px;line-height:1.8}}
 @media(max-width:960px){{.profit-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}
-@media(max-width:640px){{.wrap{{padding:14px 10px 0}}header.hero{{padding:20px 16px}}section{{padding:16px 12px}}.profit-grid{{grid-template-columns:1fr}}.sr-item{{border-right:none;border-bottom:1px solid #eef2f7}}.sr-item:last-child{{border-bottom:none}}.toolbar input{{min-width:0;width:100%}}.count-pill{{margin-left:0}}}}
+@media(max-width:640px){{.wrap{{padding:14px 10px 0}}header.hero{{padding:20px 16px}}section{{padding:16px 12px}}.profit-grid{{grid-template-columns:1fr}}.sr-item{{border-right:none;border-bottom:1px solid #eef2f7}}.sr-item:last-child{{border-bottom:none}}.toolbar input[type="search"]{{min-width:0;width:100%}}.count-pill{{margin-left:0}}}}
 @media print{{body{{background:#fff;padding:0}}.wrap{{max-width:none;padding:0}}header.hero{{box-shadow:none;print-color-adjust:exact;-webkit-print-color-adjust:exact}}.toolbar,.jump-bar,.cat-tabs{{display:none!important}}.table-wrap{{overflow:visible}}thead{{display:table-header-group}}tr{{break-inside:avoid}}pre{{max-height:none;overflow:visible}}[hidden]{{display:revert!important}}}}
 """.strip()
 
@@ -1157,11 +1864,229 @@ def _render_monthly_return_heatmap(
             cells.append('<td class="hm-empty">—</td>')
         rows_html.append(f"<tr>{''.join(cells)}</tr>")
     return (
-        '<h3>2.2 年度 × 月度收益热力矩阵（红涨绿跌）</h3>'
+        '<h3>3.2 年度 × 月度收益热力矩阵（红涨绿跌）</h3>'
         '<div class="table-wrap"><table class="hm-tbl">'
         f"<thead><tr><th>年份</th>{head}<th>全年</th></tr></thead>"
         f"<tbody>{''.join(rows_html)}</tbody></table></div>"
     )
+
+
+def _fmt_dd_recovery_phrase(
+    mdd_pct: float | None,
+    recovery_days: int | None,
+    underwater_days: int | None,
+    *,
+    is_backtest: bool = True,
+) -> str:
+    """统一格式化最大回撤修复周期与最长水下天数描述（缺数绝不填零）。"""
+    parts: list[str] = []
+    if mdd_pct is not None and mdd_pct <= 1e-9:
+        parts.append("无回撤")
+    elif recovery_days is not None:
+        parts.append(f"修复 {recovery_days} 交易日")
+    elif is_backtest and mdd_pct is not None and mdd_pct > 1e-9:
+        parts.append("截至期末未修复")
+    if underwater_days is not None:
+        parts.append(f"最长水下 {underwater_days} 日")
+    return " · ".join(parts) if parts else "—"
+
+
+def _render_category_analysis_section(view: BacktestReportView) -> tuple[str, str]:
+    """渲染固定第 5 节的品类专属剖析模块，返回 (标题副标, 正文 HTML)。"""
+    slot = view.category_slot_kind
+    if slot == "multifactor":
+        parts: list[str] = [
+            '<p class="lead">聚焦多因子选股的核心因子构成、打分/封顶/调仓参数，并提供底层单因子体检与多因子消融研究总索引直达入口。</p>'
+        ]
+        if view.strategy_factors:
+            badges = " ".join(f'<span class="badge b-cat"><code>{_esc(f)}</code></span>' for f in view.strategy_factors)
+            parts.append(f'<h3>5.1 策略声明依赖因子（共 {len(view.strategy_factors)} 个）</h3><div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 12px">{badges}</div>')
+        mf_keys = (
+            "top_n",
+            "buffer_size",
+            "max_per_industry",
+            "rebalance_every_n_days",
+            "scoring_method",
+            "cap_quantile",
+            "min_market_cap_yi",
+            "factor_weights",
+            "weights",
+            "factors",
+        )
+        picked_params = [(k, view.params[k]) for k in mf_keys if k in view.params]
+        if not picked_params:
+            picked_params = sorted(view.params.items())[:10]
+        if picked_params:
+            p_rows = "".join(
+                f'<tr><td><code>{_esc(k)}</code></td><td class="num">{_esc(json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v)}</td></tr>'
+                for k, v in picked_params
+            )
+            parts.append(
+                '<h3>5.2 选股打分、封顶与缓冲调仓参数</h3>'
+                '<div class="table-wrap"><table><thead><tr><th>核心参数</th><th class="num">设定值</th></tr></thead>'
+                f'<tbody>{p_rows}</tbody></table></div>'
+            )
+        else:
+            parts.append('<div class="empty">当前回测未记录额外多因子选股参数（完整参数见第 6 节审计抽屉）。</div>')
+
+        if view.multifactor_links:
+            cards_html: list[str] = []
+            for card in view.multifactor_links:
+                href = card.get("href")
+                action = (
+                    f'<a class="report-link" href="{_esc(href)}">{_esc(card.get("status_note") or "查看 →")}</a>'
+                    if href
+                    else f'<span class="badge b-muted">{_esc(card.get("status_note") or "尚未生成")}</span>'
+                )
+                cards_html.append(
+                    '<div class="subpage-card">'
+                    f'<div class="subpage-card-title">{_esc(card.get("title") or "")} '
+                    f'<span class="badge b-pub">{_esc(card.get("badge") or "附属研究")}</span></div>'
+                    f'<div class="subpage-card-desc">{_esc(card.get("description") or "")}</div>'
+                    f'<div class="subpage-card-foot"><span></span>{action}</div>'
+                    '</div>'
+                )
+            parts.append(
+                '<h3>5.3 底层因子与合成研究快捷入口</h3>'
+                f'<div class="subpage-grid">{"".join(cards_html)}</div>'
+            )
+        return "多因子选股专属剖析", "".join(parts)
+
+    if slot == "timing_rotation":
+        parts = [
+            '<p class="lead">聚焦择时开关参数与历史仓位档位分布，核查策略在趋势切换期间的仓位暴露与防守纪律。</p>'
+        ]
+        pd = view.position_distribution
+        if pd is not None and pd.get("has_exposure_ratio"):
+            parts.append(
+                '<h3>5.1 历史仓位档位分布（基于逐日净值快照统计）</h3>'
+                '<div class="env-grid">'
+                f'<div class="env gold"><div class="v">{pd["high_pct"]:.1f}%</div>'
+                f'<div class="k">满仓 / 高仓位天数占比（≥70% 仓位，共 {pd["high_days"]} 日）</div></div>'
+                f'<div class="env"><div class="v">{pd["mid_low_pct"]:.1f}%</div>'
+                f'<div class="k">保底 / 控仓天数占比（1%–70% 仓位，共 {pd["mid_low_days"]} 日）</div></div>'
+                f'<div class="env"><div class="v">{pd["cash_pct"]:.1f}%</div>'
+                f'<div class="k">空仓 / 现金防守天数占比（&lt;1% 仓位，共 {pd["cash_days"]} 日）</div></div>'
+                f'<div class="env"><div class="v">{pd["avg_exposure_pct"]:.1f}%</div>'
+                f'<div class="k">日均股票仓位（日均持仓 {_esc(_fmt_num(pd.get("avg_positions"), 1, suffix=" 只"))}）</div></div>'
+                '</div>'
+            )
+        elif pd is not None:
+            parts.append(
+                '<h3>5.1 持仓活跃度分布（旧档未记录逐日市值，按持仓只数统计）</h3>'
+                '<div class="env-grid">'
+                f'<div class="env gold"><div class="v">{_esc(_fmt_num(pd.get("active_pct"), 1, suffix="%"))}</div>'
+                f'<div class="k">有持仓天数占比（共 {pd.get("active_days") or 0} 日）</div></div>'
+                f'<div class="env"><div class="v">{_esc(_fmt_num(pd.get("cash_pct"), 1, suffix="%"))}</div>'
+                f'<div class="k">空仓天数占比（共 {pd.get("cash_days") or 0} 日）</div></div>'
+                f'<div class="env"><div class="v">{_esc(_fmt_num(pd.get("avg_positions"), 1, suffix=" 只"))}</div>'
+                '<div class="k">日均持仓只数（日均仓位占比未采集）</div></div>'
+                '</div>'
+            )
+        else:
+            parts.append('<div class="empty">当前回测缺少逐日净值仓位快照，无法统计仓位档位分布。</div>')
+
+        timing_hints = (
+            "timing",
+            "index",
+            "bench",
+            "ma",
+            "band",
+            "hysteresis",
+            "buffer",
+            "floor",
+            "min_pos",
+            "base_weight",
+            "position",
+            "exposure",
+            "weight",
+            "rebalance",
+            "top_n",
+            "max_positions",
+        )
+        t_params = [
+            (k, v)
+            for k, v in sorted(view.params.items())
+            if any(h in k.lower() for h in timing_hints)
+        ]
+        if not t_params:
+            t_params = sorted(view.params.items())[:10]
+        if t_params:
+            t_rows = "".join(
+                f'<tr><td><code>{_esc(k)}</code></td><td class="num">{_esc(json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v)}</td></tr>'
+                for k, v in t_params
+            )
+            parts.append(
+                '<h3>5.2 择时开关与仓位控制参数</h3>'
+                '<div class="table-wrap"><table><thead><tr><th>择时 / 仓位参数键</th><th class="num">设定值</th></tr></thead>'
+                f'<tbody>{t_rows}</tbody></table></div>'
+            )
+        else:
+            parts.append('<div class="empty">本次回测未记录择时开关参数。</div>')
+        return "择时与轮动专属剖析", "".join(parts)
+
+    if slot == "mainline_short":
+        sp = view.short_term_profile or {}
+        parts = [
+            '<p class="lead">聚焦主线与短线策略的持仓周期、交易频率特征及买单/卖单风控拦截（涨跌停、限价、T+1 等）占比拆解。</p>'
+            '<h3>5.1 持仓周期与交易频率特征</h3>'
+            '<div class="env-grid">'
+            f'<div class="env gold"><div class="v">{_esc(_fmt_num(sp.get("avg_hold_days"), 1, suffix=" 日"))}</div>'
+            f'<div class="k">平均单笔持仓周期（中位 {_esc(_fmt_num(sp.get("median_hold_days"), 1, suffix=" 日"))} · 配对 {int(sp.get("closed_roundtrips") or 0)} 笔）</div></div>'
+            f'<div class="env"><div class="v">{_esc(_fmt_num(sp.get("ann_filled_trades"), 1, suffix=" 笔/年"))}</div>'
+            f'<div class="k">年化成交频率（平均每 {_esc(_fmt_num(sp.get("avg_days_between_trades"), 1, suffix=" 日"))} 成交 1 笔）</div></div>'
+            f'<div class="env"><div class="v">{_esc(_fmt_num(sp.get("buy_reject_rate_pct"), 1, suffix="%"))}</div>'
+            f'<div class="k">买单拦截率（拦截 {int(sp.get("buy_rejected") or 0)} / 申报 {int(sp.get("buy_submitted") or 0)} 笔）</div></div>'
+            f'<div class="env"><div class="v">{_esc(_fmt_num(sp.get("sell_reject_rate_pct"), 1, suffix="%"))}</div>'
+            f'<div class="k">卖单拦截率（拦截 {int(sp.get("sell_rejected") or 0)} / 申报 {int(sp.get("sell_submitted") or 0)} 笔）</div></div>'
+            '</div>'
+        ]
+        buy_rej = sp.get("buy_reject_by_code") or {}
+        sell_rej = sp.get("sell_reject_by_code") or {}
+        all_codes = sorted(set(buy_rej.keys()) | set(sell_rej.keys()))
+        if all_codes:
+            buy_sub = int(sp.get("buy_submitted") or 0)
+            sell_sub = int(sp.get("sell_submitted") or 0)
+            b_rows: list[str] = []
+            for code in sorted(all_codes, key=lambda c: (-(buy_rej.get(c, 0) + sell_rej.get(c, 0)), c)):
+                bc = int(buy_rej.get(code, 0))
+                sc = int(sell_rej.get(code, 0))
+                b_pct = f"{bc / buy_sub * 100.0:.1f}%" if buy_sub > 0 else "—"
+                s_pct = f"{sc / sell_sub * 100.0:.1f}%" if sell_sub > 0 else "—"
+                lbl = _REJECT_CODE_LABELS.get(code, code)
+                b_rows.append(
+                    f'<tr><td><code>{_esc(code)}</code></td><td>{_esc(lbl)}</td>'
+                    f'<td class="num"><b>{bc}</b></td><td class="num">{b_pct}</td>'
+                    f'<td class="num"><b>{sc}</b></td><td class="num">{s_pct}</td></tr>'
+                )
+            parts.append(
+                '<h3>5.2 买单 / 卖单风控拦截占比拆解</h3>'
+                '<div class="table-wrap"><table><thead><tr>'
+                '<th>拦截代码</th><th>中文原因</th>'
+                '<th class="num">买单拦截</th><th class="num">占买单申报</th>'
+                '<th class="num">卖单拦截</th><th class="num">占卖单申报</th>'
+                f'</tr></thead><tbody>{"".join(b_rows)}</tbody></table></div>'
+            )
+        else:
+            parts.append('<div class="empty">本次回测买单与卖单均未触发涨跌停、限价或 T+1 风控拦截。</div>')
+        return "主线与短线专属剖析", "".join(parts)
+
+    # 通用 / 未匹配分类：展示精简版策略参数摘要，保持 6 节骨架完整
+    parts = [
+        '<p class="lead">当前策略归属通用分类，此处汇总精简版核心运行参数与持仓概况（完整参数与费率见第 6 节审计抽屉）。</p>'
+    ]
+    if view.params:
+        p_rows = "".join(
+            f'<tr><td><code>{_esc(k)}</code></td><td class="num">{_esc(json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v)}</td></tr>'
+            for k, v in sorted(view.params.items())[:12]
+        )
+        parts.append(
+            '<div class="table-wrap"><table><thead><tr><th>核心参数键</th><th class="num">参数值</th></tr></thead>'
+            f'<tbody>{p_rows}</tbody></table></div>'
+        )
+    else:
+        parts.append('<div class="empty">本次回测使用默认策略配置，未记录额外自定义参数。</div>')
+    return "策略参数与特征摘要", "".join(parts)
 
 
 def render_backtest_report_html(
@@ -1170,8 +2095,11 @@ def render_backtest_report_html(
     include_site_nav: bool = True,
     account_report_href: str | None = None,
 ) -> str:
-    """将单份策略历史回测视图渲染为离线单文件脱敏 HTML 复盘报告（零外链）。"""
-    title = f"历史回测复盘报告 · {view.strategy_name}（{view.strategy_id}）"
+    """将单份策略历史回测视图渲染为统一 6 节骨架的离线单文件脱敏 HTML 复盘报告（零外链）。"""
+    title_main = view.strategy_name
+    if view.family_name and view.variant_label and view.family_name != view.variant_label:
+        title_main = f"{view.family_name} · {view.variant_label}"
+    title = f"历史回测复盘报告 · {title_main}（{view.strategy_id}）"
     hero_cls = ""
     if view.total_return_pct is not None:
         hero_cls = " hero-pos" if view.total_return_pct >= 0 else " hero-neg"
@@ -1187,7 +2115,7 @@ def render_backtest_report_html(
             breadcrumbs=(
                 ("历史回测中心", "../index.html"),
                 (view.category_label, cat_anchor),
-                (view.strategy_name, None),
+                (title_main, None),
             ),
             extra_links=extra_links,
         )
@@ -1200,7 +2128,7 @@ def render_backtest_report_html(
         alerts.append("本次回测样本池未含已退市标的，可能存在幸存者偏差，长周期收益需审慎折算。")
     alerts.extend(f"覆盖提醒：{w}" for w in view.coverage_warnings)
     if view.gaps:
-        alerts.append(f"回测过程记录 {len(view.gaps)} 条数据缺口（明细见底部审计抽屉）。")
+        alerts.append(f"回测过程记录 {len(view.gaps)} 条数据缺口（明细见第 6 节审计抽屉）。")
     flaws_html = ""
     if alerts:
         li = "".join(f"<li>{_esc(x)}</li>" for x in alerts[:8])
@@ -1217,89 +2145,102 @@ def render_backtest_report_html(
     pb_ex_mdd = _opt_float(pb.get("excess_max_drawdown_pct")) if pb else None
     pb_name = str(pb.get("name") or pb.get("board_code") or "基准") if pb else None
 
-    c1_sub1_parts: list[str] = []
+    # 顶部统一 4 张核心 KPI 卡片：① 收益率 1×/2× ② 最大回撤+修复 ③ 夏普/索提诺/卡玛 ④ 相对主基准超额+IR/换手
+    slip_bps = _opt_float(view.fees.get("slippage_bps"))
+    c1_sub1_parts: list[str] = [f"累计 {_fmt_pct_span(view.total_return_pct)}"]
     if end_wan is not None:
-        c1_sub1_parts.append(f"<b>{_esc(init_wan_s)} → {_esc(_fmt_wan(end_wan))}</b>（按初始口径折算）")
+        c1_sub1_parts.append(f"<b>{_esc(init_wan_s)} → {_esc(_fmt_wan(end_wan))}</b>")
     if pb_tot is not None and pb_name:
         c1_sub1_parts.append(f"同期 {_esc(pb_name)} {_fmt_pct_span(pb_tot)}")
-    slip_bps = _opt_float(view.fees.get("slippage_bps"))
-    if view.stress_2x_summary and _is_finite(view.stress_2x_summary.get("total_return_pct")):
-        st_tot = _opt_float(view.stress_2x_summary.get("total_return_pct"))
+
+    if view.stress_2x_summary and _is_finite(view.stress_2x_summary.get("annualized_return_pct")):
         st_ann = _opt_float(view.stress_2x_summary.get("annualized_return_pct"))
-        c1_sub2 = f"2× 滑点压测累计 {_fmt_pct_span(st_tot)}（年化 {_fmt_pct_span(st_ann)}）"
+        st_tot = _opt_float(view.stress_2x_summary.get("total_return_pct"))
+        st_slip = _opt_float(view.stress_2x_summary.get("slippage_bps"))
+        st_slip_txt = f"{st_slip:.0f}bp" if st_slip is not None else "2×"
+        c1_sub2 = f"2×滑点({st_slip_txt})：年化 {_fmt_pct_span(st_ann)} · 累计 {_fmt_pct_span(st_tot)}"
     else:
-        slip_txt = f"双边滑点 {slip_bps:.1f}bp" if slip_bps is not None else "默认费率口径"
-        c1_sub2 = f"{_esc(slip_txt)} · 累计总费用占初始资金 {_esc(_fmt_num(view.total_fees_ratio_pct, 2, suffix='%'))}"
+        slip_txt = f"1×({slip_bps:.0f}bp)" if slip_bps is not None else "1×口径"
+        c1_sub2 = f"{_esc(slip_txt)} · 未单独 2× 压测 · 总费用占初始资金 {_esc(_fmt_num(view.total_fees_ratio_pct, 2, suffix='%'))}"
 
     dd_rng = (
         f"{view.max_drawdown_start} 至 {view.max_drawdown_end}"
         if (view.max_drawdown_start and view.max_drawdown_end)
         else "起止日未采集"
     )
-    c2_sub1 = f"最大回撤 <b>{_esc(_fmt_drawdown_pct(view.max_drawdown_pct))}</b> · 夏普 <b>{_esc(_fmt_num(view.sharpe_ratio, 2, signed=True))}</b>"
-    c2_sub2 = f"卡玛 {_esc(_fmt_num(view.calmar_ratio, 2, signed=True))} · 回撤区间 {_esc(dd_rng)}"
+    dd_phrase = _fmt_dd_recovery_phrase(
+        view.max_drawdown_pct,
+        view.max_drawdown_recovery_days,
+        view.max_underwater_days,
+        is_backtest=True,
+    )
+    c2_sub1 = f"<b>{_esc(dd_phrase)}</b>"
+    c2_sub2 = f"回撤区间 {_esc(dd_rng)}"
+
+    c3_val = f"夏普 {_esc(_fmt_num(view.sharpe_ratio, 2, signed=True))}"
+    c3_sub1 = (
+        f"索提诺 <b>{_esc(_fmt_num(view.sortino_ratio, 2, signed=True))}</b> · "
+        f"卡玛 <b>{_esc(_fmt_num(view.calmar_ratio, 2, signed=True))}</b>"
+    )
+    c3_sub2 = (
+        f"年化波动 {_esc(_fmt_num(view.annualized_volatility_pct, 2, suffix='%'))} · "
+        f"无风险利率 {view.risk_free_rate_annual * 100:.1f}%"
+    )
 
     if pb is not None:
-        c3_title = f"相对主基准超额（{pb_name}）"
-        c3_val = f"年化 {_fmt_pct_span(pb_ex_ann)}"
-        c3_sub1 = f"累计超额 {_fmt_pct_span(pb_ex_tot)} · 信息比率 IR <b>{_esc(_fmt_num(pb_ir, 3, signed=True))}</b>"
-        c3_sub2 = f"超额最大回撤 <b>{_esc(_fmt_drawdown_pct(pb_ex_mdd))}</b> · 基准年化 {_fmt_pct_span(pb_ann)}"
+        c4_title = f"相对主基准年化超额（{pb_name}）"
+        c4_val = f"年化 {_fmt_pct_span(pb_ex_ann)}"
+        c4_sub1 = f"信息比率 IR <b>{_esc(_fmt_num(pb_ir, 2, signed=True))}</b> · 累计超额 {_fmt_pct_span(pb_ex_tot)}"
+        c4_sub2 = (
+            f"双边年化换手 <b>{_esc(_fmt_num(view.bilateral_annualized_turnover_pct, 1, suffix='%'))}</b> · "
+            f"超额回撤 {_esc(_fmt_drawdown_pct(pb_ex_mdd))}"
+        )
     else:
-        c3_title = "相对宽基基准超额"
-        c3_val = '<span class="muted">—</span>'
-        c3_sub1 = "本次回测未覆盖有效基准对比数据"
-        c3_sub2 = "详见第 3 节基准覆盖明细（绝不填零）"
+        c4_title = "相对宽基基准年化超额"
+        c4_val = '<span class="muted">—</span>'
+        c4_sub1 = "本次回测未覆盖有效基准对比数据（绝不填零）"
+        c4_sub2 = f"双边年化换手 <b>{_esc(_fmt_num(view.bilateral_annualized_turnover_pct, 1, suffix='%'))}</b> · 基准年化 —"
 
     total_orders = view.filled_orders_count + view.rejected_orders_count
     rej_rate = (view.rejected_orders_count / total_orders * 100.0) if total_orders > 0 else 0.0
-    c4_val = f"换手 {_esc(_fmt_num(view.bilateral_annualized_turnover_pct, 1, suffix='%'))}"
-    c4_sub1 = (
-        f"成交 <b>{view.filled_orders_count}</b> 笔（买 {view.buy_count} / 卖 {view.sell_count}） · "
-        f"拒单 {view.rejected_orders_count} 笔（{rej_rate:.1f}%）"
-    )
-    c4_sub2 = (
-        f"平仓胜率 {_esc(_fmt_num(view.win_rate_pct, 1, suffix='%'))} · "
-        f"盈亏比 {_esc(_fmt_num(view.profit_loss_ratio, 2))} · "
-        f"最长水下 {_esc(_fmt_days(view.max_underwater_days))}"
-    )
 
     kpis_html = (
         '<div class="profit-grid" id="sec-overview">'
         '<div class="profit-card accent">'
-        '<div class="pc-k">策略累计收益（扣费与滑点后）</div>'
-        f'<div class="pc-v">{_fmt_pct_span(view.total_return_pct)}</div>'
-        f'<div class="pc-sub">{" · ".join(c1_sub1_parts) if c1_sub1_parts else "—"}</div>'
+        '<div class="pc-k">收益率（1× / 2× 滑点）</div>'
+        f'<div class="pc-v">年化 {_fmt_pct_span(view.annualized_return_pct)}</div>'
+        f'<div class="pc-sub">{" · ".join(c1_sub1_parts)}</div>'
         f'<div class="pc-sub2">{c1_sub2}</div>'
         '</div>'
         '<div class="profit-card gold-top">'
-        '<div class="pc-k">策略年化收益 &amp; 最大回撤</div>'
-        f'<div class="pc-v">{_fmt_pct_span(view.annualized_return_pct)}</div>'
+        '<div class="pc-k">最大回撤（含修复周期 / 最长水下）</div>'
+        f'<div class="pc-v"><span class="down">{_esc(_fmt_drawdown_pct(view.max_drawdown_pct))}</span></div>'
         f'<div class="pc-sub">{c2_sub1}</div>'
         f'<div class="pc-sub2">{c2_sub2}</div>'
         '</div>'
         '<div class="profit-card blue-top">'
-        f'<div class="pc-k">{_esc(c3_title)}</div>'
+        '<div class="pc-k">风险收益指标（夏普 / 索提诺 / 卡玛）</div>'
         f'<div class="pc-v">{c3_val}</div>'
         f'<div class="pc-sub">{c3_sub1}</div>'
         f'<div class="pc-sub2">{c3_sub2}</div>'
         '</div>'
         '<div class="profit-card gold-top">'
-        '<div class="pc-k">双边年化换手与成交纪律</div>'
+        f'<div class="pc-k">{_esc(c4_title)}</div>'
         f'<div class="pc-v">{c4_val}</div>'
         f'<div class="pc-sub">{c4_sub1}</div>'
         f'<div class="pc-sub2">{c4_sub2}</div>'
         '</div>'
         '</div>'
-        '<div class="stats-ribbon" aria-label="核心风险与成本速览">'
-        f'<div class="sr-item"><div class="sr-k">索提诺比率 / 年化波动</div>'
-        f'<div class="sr-v">{_esc(_fmt_num(view.sortino_ratio, 2, signed=True))} / {_esc(_fmt_num(view.annualized_volatility_pct, 2, suffix="%"))}</div>'
-        f'<div class="sr-sub">无风险利率 {view.risk_free_rate_annual * 100:.1f}%</div></div>'
+        '<div class="stats-ribbon" aria-label="运行口径与覆盖速览">'
+        f'<div class="sr-item"><div class="sr-k">回测区间与交易日</div>'
+        f'<div class="sr-v">{_esc(view.start_date)} ~ {_esc(view.end_date)}</div>'
+        f'<div class="sr-sub">共 {view.trading_days} 个交易日 · {_esc(view.execution_price_label)}</div></div>'
         f'<div class="sr-item"><div class="sr-k">总费用占初始资金比</div>'
         f'<div class="sr-v">{_esc(_fmt_num(view.total_fees_ratio_pct, 2, suffix="%"))}</div>'
         f'<div class="sr-sub">佣金 {_esc(_fmt_num(view.commission_ratio_pct, 2, suffix="%"))} · 税 {_esc(_fmt_num(view.stamp_tax_ratio_pct, 2, suffix="%"))} · 滑点 {_esc(_fmt_num(view.slippage_ratio_pct, 2, suffix="%"))}</div></div>'
-        f'<div class="sr-item"><div class="sr-k">单边 / 双边年化换手</div>'
-        f'<div class="sr-v">{_esc(_fmt_num(view.annualized_turnover_pct, 1, suffix="%"))} / {_esc(_fmt_num(view.bilateral_annualized_turnover_pct, 1, suffix="%"))}</div>'
-        f'<div class="sr-sub">日均持仓 {_esc(_fmt_num(view.avg_positions, 1, suffix=" 只"))}</div></div>'
+        f'<div class="sr-item"><div class="sr-k">成交与持仓活跃度</div>'
+        f'<div class="sr-v">{view.filled_orders_count} 笔（拒单 {rej_rate:.1f}%）</div>'
+        f'<div class="sr-sub">日均持仓 {_esc(_fmt_num(view.avg_positions, 1, suffix=" 只"))} · 胜率 {_esc(_fmt_num(view.win_rate_pct, 1, suffix="%"))}</div></div>'
         f'<div class="sr-item"><div class="sr-k">分红除权与现金红利</div>'
         f'<div class="sr-v">{view.corp_actions_applied} 次</div>'
         f'<div class="sr-sub">红利占初始资金 {_esc(_fmt_num(view.dividend_ratio_pct, 2, suffix="%"))}</div></div>'
@@ -1309,29 +2250,133 @@ def render_backtest_report_html(
         '</div>'
     )
 
-    # 第 1 节：归一化净值与回撤曲线
-    sec1_parts: list[str] = []
+    # 第 1 节：全周期与分阶段收益风控总表
+    slip_lbl_1x = f"全周期 · 1× 滑点（{slip_bps:.0f}bp）" if slip_bps is not None else "全周期 · 1× 基准滑点"
+    sec1_rows: list[str] = [
+        f'<tr><td><b>{_esc(slip_lbl_1x)}</b></td>'
+        f'<td class="small">{_esc(view.start_date)} ~ {_esc(view.end_date)}<div class="sub-note">{view.trading_days} 日</div></td>'
+        f'<td class="num"><b>{_fmt_pct_span(view.annualized_return_pct)}</b></td>'
+        f'<td class="num">{_fmt_pct_span(view.total_return_pct)}</td>'
+        f'<td class="num">{_esc(_fmt_drawdown_pct(view.max_drawdown_pct))}<div class="sub-note">{_esc(dd_phrase)}</div></td>'
+        f'<td class="num"><b>{_esc(_fmt_num(view.sharpe_ratio, 2, signed=True))}</b>'
+        f'<div class="sub-note">索 {_esc(_fmt_num(view.sortino_ratio, 2, signed=True))} · 卡 {_esc(_fmt_num(view.calmar_ratio, 2, signed=True))}</div></td>'
+        f'<td class="num"><b>{_fmt_pct_span(pb_ex_ann)}</b>'
+        f'<div class="sub-note">{_esc(pb_name) if pb_name else "无主基准"} · IR {_esc(_fmt_num(pb_ir, 2, signed=True))}</div></td>'
+        f'<td class="num">{_esc(_fmt_num(view.bilateral_annualized_turnover_pct, 1, suffix="%"))}</td></tr>'
+    ]
+    if view.stress_2x_summary and _is_finite(view.stress_2x_summary.get("annualized_return_pct")):
+        st = view.stress_2x_summary
+        st_slip = _opt_float(st.get("slippage_bps"))
+        st_lbl = f"全周期 · 2× 滑点压测（{st_slip:.0f}bp）" if st_slip is not None else "全周期 · 2× 滑点压测"
+        st_mdd = _opt_float(st.get("max_drawdown_pct"))
+        st_dd_phrase = _fmt_dd_recovery_phrase(
+            st_mdd,
+            _opt_int(st.get("max_drawdown_recovery_days")),
+            _opt_int(st.get("max_underwater_days")),
+            is_backtest="max_drawdown_recovery_days" in st,
+        )
+        st_pb = _pick_primary_benchmark(st.get("benchmarks") or ())
+        st_ex_ann = _opt_float(st_pb.get("excess_annualized_return_pct")) if st_pb else None
+        st_ir = _opt_float(st_pb.get("information_ratio")) if st_pb else None
+        st_pb_name = str(st_pb.get("name") or st_pb.get("board_code") or "") if st_pb else ""
+        sec1_rows.append(
+            f'<tr><td><b>{_esc(st_lbl)}</b> <span class="badge b-watch">压力测试</span></td>'
+            f'<td class="small">{_esc(st.get("start_date") or view.start_date)} ~ {_esc(st.get("end_date") or view.end_date)}'
+            f'<div class="sub-note">{_opt_int(st.get("trading_days")) or view.trading_days} 日</div></td>'
+            f'<td class="num"><b>{_fmt_pct_span(st.get("annualized_return_pct"))}</b></td>'
+            f'<td class="num">{_fmt_pct_span(st.get("total_return_pct"))}</td>'
+            f'<td class="num">{_esc(_fmt_drawdown_pct(st_mdd))}<div class="sub-note">{_esc(st_dd_phrase)}</div></td>'
+            f'<td class="num"><b>{_esc(_fmt_num(st.get("sharpe_ratio"), 2, signed=True))}</b>'
+            f'<div class="sub-note">索 {_esc(_fmt_num(st.get("sortino_ratio"), 2, signed=True))} · 卡 {_esc(_fmt_num(st.get("calmar_ratio"), 2, signed=True))}</div></td>'
+            f'<td class="num"><b>{_fmt_pct_span(st_ex_ann)}</b>'
+            f'<div class="sub-note">{_esc(st_pb_name or "—")} · IR {_esc(_fmt_num(st_ir, 2, signed=True))}</div></td>'
+            f'<td class="num">{_esc(_fmt_num(st.get("bilateral_annualized_turnover_pct"), 1, suffix="%"))}</td></tr>'
+        )
+    for seg in view.stage_breakdown:
+        seg_mdd = _opt_float(seg.get("max_drawdown_pct"))
+        seg_dd_phrase = _fmt_dd_recovery_phrase(
+            seg_mdd,
+            _opt_int(seg.get("max_drawdown_recovery_days")),
+            _opt_int(seg.get("max_underwater_days")),
+            is_backtest=True,
+        )
+        sec1_rows.append(
+            f'<tr><td>{_esc(seg["label"])} <span class="badge b-muted">分段核验</span></td>'
+            f'<td class="small">{_esc(seg["start_date"])} ~ {_esc(seg["end_date"])}<div class="sub-note">{int(seg["trading_days"])} 日</div></td>'
+            f'<td class="num"><b>{_fmt_pct_span(seg.get("annualized_return_pct"))}</b></td>'
+            f'<td class="num">{_fmt_pct_span(seg.get("total_return_pct"))}</td>'
+            f'<td class="num">{_esc(_fmt_drawdown_pct(seg_mdd))}<div class="sub-note">{_esc(seg_dd_phrase)}</div></td>'
+            f'<td class="num"><b>{_esc(_fmt_num(seg.get("sharpe_ratio"), 2, signed=True))}</b>'
+            f'<div class="sub-note">索 {_esc(_fmt_num(seg.get("sortino_ratio"), 2, signed=True))} · 卡 {_esc(_fmt_num(seg.get("calmar_ratio"), 2, signed=True))}</div></td>'
+            '<td class="num muted">—</td><td class="num muted">—</td></tr>'
+        )
+    sec1_lead = (
+        "汇总全周期 1×/2× 滑点表现与前后半段分段对比（回测跨度满 4 年自动拆段核验，防范单一阶段幸存幻觉）。"
+        if view.stage_breakdown
+        else "汇总全周期 1× 与 2× 滑点收益风控指标全貌（跨度满 4 年时自动追加前后半段对照行）。"
+    )
+    sec1_html = (
+        f'<p class="lead">{sec1_lead}</p>'
+        '<div class="table-wrap"><table><thead><tr>'
+        '<th>评估阶段 / 口径</th><th>区间与交易日</th>'
+        '<th class="num">年化收益</th><th class="num">累计收益</th>'
+        '<th class="num">最大回撤（含修复）</th><th class="num">夏普 / 索提诺 / 卡玛</th>'
+        '<th class="num">相对主基准超额 / IR</th><th class="num">双边年化换手</th>'
+        f'</tr></thead><tbody>{"".join(sec1_rows)}</tbody></table></div>'
+    )
+
+    # 第 2 节：归一化净值对比与动态回撤曲线（图 2A + 图 2B，共享 sync_group="bt-nav-dd"）
+    sec2_parts: list[str] = []
     if len(view.nav_curve) >= 2:
-        sec1_parts.append(
-            render_line_chart_svg(
-                [
+        nav_series_cfg: list[dict[str, Any]] = [
+            {
+                "label": f"{view.strategy_name}（归一化净值）",
+                "points": list(view.nav_curve),
+                "color": "#e11d48",
+                "fill_rgba": "rgba(225,29,72,0.08)",
+                "stroke_width": 2.3,
+                "role": "strategy",
+                "show_cum_return": True,
+            }
+        ]
+        for bc in view.benchmark_curves:
+            bc_pts = bc.get("points") or ()
+            if len(bc_pts) >= 2:
+                bc_name = str(bc.get("name") or bc.get("board_code") or "基准")
+                bc_code = str(bc.get("board_code") or "")
+                nav_series_cfg.append(
                     {
-                        "label": f"{view.strategy_name}（归一化净值）",
-                        "points": list(view.nav_curve),
-                        "color": "#e11d48",
-                        "fill_rgba": "rgba(225,29,72,0.08)",
-                        "stroke_width": 2.3,
+                        "label": f"{bc_name}（{bc_code}）" if bc_code and bc_code not in bc_name else bc_name,
+                        "short_label": bc_name,
+                        "points": list(bc_pts),
+                        "color": str(bc.get("color") or "#2563eb"),
+                        "dashed": True,
+                        "stroke_width": float(bc.get("stroke_width", 1.7)),
+                        "role": "benchmark",
+                        "is_primary_benchmark": bool(bc.get("is_primary", False)),
+                        "show_cum_return": True,
                     }
-                ],
+                )
+        nav_title = (
+            f"图 2A：策略扣费归一化净值与基准对比曲线（{view.start_date} 至 {view.end_date}，起点 1.000）"
+            if len(nav_series_cfg) > 1
+            else f"图 2A：策略扣费归一化净值曲线（{view.start_date} 至 {view.end_date}，基准 1.000）"
+        )
+        sec2_parts.append(
+            render_line_chart_svg(
+                nav_series_cfg,
+                width=920,
                 height=290,
-                title=f"图 1A：策略扣费归一化净值曲线（{view.start_date} 至 {view.end_date}，基准 1.000）",
+                title=nav_title,
                 y_format="{:.3f}",
                 ref_line=1.0,
                 ref_label="初始净值 1.000",
                 y_floor=0.0,
+                sync_group="bt-nav-dd",
+                interactive=True,
             )
         )
-        sec1_parts.append(
+        sec2_parts.append(
             render_line_chart_svg(
                 [
                     {
@@ -1340,20 +2385,24 @@ def render_backtest_report_html(
                         "color": "#16a34a",
                         "fill_rgba": "rgba(22,163,74,0.12)",
                         "stroke_width": 1.8,
+                        "tooltip_format": "{:+.2f}%",
                     }
                 ],
+                width=920,
                 height=210,
-                title="图 1B：历史动态水下回撤曲线（直观展示回撤深度与修复周期）",
+                title="图 2B：历史动态水下回撤曲线（直观展示回撤深度与修复周期）",
                 y_format="{:+.1f}%",
                 ref_line=0.0,
                 ref_label="高点 0.0%",
+                sync_group="bt-nav-dd",
+                interactive=True,
             )
         )
     else:
-        sec1_parts.append('<div class="empty">有效净值采样点不足 2 个交易日，无法绘制净值与回撤曲线。</div>')
+        sec2_parts.append('<div class="empty">有效净值采样点不足 2 个交易日，无法绘制净值与回撤曲线。</div>')
 
-    # 第 2 节：逐年盈亏与月度收益热力矩阵
-    sec2_parts: list[str] = []
+    # 第 3 节：逐年盈亏与月度收益热力矩阵
+    sec3_parts: list[str] = []
     if view.yearly_breakdown:
         y_rows = "".join(
             f'<tr><td class="num"><b>{_esc(r["year"])}</b></td>'
@@ -1367,8 +2416,8 @@ def render_backtest_report_html(
             f'<td class="num">{int(r["days"])}</td></tr>'
             for r in view.yearly_breakdown
         )
-        sec2_parts.append(
-            '<h3>2.1 逐年盈亏与风控拆解表</h3>'
+        sec3_parts.append(
+            '<h3>3.1 逐年盈亏与风控拆解表</h3>'
             '<div class="table-wrap"><table><thead><tr>'
             '<th class="num">年份</th><th class="num">当年收益</th><th class="num">当年最大回撤</th>'
             '<th class="num">当年夏普</th><th class="num">当年卡玛</th><th class="num">年化波动</th>'
@@ -1376,10 +2425,10 @@ def render_backtest_report_html(
             f'</tr></thead><tbody>{y_rows}</tbody></table></div>'
         )
     else:
-        sec2_parts.append('<div class="empty">无逐年净值拆解数据。</div>')
-    sec2_parts.append(_render_monthly_return_heatmap(view.monthly_breakdown, view.yearly_breakdown))
+        sec3_parts.append('<div class="empty">无逐年净值拆解数据。</div>')
+    sec3_parts.append(_render_monthly_return_heatmap(view.monthly_breakdown, view.yearly_breakdown))
 
-    # 第 3 节：5 宽基基准横向对比
+    # 第 4 节：宽基与全收益基准横向对比
     if view.benchmarks:
         b_rows: list[str] = []
         for b in view.benchmarks:
@@ -1415,7 +2464,7 @@ def render_backtest_report_html(
                     f'<div class="sub-note">日胜率 {_esc(_fmt_num(b.get("excess_win_rate_pct"), 1, suffix="%"))}</div></td>'
                     f'<td class="num">{_esc(_fmt_num(b.get("excess_profit_loss_ratio"), 2))}</td></tr>'
                 )
-        sec3_html = (
+        sec4_html = (
             '<p class="lead">同步对比沪深300 / 中证1000 / 科创50 及全收益宽基指数（含分红再投资的全收益指数与策略账户口径完全一致）。</p>'
             '<div class="table-wrap"><table><thead><tr>'
             '<th>基准指数</th><th class="num">基准累计 / 年化</th><th class="num">基准回撤 / 夏普</th>'
@@ -1425,9 +2474,12 @@ def render_backtest_report_html(
             f'</tr></thead><tbody>{"".join(b_rows)}</tbody></table></div>'
         )
     else:
-        sec3_html = '<div class="empty">本次历史回测归档未包含宽基基准对比明细。</div>'
+        sec4_html = '<div class="empty">本次历史回测归档未包含宽基基准对比明细。</div>'
 
-    # 第 4 节：交易行为、费用占比与风控拒单分布
+    # 第 5 节：品类专属剖析模块（统一固定在第 5 节）
+    sec5_title, sec5_html = _render_category_analysis_section(view)
+
+    # 第 6 节：交易活跃度、费用拆解与验证边界
     rej_rows_html: list[str] = []
     for code, cnt in sorted(view.reject_counts_by_code.items(), key=lambda kv: (-kv[1], kv[0])):
         lbl = _REJECT_CODE_LABELS.get(code, code)
@@ -1437,17 +2489,17 @@ def render_backtest_report_html(
             f'<td class="num"><b>{cnt}</b></td><td class="num">{share:.1f}%</td></tr>'
         )
     rej_table_html = (
-        '<h3>4.2 风控与撮合拒单分类统计</h3>'
+        '<h3>6.2 风控与撮合拒单分类统计</h3>'
         '<div class="table-wrap"><table><thead><tr><th>拒单代码</th><th>中文原因</th>'
         f'<th class="num">笔数</th><th class="num">占比</th></tr></thead><tbody>{"".join(rej_rows_html)}</tbody></table></div>'
         if rej_rows_html
         else '<div class="empty">本次回测无风控或撮合拒单记录。</div>'
     )
-    sec4_html = (
+    sec6_html = (
         '<div class="env-grid">'
         f'<div class="env gold"><div class="v">{view.filled_orders_count}</div><div class="k">累计成交笔数（买 {view.buy_count} / 卖 {view.sell_count}）</div></div>'
-        f'<div class="env"><div class="v">{view.win_count} / {view.loss_count} / {view.breakeven_count}</div><div class="k">已实现平仓：盈 / 亏 / 平（胜率 {_esc(_fmt_num(view.win_rate_pct, 1, suffix="%"))}）</div></div>'
-        f'<div class="env"><div class="v">{_esc(_fmt_num(view.profit_loss_ratio, 2))}</div><div class="k">平仓盈亏比（均盈 / 均亏）</div></div>'
+        f'<div class="env"><div class="v">{view.win_count} / {view.loss_count} / {view.breakeven_count}</div><div class="k">已实现平仓：盈 / 亏 / 平（胜率 {_esc(_fmt_num(view.win_rate_pct, 1, suffix="%"))} · 盈亏比 {_esc(_fmt_num(view.profit_loss_ratio, 2))}）</div></div>'
+        f'<div class="env"><div class="v">{_esc(_fmt_num(view.total_fees_ratio_pct, 2, suffix="%"))}</div><div class="k">总费用占初始资金比（佣 {_esc(_fmt_num(view.commission_ratio_pct, 2, suffix="%"))} / 税 {_esc(_fmt_num(view.stamp_tax_ratio_pct, 2, suffix="%"))} / 滑 {_esc(_fmt_num(view.slippage_ratio_pct, 2, suffix="%"))}）</div></div>'
         f'<div class="env"><div class="v">{view.rejected_orders_count}</div><div class="k">风控 / 涨跌停 / 停牌拒单笔数（{rej_rate:.1f}%）</div></div>'
         '</div>'
         f"{rej_table_html}"
@@ -1501,7 +2553,7 @@ def render_backtest_report_html(
         a2_parts.append('<div class="empty">本次回测未记录数据缺口条目。</div>')
     if view.disclaimers:
         a2_parts.append(
-            '<h3>口径与边界声明</h3><ul>'
+            '<h3>口径与边界声明（Limitations）</h3><ul>'
             + "".join(f"<li>{_esc(d)}</li>" for d in view.disclaimers)
             + "</ul>"
         )
@@ -1554,6 +2606,11 @@ def render_backtest_report_html(
 
     appendix_json = json.dumps(view.raw_appendix, ensure_ascii=False, indent=2)
     ver_part = f"v{view.strategy_version}" if view.strategy_version else "未声明版本"
+    desc_line = (
+        f'<div class="meta" style="margin-top:4px;color:#e2e8f0">{_esc(view.strategy_desc)}</div>\n'
+        if view.strategy_desc
+        else ""
+    )
 
     return (
         "<!doctype html>\n"
@@ -1573,7 +2630,8 @@ def render_backtest_report_html(
         f'<span class="pill pill-cat">{_esc(view.category_label)}</span> '
         f'<span class="pill pill-safe">{_esc(view.mode_label)} · {_esc(view.backend)}</span> '
         '<span class="pill pill-safe">离线零外链 · 已脱敏</span></div>\n'
-        f'  <h1>{_esc(view.strategy_name)}（<code>{_esc(view.strategy_id)}</code>）</h1>\n'
+        f'  <h1>{_esc(title_main)}（<code>{_esc(view.strategy_id)}</code>）</h1>\n'
+        f"{desc_line}"
         '  <div class="meta">'
         f'回测区间：<b>{_esc(view.start_date)} 至 {_esc(view.end_date)}</b>（<b>{view.trading_days}</b> 个交易日）　|　'
         f'策略版本：<b>{_esc(ver_part)}</b>　|　撮合口径：<b>{_esc(view.execution_price_label)}</b><br>'
@@ -1586,32 +2644,37 @@ def render_backtest_report_html(
         f"{kpis_html}\n"
         '<div class="jump-bar">'
         '<nav class="jump-links" aria-label="章节导航">'
-        '<a class="primary-jump" href="#sec-curves">1. 净值与回撤曲线</a>'
-        '<a class="primary-jump" href="#sec-calendar">2. 逐年与月度热力图</a>'
-        '<a class="primary-jump" href="#sec-benchmarks">3. 宽基基准对比</a>'
-        '<a class="primary-jump" href="#sec-trades-stat">4. 成交与拒单统计</a>'
-        '<a href="#audit-params">策略参数</a>'
+        '<a class="primary-jump" href="#sec-summary">1. 收益风控总表</a>'
+        '<a class="primary-jump" href="#sec-curves">2. 净值与回撤曲线</a>'
+        '<a class="primary-jump" href="#sec-calendar">3. 逐年与月度热力图</a>'
+        '<a class="primary-jump" href="#sec-benchmarks">4. 宽基基准对比</a>'
+        f'<a class="primary-jump" href="#sec-category-analysis">5. {_esc(sec5_title)}</a>'
+        '<a class="primary-jump" href="#sec-trades-boundary">6. 交易费用与边界</a>'
+        '<a href="#audit-params">参数快照</a>'
         '<a href="#audit-warnings">告警与缺口</a>'
         '<a href="#audit-trades">脱敏流水</a>'
         '<a href="#sec-appendix">脱敏附录</a>'
         '</nav>'
         '<button type="button" class="btn-toggle-audit" id="btn-toggle-all-audit" data-expanded="false">展开全部审计细节</button>'
         '</div>\n'
-        f'<section id="sec-curves"><h2><span class="num">1</span>归一化净值与动态回撤曲线</h2>{"".join(sec1_parts)}</section>\n'
-        f'<section id="sec-calendar"><h2><span class="num">2</span>逐年盈亏与月度收益热力矩阵</h2>{"".join(sec2_parts)}</section>\n'
-        f'<section id="sec-benchmarks"><h2><span class="num">3</span>宽基指数与全收益基准横向对比</h2>{sec3_html}</section>\n'
-        f'<section id="sec-trades-stat"><h2><span class="num">4</span>交易活跃度、费用与风控拒单分布</h2>{sec4_html}</section>\n'
+        f'<section id="sec-summary" data-report-section="1"><h2><span class="num">1</span>全周期与分阶段收益风控总表</h2>{sec1_html}</section>\n'
+        f'<section id="sec-curves" data-report-section="2"><h2><span class="num">2</span>归一化净值对比与动态回撤曲线</h2>{"".join(sec2_parts)}</section>\n'
+        f'<section id="sec-calendar" data-report-section="3"><h2><span class="num">3</span>逐年盈亏与月度收益热力矩阵</h2>{"".join(sec3_parts)}</section>\n'
+        f'<section id="sec-benchmarks" data-report-section="4"><h2><span class="num">4</span>宽基与全收益基准横向对比</h2>{sec4_html}</section>\n'
+        f'<section id="sec-category-analysis" data-report-section="5" data-category-slot="{_esc(view.category_slot_kind)}"><h2><span class="num">5</span>{_esc(sec5_title)}</h2>{sec5_html}</section>\n'
+        f'<section id="sec-trades-boundary" data-report-section="6"><h2><span class="num">6</span>交易活跃度、费用拆解与验证边界</h2>{sec6_html}\n'
         '<div class="audit-group-title">参数、缺口与脱敏流水审计（默认折叠 · 点击单项或右上角按钮展开）</div>\n'
         f'<details class="audit-drawer" id="audit-params"><summary>审计 1：策略参数与撮合费用口径<span class="drawer-tag">{len(view.params)} 项参数 · 点击展开</span></summary><div class="drawer-body">{audit1_html}</div></details>\n'
         f'<details class="audit-drawer" id="audit-warnings"><summary>审计 2：覆盖告警、数据缺口与边界声明<span class="drawer-tag">{len(view.coverage_warnings)} 条告警 / {len(view.gaps)} 项缺口</span></summary><div class="drawer-body">{audit2_html}</div></details>\n'
         f'<details class="audit-drawer" id="audit-trades"><summary>审计 3：脱敏成交与拒单流水样本<span class="drawer-tag">最近 {len(view.trades_sample)} / {view.total_trades_records} 条</span></summary><div class="drawer-body">{audit3_html}</div></details>\n'
         f'<details class="archive" id="sec-appendix"><summary>完整脱敏回测摘要附录（归档号 {_esc(view.backtest_id)} · 点击展开）</summary><div class="archive-body"><pre>{_esc(appendix_json)}</pre></div></details>\n'
+        '</section>\n'
         "<footer>"
         "本报告为纯单文件离线脱敏 HTML（零外链），仅只读历史回测归档生成，不含本机路径、凭据密钥与个人账户绝对资金额；历史回测不构成投资建议，且不能替代前向模拟验证。<br>"
         f"归档 <code>{_esc(view.backtest_id)}</code> · 导出时间 {_esc(_fmt_dt_str(view.exported_at))}"
         "</footer>\n"
         "</main>\n"
-        f"<script>\n{_BT_REPORT_SCRIPT}\n</script>\n"
+        f"<script>\n{_BT_REPORT_SCRIPT}\n{CHART_SYNC_SCRIPT}\n</script>\n"
         "</body>\n"
         "</html>\n"
     )
@@ -1673,36 +2736,109 @@ def _allocate_backtest_report_path(
         rev += 1
 
 
+def _resolve_family_config_for_record(
+    family_cfgs: Mapping[str, Mapping[str, Any]],
+    *,
+    record_id: str,
+    strategy_id: str,
+    explicit_family_id: Any = None,
+    meta_family_id: Any = None,
+) -> dict[str, Any]:
+    """合并 config.toml [strategy_families] 中按家族与按策略/归档的覆写配置。"""
+    if not family_cfgs:
+        return {}
+    by_sid = dict(family_cfgs.get(strategy_id) or {})
+    by_rid = dict(family_cfgs.get(record_id) or {})
+    eff_fid = (
+        by_rid.get("family_id")
+        or by_sid.get("family_id")
+        or (str(explicit_family_id).strip() if explicit_family_id else None)
+        or (str(meta_family_id).strip() if meta_family_id else None)
+    )
+    by_fam = dict(family_cfgs.get(eff_fid) or {}) if eff_fid else {}
+    merged = {**by_fam, **by_sid, **by_rid}
+    if eff_fid and "family_id" not in merged:
+        merged["family_id"] = eff_fid
+    return merged
+
+
 def export_backtest_report(
     settings: Settings,
     payload: Mapping[str, Any],
     *,
     strategy_meta: Mapping[str, Any] | None = None,
     stress_2x_summary: Mapping[str, Any] | None = None,
+    benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     account_report_href: str | None = None,
     output_path: str | Path | None = None,
     overwrite: bool = False,
     now: datetime | None = None,
 ) -> ExportedBacktestReport:
     """渲染、执行零泄漏自检并原子落盘单份策略历史回测离线脱敏 HTML 报告。"""
+    if not isinstance(payload, Mapping):
+        raise ReportError("回测报告 payload 必须为字典对象")
+    raw_bt_id = str(payload.get("backtest_id") or "").strip()
+    if not raw_bt_id:
+        raise ReportError("回测 payload 缺少 backtest_id")
+
     ctx = build_sanitize_context(settings, include_account_amounts=False)
     custom_labels = settings.strategy_category_labels()
-    view = build_backtest_report_view(
-        payload,
-        strategy_meta=strategy_meta,
-        custom_category_labels=custom_labels,
-        stress_2x_summary=stress_2x_summary,
-        ctx=ctx,
-        now=now,
+    family_cfgs = settings.strategy_family_configs()
+
+    sid_raw = str(payload.get("strategy_id") or "unknown").strip() or "unknown"
+    meta_map = strategy_meta if isinstance(strategy_meta, Mapping) else {}
+    fam_cfg = _resolve_family_config_for_record(
+        family_cfgs,
+        record_id=raw_bt_id,
+        strategy_id=sid_raw,
+        explicit_family_id=payload.get("family_id"),
+        meta_family_id=meta_map.get("family_id"),
     )
+
     dest = _allocate_backtest_report_path(
         settings,
-        view.backtest_id,
+        sanitize_text(raw_bt_id, ctx),
         output_path=output_path,
         overwrite=overwrite,
     )
     default_dir = default_backtest_reports_dir(settings)
     is_default_dir = dest.parent.resolve() == default_dir.resolve()
+
+    eff_bench_bars = benchmark_bars_by_code
+    if eff_bench_bars is None and _BENCHMARK_BARS_PROVIDER is not None:
+        raw_benches = payload.get("benchmarks") if isinstance(payload.get("benchmarks"), Sequence) else ()
+        overlay_specs = _select_overlay_benchmark_specs(raw_benches)
+        start_d = str(payload.get("start_date") or "").strip()
+        end_d = str(payload.get("end_date") or "").strip()
+        if overlay_specs and start_d and end_d:
+            target_codes = [code for code, _, _ in overlay_specs]
+            try:
+                eff_bench_bars = _BENCHMARK_BARS_PROVIDER(settings, target_codes, start_d, end_d)
+            except Exception:  # noqa: BLE001
+                eff_bench_bars = None
+
+    mf_links: tuple[dict[str, Any], ...] = ()
+    if is_default_dir:
+        mf_links = _collect_multifactor_slot_links(
+            settings,
+            dest.parent,
+            strategy_id=sid_raw,
+            family_id=str(fam_cfg.get("family_id") or payload.get("family_id") or meta_map.get("family_id") or "") or None,
+            params=payload.get("params") if isinstance(payload.get("params"), Mapping) else {},
+            ctx=ctx,
+        )
+
+    view = build_backtest_report_view(
+        payload,
+        strategy_meta=strategy_meta,
+        custom_category_labels=custom_labels,
+        family_config=fam_cfg,
+        stress_2x_summary=stress_2x_summary,
+        benchmark_bars_by_code=eff_bench_bars,
+        multifactor_links=mf_links,
+        ctx=ctx,
+        now=now,
+    )
 
     eff_acc_href = account_report_href if is_default_dir else None
     if eff_acc_href is None and is_default_dir and view.strategy_version:
@@ -1768,6 +2904,52 @@ class BacktestHubRow:
     created_at: str
     report_href: str | None
     report_filename: str | None
+    # 家族归组、扩展版本与聚焦核心风控指标（默认兼容旧构造方式）
+    family_id: str = ""
+    family_name: str = ""
+    family_desc: str = ""
+    variant_label: str = ""
+    is_extension: bool = False
+    variant_order: int | None = None
+    sortino_ratio: float | None = None
+    calmar_ratio: float | None = None
+    max_drawdown_start: str | None = None
+    max_drawdown_end: str | None = None
+    max_drawdown_recovery_days: int | None = None
+    max_underwater_days: int | None = None
+    bilateral_annualized_turnover_pct: float | None = None
+    slippage_bps: float | None = None
+    stress_2x_total_return_pct: float | None = None
+    stress_2x_slippage_bps: float | None = None
+    stress_2x_href: str | None = None
+    stress_2x_record_id: str | None = None
+    primary_benchmark_name: str | None = None
+    information_ratio: float | None = None
+
+
+@dataclass(frozen=True)
+class BacktestHubFamilyGroup:
+    """历史回测中心中的一个策略家族分组块（对应一个合并大格 <tbody>）。"""
+
+    family_id: str
+    family_name: str
+    family_desc: str
+    category_code: str
+    category_label: str
+    core_rows: tuple[BacktestHubRow, ...]
+    extension_rows: tuple[BacktestHubRow, ...]
+    has_backtest: bool
+    has_multifactor_study: bool
+    best_ann_return_pct: float | None
+    best_sharpe_ratio: float | None
+    best_excess_ann_pct: float | None
+    best_max_drawdown_pct: float | None
+    latest_created_at: str
+
+    @property
+    def all_rows(self) -> tuple[BacktestHubRow, ...]:
+        """该家族下核心版本与拓展版本的全部记录。"""
+        return self.core_rows + self.extension_rows
 
 
 @dataclass(frozen=True)
@@ -1794,6 +2976,7 @@ class BacktestHubCategoryTab:
     description: str
     count: int
     subpages: tuple[BacktestHubSubpageCard, ...] = ()
+    bt_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -1808,6 +2991,8 @@ class BacktestHubView:
     multifactor_records_count: int
     with_report_count: int
     latest_created_at: str | None
+    family_groups: tuple[BacktestHubFamilyGroup, ...] = ()
+    folded_2x_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -1840,6 +3025,54 @@ class ExportedBacktestHub:
         }
 
 
+def _extract_slippage_bps(record: Mapping[str, Any]) -> float | None:
+    val = _opt_float(record.get("slippage_bps"))
+    if val is not None:
+        return val
+    fees = record.get("fees")
+    if isinstance(fees, Mapping):
+        return _opt_float(fees.get("slippage_bps"))
+    return None
+
+
+def _extract_metric_float(record: Mapping[str, Any], key: str) -> float | None:
+    val = _opt_float(record.get(key))
+    if val is not None:
+        return val
+    metrics = record.get("metrics")
+    if isinstance(metrics, Mapping):
+        return _opt_float(metrics.get(key))
+    return None
+
+
+def _extract_metric_int(record: Mapping[str, Any], key: str) -> int | None:
+    val = _opt_int(record.get(key))
+    if val is not None:
+        return val
+    metrics = record.get("metrics")
+    if isinstance(metrics, Mapping):
+        return _opt_int(metrics.get(key))
+    return None
+
+
+def _extract_metric_str(record: Mapping[str, Any], key: str) -> str | None:
+    val = record.get(key)
+    if val is not None and str(val).strip():
+        return str(val).strip()
+    metrics = record.get("metrics")
+    if isinstance(metrics, Mapping):
+        mval = metrics.get(key)
+        if mval is not None and str(mval).strip():
+            return str(mval).strip()
+    return None
+
+
+def _coerce_bool_opt(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    return None
+
+
 def _find_bt_2x_stress_map(backtests: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
     """按 (strategy_id, start_date, end_date) 自动匹配同区间双倍滑点压测对照。"""
     grouped: dict[tuple[str, str, str], list[Mapping[str, Any]]] = defaultdict(list)
@@ -1856,7 +3089,7 @@ def _find_bt_2x_stress_map(backtests: Sequence[Mapping[str, Any]]) -> dict[str, 
         if len(items) < 2:
             continue
         for item in items:
-            s1 = _opt_float(item.get("slippage_bps"))
+            s1 = _extract_slippage_bps(item)
             bid = str(item.get("backtest_id") or "")
             if s1 is None or s1 <= 0.0 or not bid:
                 continue
@@ -1864,12 +3097,74 @@ def _find_bt_2x_stress_map(backtests: Sequence[Mapping[str, Any]]) -> dict[str, 
                 other
                 for other in items
                 if str(other.get("backtest_id") or "") != bid
-                and (_opt_float(other.get("slippage_bps")) or 0.0) >= s1 * 1.8
+                and (_extract_slippage_bps(other) or 0.0) >= s1 * 1.8
             ]
             if matches:
                 matches.sort(key=lambda x: str(x.get("generated_at") or ""), reverse=True)
                 paired[bid] = matches[0]
     return paired
+
+
+def _collect_folded_2x_ids(stress_map: Mapping[str, Mapping[str, Any]]) -> set[str]:
+    """收集已被 1× 主行吸收挂载的 2× 滑点伴生 backtest_id。"""
+    folded: set[str] = set()
+    for main_bid, st_rec in stress_map.items():
+        if not isinstance(st_rec, Mapping):
+            continue
+        st_bid = str(st_rec.get("backtest_id") or "").strip()
+        if st_bid and st_bid != main_bid:
+            folded.add(st_bid)
+    return folded
+
+
+def _resolve_family_unified_category(
+    family_id: str,
+    fam_rows: Sequence[BacktestHubRow],
+    *,
+    family_cfgs: Mapping[str, Mapping[str, Any]],
+    custom_labels: Mapping[str, Mapping[str, str]],
+    ctx: SanitizeContext,
+) -> tuple[str, str]:
+    """为同一策略家族确定唯一主分类，避免同一母策略下的控仓/择时变体被劈散。"""
+    fam_direct = family_cfgs.get(family_id)
+    if isinstance(fam_direct, Mapping) and str(fam_direct.get("category") or "").strip():
+        c_code, c_lbl, _ = resolve_category_display(str(fam_direct["category"]).strip(), custom_labels=custom_labels)
+        return c_code, sanitize_text(c_lbl, ctx)
+
+    core_cands = [r for r in fam_rows if not r.is_extension] or list(fam_rows)
+    non_other = [r for r in core_cands if r.category_code != DEFAULT_STRATEGY_CATEGORY]
+    pool = non_other or core_cands
+
+    ordered_pool = [r for r in pool if r.variant_order is not None]
+    if ordered_pool:
+        ordered_pool.sort(
+            key=lambda r: (
+                r.variant_order if r.variant_order is not None else 0,
+                0 if r.source_kind == "backtest" else 1,
+                "" if r.created_at else "z",
+            )
+        )
+        chosen = ordered_pool[0]
+        return chosen.category_code, chosen.category_label
+
+    counts: dict[str, int] = defaultdict(int)
+    latest_ts_by_cat: dict[str, str] = {}
+    label_by_cat: dict[str, str] = {}
+    for r in pool:
+        counts[r.category_code] += 1
+        label_by_cat[r.category_code] = r.category_label
+        if r.created_at >= latest_ts_by_cat.get(r.category_code, ""):
+            latest_ts_by_cat[r.category_code] = r.created_at
+    best_cat = max(
+        counts.keys(),
+        key=lambda c: (
+            counts[c],
+            1 if c == NATIVE_MULTIFACTOR_CATEGORY else 0,
+            latest_ts_by_cat.get(c, ""),
+            c,
+        ),
+    )
+    return best_cat, label_by_cat[best_cat]
 
 
 def build_backtest_hub_view(
@@ -1898,17 +3193,24 @@ def build_backtest_hub_view(
     mf_exact, mf_all_html = _scan_html_entries(mf_rep_dir, skip_names=("index.html",))
 
     custom_labels = settings.strategy_category_labels()
+    family_cfgs = settings.strategy_family_configs()
     meta_by_sid = strategy_meta if isinstance(strategy_meta, Mapping) else {}
     stress_map = _find_bt_2x_stress_map(backtests)
+    folded_2x_ids = _collect_folded_2x_ids(stress_map)
 
-    rows: list[BacktestHubRow] = []
+    raw_rows: list[BacktestHubRow] = []
     bt_count = 0
     mf_count = 0
     with_report = 0
+    folded_2x_count = 0
 
-    # 1. 各类完整策略历史回测（bt_*.json）
+    # 1. 各类完整策略历史回测（bt_*.json），自动折叠已被 1× 主行吸收的 2× 伴生行
     for raw in backtests:
         if not isinstance(raw, Mapping):
+            continue
+        raw_bid = str(raw.get("backtest_id") or "").strip()
+        if raw_bid and raw_bid in folded_2x_ids:
+            folded_2x_count += 1
             continue
         rec = sanitize_data(_strip_sensitive_keys(dict(raw)), eff_ctx)
         bid = str(rec.get("backtest_id") or "").strip()
@@ -1918,8 +3220,48 @@ def build_backtest_hub_view(
         bt_count += 1
         smeta = meta_by_sid.get(sid) if isinstance(meta_by_sid.get(sid), Mapping) else {}
         dname = sanitize_text(str(rec.get("strategy_name") or smeta.get("name") or sid), eff_ctx)
+
+        fam_cfg = _resolve_family_config_for_record(
+            family_cfgs,
+            record_id=bid,
+            strategy_id=sid,
+            explicit_family_id=rec.get("family_id"),
+            meta_family_id=smeta.get("family_id"),
+        )
+        fam_id = sanitize_text(
+            str(fam_cfg.get("family_id") or rec.get("family_id") or smeta.get("family_id") or sid).strip() or sid,
+            eff_ctx,
+        )
+        fam_name = sanitize_text(
+            str(fam_cfg.get("family_name") or rec.get("family_name") or smeta.get("family_name") or dname).strip()
+            or dname,
+            eff_ctx,
+        )
+        fam_desc = sanitize_text(
+            str(fam_cfg.get("family_desc") or rec.get("family_desc") or smeta.get("family_desc") or "").strip(),
+            eff_ctx,
+        )
+        var_label = sanitize_text(
+            str(fam_cfg.get("variant_label") or rec.get("variant_label") or smeta.get("variant_label") or dname).strip()
+            or dname,
+            eff_ctx,
+        )
+        is_ext = _coerce_bool_opt(fam_cfg.get("is_extension"))
+        if is_ext is None:
+            is_ext = _coerce_bool_opt(rec.get("is_extension"))
+        if is_ext is None:
+            is_ext = _coerce_bool_opt(smeta.get("is_extension"))
+        if is_ext is None:
+            is_ext = False
+
+        var_order = _opt_int(fam_cfg.get("variant_order"))
+        if var_order is None:
+            var_order = _opt_int(rec.get("variant_order"))
+        if var_order is None:
+            var_order = _opt_int(smeta.get("variant_order"))
+
         cat_raw = _resolve_strategy_category(
-            explicit_category=rec.get("strategy_category"),
+            explicit_category=fam_cfg.get("category") or rec.get("strategy_category"),
             strategy_meta=smeta,
             strategy_id=sid,
         )
@@ -1936,20 +3278,40 @@ def build_backtest_hub_view(
 
         pb = _pick_primary_benchmark(rec.get("benchmarks") or ())
         ex_ann = _opt_float(pb.get("excess_annualized_return_pct")) if pb else None
+        pb_name = sanitize_text(str(pb.get("name") or pb.get("board_code") or ""), eff_ctx) if pb else None
+        pb_ir = _opt_float(pb.get("information_ratio")) if pb else None
         ex_sub = ""
         if pb is not None:
-            bname = str(pb.get("name") or pb.get("board_code") or "")
-            ir_s = _fmt_num(pb.get("information_ratio"), 2, signed=True)
-            ex_sub = f"相对 {bname} · IR {ir_s}"
+            ir_s = _fmt_num(pb_ir, 2, signed=True)
+            ex_sub = f"相对 {pb_name} · IR {ir_s}"
 
-        st_rec = stress_map.get(bid)
-        slip_bps = _opt_float(rec.get("slippage_bps"))
-        if st_rec is not None and _is_finite(st_rec.get("annualized_return_pct")):
-            st_val = _opt_float(st_rec.get("annualized_return_pct"))
-            st_disp = f"年化 {_fmt_num(st_val, 2, signed=True, suffix='%')}"
-            st_sub = f"2×滑点({_fmt_num(st_rec.get('slippage_bps'), 0)}bp) · 累计 {_fmt_num(st_rec.get('total_return_pct'), 1, signed=True, suffix='%')}"
+        st_rec = stress_map.get(raw_bid or bid)
+        slip_bps = _extract_slippage_bps(rec)
+        st_val: float | None = None
+        st_tot: float | None = None
+        st_slip: float | None = None
+        st_href: str | None = None
+        st_bid: str | None = None
+        if st_rec is not None:
+            st_ann = _extract_metric_float(st_rec, "annualized_return_pct")
+            st_tot = _extract_metric_float(st_rec, "total_return_pct")
+            st_slip = _extract_slippage_bps(st_rec)
+            st_bid_raw = str(st_rec.get("backtest_id") or "").strip()
+            st_bid = sanitize_text(st_bid_raw, eff_ctx) if st_bid_raw else None
+            if st_bid_raw:
+                st_rep_fn = _match_report_filename(st_bid_raw, bt_exact, bt_all_html)
+                if st_rep_fn is not None:
+                    st_href = rel_href(eff_hub_dir, bt_rep_dir / st_rep_fn)
+            if st_ann is not None:
+                st_val = st_ann
+                st_disp = f"年化 {_fmt_num(st_val, 2, signed=True, suffix='%')}"
+                st_sub = (
+                    f"2×滑点({_fmt_num(st_slip, 0)}bp) · 累计 {_fmt_num(st_tot, 1, signed=True, suffix='%')}"
+                )
+            else:
+                st_disp = f"{slip_bps:.0f}bp 单倍" if slip_bps is not None else "单倍口径"
+                st_sub = "未单独 2× 压测"
         else:
-            st_val = None
             st_disp = f"{slip_bps:.0f}bp 单倍" if slip_bps is not None else "单倍口径"
             st_sub = "未单独 2× 压测"
 
@@ -1960,8 +3322,29 @@ def build_backtest_hub_view(
             if rep_href is not None:
                 with_report += 1
 
+        # 兼容旧 bt_*.json 缺少 max_drawdown_recovery_days 字段时的零重算推导
+        mdd_pct = _extract_metric_float(rec, "max_drawdown_pct")
+        mdd_start = _extract_metric_str(rec, "max_drawdown_start")
+        mdd_end = _extract_metric_str(rec, "max_drawdown_end")
+        mdd_rec_days = _extract_metric_int(rec, "max_drawdown_recovery_days")
+        max_uw_days = _extract_metric_int(rec, "max_underwater_days")
+        has_rec_key = (
+            "max_drawdown_recovery_days" in rec
+            or (isinstance(rec.get("metrics"), Mapping) and "max_drawdown_recovery_days" in rec["metrics"])
+        )
+        if not has_rec_key and isinstance(rec.get("nav_series"), Sequence) and rec.get("nav_series"):
+            d_s, d_e, d_rec, d_uw = _derive_drawdown_stats_from_nav(rec["nav_series"])
+            if mdd_start is None:
+                mdd_start = d_s
+            if mdd_end is None:
+                mdd_end = d_e
+            mdd_rec_days = d_rec
+            if max_uw_days is None:
+                max_uw_days = d_uw
+
+        turnover_pct = _extract_metric_float(rec, "bilateral_annualized_turnover_pct")
         tdays = _opt_int(rec.get("trading_days"))
-        rows.append(
+        raw_rows.append(
             BacktestHubRow(
                 record_id=bid,
                 source_kind="backtest",
@@ -1972,13 +3355,13 @@ def build_backtest_hub_view(
                 category_label=cat_label,
                 date_range=f"{rec.get('start_date') or '—'} ~ {rec.get('end_date') or '—'}",
                 date_sub=f"{tdays} 交易日" if tdays else str(rec.get("execution_price_mode") or ""),
-                ann_return_pct=_opt_float(rec.get("annualized_return_pct")),
-                ann_return_sub=f"换手 {_fmt_num(rec.get('bilateral_annualized_turnover_pct'), 0, suffix='%')}"
-                if _is_finite(rec.get("bilateral_annualized_turnover_pct"))
+                ann_return_pct=_extract_metric_float(rec, "annualized_return_pct"),
+                ann_return_sub=f"换手 {_fmt_num(turnover_pct, 0, suffix='%')}"
+                if turnover_pct is not None
                 else "",
-                total_return_pct=_opt_float(rec.get("total_return_pct")),
-                sharpe_ratio=_opt_float(rec.get("sharpe_ratio")),
-                max_drawdown_pct=_opt_float(rec.get("max_drawdown_pct")),
+                total_return_pct=_extract_metric_float(rec, "total_return_pct"),
+                sharpe_ratio=_extract_metric_float(rec, "sharpe_ratio"),
+                max_drawdown_pct=mdd_pct,
                 excess_ann_pct=ex_ann,
                 excess_sub=ex_sub,
                 stress_2x_value=st_val,
@@ -1988,10 +3371,30 @@ def build_backtest_hub_view(
                 created_at=str(rec.get("generated_at") or ""),
                 report_href=rep_href,
                 report_filename=rep_fn,
+                family_id=fam_id,
+                family_name=fam_name,
+                family_desc=fam_desc,
+                variant_label=var_label,
+                is_extension=is_ext,
+                variant_order=var_order,
+                sortino_ratio=_extract_metric_float(rec, "sortino_ratio"),
+                calmar_ratio=_extract_metric_float(rec, "calmar_ratio"),
+                max_drawdown_start=mdd_start,
+                max_drawdown_end=mdd_end,
+                max_drawdown_recovery_days=mdd_rec_days,
+                max_underwater_days=max_uw_days,
+                bilateral_annualized_turnover_pct=turnover_pct,
+                slippage_bps=slip_bps,
+                stress_2x_total_return_pct=st_tot,
+                stress_2x_slippage_bps=st_slip,
+                stress_2x_href=st_href,
+                stress_2x_record_id=st_bid,
+                primary_benchmark_name=pb_name or None,
+                information_ratio=pb_ir,
             )
         )
 
-    # 2. 多因子合成研究方案（mfstudy_*.json，原生归属 multifactor 分类）
+    # 2. 多因子合成研究方案（mfstudy_*.json，原生归属 multifactor 下的「多因子合成研究方案」家族）
     mf_cat_code, mf_cat_label, _ = resolve_category_display(
         NATIVE_MULTIFACTOR_CATEGORY,
         custom_labels=custom_labels,
@@ -2009,6 +3412,22 @@ def build_backtest_hub_view(
         scheme_name = sanitize_text(str(rec.get("scheme_name") or scheme_id), eff_ctx)
         verdict = str(rec.get("verdict") or "").strip().lower()
         v_badge = _MF_VERDICT_BADGES.get(verdict)
+
+        fam_cfg = _resolve_family_config_for_record(
+            family_cfgs,
+            record_id=study_id,
+            strategy_id=scheme_id,
+            explicit_family_id="multifactor_studies",
+        )
+        fam_id = sanitize_text(str(fam_cfg.get("family_id") or "multifactor_studies").strip(), eff_ctx)
+        fam_name = sanitize_text(str(fam_cfg.get("family_name") or "多因子合成研究方案").strip(), eff_ctx)
+        fam_desc = sanitize_text(
+            str(fam_cfg.get("family_desc") or "隔离研究通道的多因子合成与消融验证草案").strip(),
+            eff_ctx,
+        )
+        var_label = sanitize_text(str(fam_cfg.get("variant_label") or scheme_name).strip(), eff_ctx)
+        is_ext = _coerce_bool_opt(fam_cfg.get("is_extension")) or False
+        var_order = _opt_int(fam_cfg.get("variant_order"))
 
         reb_n = _opt_int(rec.get("rebalance_every_n_days")) or 1
         top_n = _opt_int(rec.get("top_n")) or 50
@@ -2055,7 +3474,7 @@ def build_backtest_hub_view(
             if rep_href is not None:
                 with_report += 1
 
-        rows.append(
+        raw_rows.append(
             BacktestHubRow(
                 record_id=study_id,
                 source_kind="multifactor_study",
@@ -2080,36 +3499,128 @@ def build_backtest_hub_view(
                 created_at=str(rec.get("created_at") or ""),
                 report_href=rep_href,
                 report_filename=rep_fn,
+                family_id=fam_id,
+                family_name=fam_name,
+                family_desc=fam_desc,
+                variant_label=var_label,
+                is_extension=is_ext,
+                variant_order=var_order,
+                sortino_ratio=_opt_float(rec.get("oos_1x_sortino")),
+                calmar_ratio=_opt_float(rec.get("oos_1x_calmar")),
+                max_underwater_days=_opt_int(rec.get("oos_1x_underwater_days")),
+                bilateral_annualized_turnover_pct=_opt_float(rec.get("oos_bilateral_turnover_pct")),
+                primary_benchmark_name="全收益基准" if (ex1 is not None or ir1 is not None) else None,
+                information_ratio=ir1,
             )
         )
 
-    rows.sort(key=lambda r: (r.created_at, r.record_id), reverse=True)
+    # 3. 按策略家族分组，统一每家族唯一主分类与家族标题/副标题，家族内按 variant_order 排定核心与拓展行
+    grouped_map: dict[str, list[BacktestHubRow]] = defaultdict(list)
+    for row in raw_rows:
+        fid = row.family_id or row.strategy_id or row.record_id
+        grouped_map[fid].append(row)
 
-    # 动态聚合策略分类顺序：引擎原生 multifactor 始终置顶，其次按 config.toml 配置顺序，其余按字母序，other 置末
+    family_groups: list[BacktestHubFamilyGroup] = []
+    unified_rows: list[BacktestHubRow] = []
+
+    for fid, f_rows in grouped_map.items():
+        fam_cat_code, fam_cat_label = _resolve_family_unified_category(
+            fid,
+            f_rows,
+            family_cfgs=family_cfgs,
+            custom_labels=custom_labels,
+            ctx=eff_ctx,
+        )
+        fam_direct = family_cfgs.get(fid) if isinstance(family_cfgs.get(fid), Mapping) else {}
+        core_first = [r for r in f_rows if not r.is_extension] or f_rows
+        fam_name = sanitize_text(
+            str(fam_direct.get("family_name") or "").strip()
+            or next((r.family_name for r in core_first if r.family_name), "")
+            or core_first[0].display_name,
+            eff_ctx,
+        )
+        fam_desc = sanitize_text(
+            str(fam_direct.get("family_desc") or "").strip()
+            or next((r.family_desc for r in core_first if r.family_desc), "")
+            or next((r.family_desc for r in f_rows if r.family_desc), ""),
+            eff_ctx,
+        )
+
+        norm_rows = [
+            replace(
+                r,
+                family_id=fid,
+                family_name=fam_name,
+                family_desc=fam_desc,
+                category_code=fam_cat_code,
+                category_label=fam_cat_label,
+                variant_label=r.variant_label or r.display_name,
+            )
+            for r in f_rows
+        ]
+
+        def _sort_variants(items: list[BacktestHubRow]) -> list[BacktestHubRow]:
+            items.sort(key=lambda r: (r.created_at, r.record_id), reverse=True)
+            items.sort(key=lambda r: (r.variant_order is None, r.variant_order if r.variant_order is not None else 0))
+            return items
+
+        core_rows = _sort_variants([r for r in norm_rows if not r.is_extension])
+        ext_rows = _sort_variants([r for r in norm_rows if r.is_extension])
+        all_norm = core_rows + ext_rows
+        unified_rows.extend(all_norm)
+
+        metric_pool = core_rows or ext_rows
+        ann_vals = [r.ann_return_pct for r in metric_pool if r.ann_return_pct is not None]
+        sh_vals = [r.sharpe_ratio for r in metric_pool if r.sharpe_ratio is not None]
+        ex_vals = [r.excess_ann_pct for r in metric_pool if r.excess_ann_pct is not None]
+        mdd_vals = [abs(r.max_drawdown_pct) for r in metric_pool if r.max_drawdown_pct is not None]
+        latest_ts_grp = max((r.created_at for r in all_norm if r.created_at), default="")
+
+        family_groups.append(
+            BacktestHubFamilyGroup(
+                family_id=fid,
+                family_name=fam_name,
+                family_desc=fam_desc,
+                category_code=fam_cat_code,
+                category_label=fam_cat_label,
+                core_rows=tuple(core_rows),
+                extension_rows=tuple(ext_rows),
+                has_backtest=any(r.source_kind == "backtest" for r in all_norm),
+                has_multifactor_study=any(r.source_kind == "multifactor_study" for r in all_norm),
+                best_ann_return_pct=max(ann_vals) if ann_vals else None,
+                best_sharpe_ratio=max(sh_vals) if sh_vals else None,
+                best_excess_ann_pct=max(ex_vals) if ex_vals else None,
+                best_max_drawdown_pct=min(mdd_vals) if mdd_vals else None,
+                latest_created_at=latest_ts_grp,
+            )
+        )
+
+    # 策略回测家族排在纯多因子草案家族之前，同组按最新时间倒序
+    family_groups.sort(key=lambda g: g.family_id)
+    family_groups.sort(key=lambda g: g.latest_created_at, reverse=True)
+    family_groups.sort(key=lambda g: 0 if g.has_backtest else 1)
+
+    unified_rows.sort(key=lambda r: (r.created_at, r.record_id), reverse=True)
+
+    # 4. 动态聚合非空策略分类标签：严格隐藏 0 条记录的空分类（如未跑回测的内置示例分类）
     counts_by_cat: dict[str, int] = defaultdict(int)
-    for r in rows:
+    bt_counts_by_cat: dict[str, int] = defaultdict(int)
+    for r in unified_rows:
         counts_by_cat[r.category_code] += 1
+        if r.source_kind == "backtest":
+            bt_counts_by_cat[r.category_code] += 1
 
-    ordered_cats: list[str] = [NATIVE_MULTIFACTOR_CATEGORY]
+    ordered_cats: list[str] = []
+    if counts_by_cat.get(NATIVE_MULTIFACTOR_CATEGORY, 0) > 0:
+        ordered_cats.append(NATIVE_MULTIFACTOR_CATEGORY)
     for cfg_cat in custom_labels.keys():
         norm_c = cfg_cat.lower() if cfg_cat.lower() in (NATIVE_MULTIFACTOR_CATEGORY, DEFAULT_STRATEGY_CATEGORY) else cfg_cat
-        if norm_c not in ordered_cats and norm_c != DEFAULT_STRATEGY_CATEGORY:
-            if counts_by_cat.get(norm_c, 0) > 0:
-                ordered_cats.append(norm_c)
-    for meta_item in meta_by_sid.values():
-        if isinstance(meta_item, Mapping) and meta_item.get("category"):
-            c = str(meta_item["category"]).strip()
-            norm_c = c.lower() if c.lower() in (NATIVE_MULTIFACTOR_CATEGORY, DEFAULT_STRATEGY_CATEGORY) else c
-            if norm_c and norm_c not in ordered_cats and norm_c != DEFAULT_STRATEGY_CATEGORY:
-                ordered_cats.append(norm_c)
+        if norm_c not in ordered_cats and norm_c != DEFAULT_STRATEGY_CATEGORY and counts_by_cat.get(norm_c, 0) > 0:
+            ordered_cats.append(norm_c)
     for c in sorted(counts_by_cat.keys()):
-        if c not in ordered_cats and c != DEFAULT_STRATEGY_CATEGORY:
+        if c not in ordered_cats and c != DEFAULT_STRATEGY_CATEGORY and counts_by_cat.get(c, 0) > 0:
             ordered_cats.append(c)
-    all_subpages = get_category_subpages(extra_subpages=extra_subpages)
-    for sp in all_subpages:
-        if sp.category not in ordered_cats and sp.category != DEFAULT_STRATEGY_CATEGORY:
-            ordered_cats.append(sp.category)
-    if counts_by_cat.get(DEFAULT_STRATEGY_CATEGORY, 0) > 0 or len(ordered_cats) == 1:
+    if counts_by_cat.get(DEFAULT_STRATEGY_CATEGORY, 0) > 0:
         ordered_cats.append(DEFAULT_STRATEGY_CATEGORY)
 
     # 组装各策略分类分页与挂接其下的附属研究子页（零断链校验：目标文件存在才渲染可点击链接）
@@ -2120,7 +3631,6 @@ def build_backtest_hub_view(
         sp_cards: list[BacktestHubSubpageCard] = []
         for sp in get_category_subpages(c_code, extra_subpages=extra_subpages):
             target_file = (settings.root / sp.rel_path_from_root).expanduser().resolve()
-            # 兼容 data_root 与 root 分离覆盖场景
             if sp.rel_path_from_root.startswith("data/"):
                 target_file = (settings.path("data") / sp.rel_path_from_root[len("data/"):]).expanduser().resolve()
             href = rel_href(eff_hub_dir, target_file) if target_file.is_file() else None
@@ -2153,19 +3663,22 @@ def build_backtest_hub_view(
                 description=sanitize_text(c_desc, eff_ctx),
                 count=counts_by_cat.get(c_code, 0),
                 subpages=tuple(sp_cards),
+                bt_count=bt_counts_by_cat.get(c_code, 0),
             )
         )
 
-    latest_ts = max((r.created_at for r in rows if r.created_at), default=None)
+    latest_ts = max((r.created_at for r in unified_rows if r.created_at), default=None)
     return BacktestHubView(
         generated_at=gen_at,
-        rows=tuple(rows),
+        rows=tuple(unified_rows),
         category_tabs=tuple(category_tabs),
-        total_records=len(rows),
+        total_records=len(unified_rows),
         backtest_records_count=bt_count,
         multifactor_records_count=mf_count,
         with_report_count=with_report,
         latest_created_at=latest_ts,
+        family_groups=tuple(family_groups),
+        folded_2x_count=folded_2x_count,
     )
 
 
@@ -2173,43 +3686,145 @@ _BT_HUB_SCRIPT = """
 (() => {
   document.documentElement.classList.add('js');
   const tbl = document.getElementById('bt-hub-table');
-  if (!tbl || !tbl.tBodies.length) return;
-  const tbody = tbl.tBodies[0];
-  const rows = Array.from(tbody.querySelectorAll('tr[data-hub-row]'));
-  const emptyRow = document.getElementById('hub-empty-row');
+  if (!tbl) return;
+  const groups = Array.from(tbl.querySelectorAll('tbody.family-group'));
+  const emptyTbody = document.getElementById('hub-empty-tbody');
+  const emptyHint = document.getElementById('hub-empty-hint');
   const tabs = Array.from(document.querySelectorAll('[data-cat-tab]'));
   const subPanels = Array.from(document.querySelectorAll('[data-subpage-panel]'));
   const qInput = document.getElementById('hub-search');
-  const srcSel = document.getElementById('hub-source');
+  const includeMfChk = document.getElementById('hub-include-mf');
   const resetBtn = document.getElementById('hub-reset');
   const counter = document.getElementById('hub-count');
   const catDescEl = document.getElementById('hub-cat-desc');
 
   let activeCat = '';
 
+  const groupStates = groups.map((tb) => {
+    const famCell = tb.querySelector('td.cell-family');
+    const catCell = tb.querySelector('td.cell-category');
+    const coreRows = Array.from(tb.querySelectorAll('tr.core-row'));
+    const extRows = Array.from(tb.querySelectorAll('tr.ext-row'));
+    const toggleRow = tb.querySelector('tr.ext-toggle-row');
+    const toggleBtn = toggleRow ? toggleRow.querySelector('.btn-ext-toggle') : null;
+    return { tb, famCell, catCell, coreRows, extRows, toggleRow, toggleBtn };
+  });
+
+  const syncTabCounts = () => {
+    const includeMf = !!(includeMfChk && includeMfChk.checked);
+    for (const t of tabs) {
+      const cntEl = t.querySelector('.tab-cnt');
+      if (!cntEl) continue;
+      const val = includeMf ? t.dataset.allCount : t.dataset.btCount;
+      if (val !== undefined) cntEl.textContent = val;
+    }
+  };
+
+  const recalcGroup = (st, q, includeMf) => {
+    const tb = st.tb;
+    const okCat = activeCat === '' || (tb.dataset.category || '') === activeCat;
+    if (!okCat) {
+      tb.hidden = true;
+      return { families: 0, visibleRows: 0, collapsedExt: 0 };
+    }
+    const famSearch = (tb.dataset.familySearch || '').toLocaleLowerCase();
+    const rowMatches = (tr) => {
+      const okSrc = includeMf || tr.dataset.source === 'backtest';
+      if (!okSrc) return false;
+      if (!q) return true;
+      const rowSearch = (tr.dataset.search || '').toLocaleLowerCase();
+      return rowSearch.includes(q) || famSearch.includes(q);
+    };
+
+    const matchedCore = st.coreRows.filter(rowMatches);
+    const matchedExt = st.extRows.filter(rowMatches);
+    if (matchedCore.length === 0 && matchedExt.length === 0) {
+      tb.hidden = true;
+      return { families: 0, visibleRows: 0, collapsedExt: 0 };
+    }
+
+    tb.hidden = false;
+    const coreSet = new Set(matchedCore);
+    const extSet = new Set(matchedExt);
+    for (const tr of st.coreRows) tr.hidden = !coreSet.has(tr);
+
+    let isExpanded = false;
+    if (st.toggleRow) {
+      if (matchedExt.length === 0) {
+        st.toggleRow.hidden = true;
+        for (const tr of st.extRows) tr.hidden = true;
+      } else {
+        isExpanded = tb.dataset.extExpanded === 'true' || q !== '';
+        st.toggleRow.hidden = false;
+        if (st.toggleBtn) {
+          const icon = isExpanded ? '▼' : '▶';
+          const action = isExpanded ? '收起微调与对照拓展' : '展开微调与对照拓展';
+          st.toggleBtn.textContent = icon + ' ' + action + '（' + matchedExt.length + ' 项）';
+          st.toggleBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+        }
+        for (const tr of st.extRows) tr.hidden = !(isExpanded && extSet.has(tr));
+      }
+    } else {
+      for (const tr of st.extRows) tr.hidden = !extSet.has(tr);
+    }
+
+    const visibleTrs = Array.from(tb.children).filter((el) => el.tagName === 'TR' && !el.hidden);
+    if (visibleTrs.length > 0 && st.famCell && st.catCell) {
+      const anchor = visibleTrs[0];
+      if (st.famCell.parentElement !== anchor) {
+        anchor.insertBefore(st.catCell, anchor.firstChild);
+        anchor.insertBefore(st.famCell, anchor.firstChild);
+      }
+      st.famCell.rowSpan = visibleTrs.length;
+      st.catCell.rowSpan = visibleTrs.length;
+    }
+
+    const visDataRows = matchedCore.length + (isExpanded ? matchedExt.length : 0);
+    const collapsedExt = isExpanded ? 0 : matchedExt.length;
+    return { families: 1, visibleRows: visDataRows, collapsedExt };
+  };
+
   const applyFilter = () => {
     const q = qInput ? qInput.value.trim().toLocaleLowerCase() : '';
-    const src = srcSel ? srcSel.value : '';
-    let shown = 0;
-    for (const tr of rows) {
-      const okCat = activeCat === '' || tr.dataset.category === activeCat;
-      const okSrc = src === '' || tr.dataset.source === src;
-      const okQ = q === '' || (tr.dataset.search || '').toLocaleLowerCase().includes(q);
-      const vis = okCat && okSrc && okQ;
-      tr.hidden = !vis;
-      if (vis) shown += 1;
+    const includeMf = !!(includeMfChk && includeMfChk.checked);
+    syncTabCounts();
+    let shownFamilies = 0;
+    let shownRows = 0;
+    let hiddenExt = 0;
+    for (const st of groupStates) {
+      const res = recalcGroup(st, q, includeMf);
+      shownFamilies += res.families;
+      shownRows += res.visibleRows;
+      hiddenExt += res.collapsedExt;
     }
-    if (emptyRow) emptyRow.hidden = shown > 0;
-    if (counter) counter.textContent = '显示 ' + shown + ' / ' + rows.length + ' 条策略回测';
+    if (emptyTbody) emptyTbody.hidden = shownFamilies > 0;
+    if (emptyHint && shownFamilies === 0) {
+      emptyHint.textContent = !includeMf && includeMfChk
+        ? '当前筛选条件下无策略回测（bt_*）记录；可切换分类、重置检索，或勾选上方「含多因子研究草案」查看多因子消融研究方案。'
+        : '当前分类或检索条件下无匹配策略记录，可点击“重置筛选”查看全部。';
+    }
+    if (counter) {
+      let txt = '显示 ' + shownFamilies + ' 个家族 · ' + shownRows + ' 条版本';
+      if (hiddenExt > 0) txt += '（另 ' + hiddenExt + ' 项拓展已折叠）';
+      counter.textContent = txt;
+    }
     for (const panel of subPanels) {
       const pCat = panel.dataset.subpagePanel || '';
       panel.hidden = activeCat === '' || pCat !== activeCat;
     }
   };
 
+  for (const st of groupStates) {
+    if (!st.toggleBtn) continue;
+    st.toggleBtn.addEventListener('click', () => {
+      st.tb.dataset.extExpanded = st.tb.dataset.extExpanded === 'true' ? 'false' : 'true';
+      applyFilter();
+    });
+  }
+
   const selectCategory = (catCode, updateHash) => {
     activeCat = catCode || '';
-    let descText = '汇总全部完整策略历史回测与多因子合成方案，支持跨类型检索对比；点击上方策略类型分页可按流派查看并访问该类专属附属研究子页。';
+    let descText = '按策略家族合并大格展示所有策略回测与多版本对照，2× 滑点压测自动折叠入收益率单元格；点击上方分类分页可按流派查看并访问专属研究子页。';
     for (const t of tabs) {
       const isAct = (t.dataset.catTab || '') === activeCat;
       t.classList.toggle('active', isAct);
@@ -2232,11 +3847,12 @@ _BT_HUB_SCRIPT = """
     });
   }
   if (qInput) qInput.addEventListener('input', applyFilter);
-  if (srcSel) srcSel.addEventListener('change', applyFilter);
+  if (includeMfChk) includeMfChk.addEventListener('change', applyFilter);
   if (resetBtn) {
     resetBtn.addEventListener('click', () => {
       if (qInput) qInput.value = '';
-      if (srcSel) srcSel.value = '';
+      if (includeMfChk) includeMfChk.checked = false;
+      for (const st of groupStates) st.tb.dataset.extExpanded = 'false';
       selectCategory('', true);
     });
   }
@@ -2253,7 +3869,7 @@ _BT_HUB_SCRIPT = """
     else { curKey = key; curDir = defDir; }
     const attr = 'data-sort-' + key;
     const mult = curDir === 'asc' ? 1 : -1;
-    rows.sort((a, b) => {
+    groups.sort((a, b) => {
       const va = a.getAttribute(attr) || '';
       const vb = b.getAttribute(attr) || '';
       if (va === '' && vb === '') return 0;
@@ -2268,8 +3884,8 @@ _BT_HUB_SCRIPT = """
       }
       return va.localeCompare(vb) * mult;
     });
-    for (const tr of rows) tbody.appendChild(tr);
-    if (emptyRow) tbody.appendChild(emptyRow);
+    for (const tb of groups) tbl.appendChild(tb);
+    if (emptyTbody) tbl.appendChild(emptyTbody);
     for (const h of headers) {
       const ind = h.querySelector('.sort-ind');
       if (h === th) {
@@ -2303,12 +3919,124 @@ _BT_HUB_SCRIPT = """
 """.strip()
 
 
+def _render_hub_row_cells(row: BacktestHubRow) -> str:
+    """渲染历史回测中心主表第 3~8 列（版本/变体、收益率、最大回撤、风险收益、相对基准超额、报告）。"""
+    # 列 3：版本 / 变体
+    var_name = row.variant_label or row.display_name
+    title_html = (
+        f'<a class="variant-link" href="{_esc(row.report_href)}">{_esc(var_name)}</a>'
+        if row.report_href
+        else f"<b>{_esc(var_name)}</b>"
+    )
+    badges: list[str] = []
+    if row.source_kind == "multifactor_study":
+        badges.append('<span class="badge b-pub">多因子草案</span>')
+        if row.verdict_badge:
+            badges.append(f'<span class="badge {_esc(row.verdict_badge[1])}">{_esc(row.verdict_badge[0])}</span>')
+    elif row.is_extension:
+        badges.append('<span class="badge b-ext">拓展</span>')
+    badge_html = (" " + " ".join(badges)) if badges else ""
+    date_meta = f"{row.date_range} · {row.date_sub}" if row.date_sub else row.date_range
+    col3 = (
+        f'<td class="cell-variant" title="{_esc(row.record_id)}">'
+        f"{title_html}{badge_html}"
+        f'<div class="sub-note">{_esc(date_meta)}</div>'
+        f"</td>"
+    )
+
+    # 列 4：收益率（1× / 2×）
+    if row.source_kind == "multifactor_study":
+        ret_main = f"OOS年化 <b>{_fmt_pct_span(row.ann_return_pct)}</b> · 累计 {_fmt_pct_span(row.total_return_pct, 1)}"
+        if row.stress_2x_value is not None:
+            ret_sub = (
+                f'<div class="sub-note">2×压测: OOS超额 '
+                f'{_esc(_fmt_num(row.stress_2x_value, 2, signed=True, suffix="%"))}</div>'
+            )
+        else:
+            ret_sub = '<div class="sub-note">无 2× 压测</div>'
+    else:
+        ret_main = f"年化 <b>{_fmt_pct_span(row.ann_return_pct)}</b> · 累计 {_fmt_pct_span(row.total_return_pct, 1)}"
+        if row.stress_2x_value is not None:
+            slip2_txt = f"{row.stress_2x_slippage_bps:.0f}bp" if row.stress_2x_slippage_bps is not None else "2×"
+            tot2_part = (
+                f" · 累计 {_fmt_num(row.stress_2x_total_return_pct, 1, signed=True, suffix='%')}"
+                if row.stress_2x_total_return_pct is not None
+                else ""
+            )
+            st_txt = (
+                f"2×滑点({slip2_txt}): 年化 "
+                f"{_fmt_num(row.stress_2x_value, 2, signed=True, suffix='%')}{tot2_part}"
+            )
+            if row.stress_2x_href:
+                ret_sub = (
+                    f'<div class="sub-note"><a class="stress-link" href="{_esc(row.stress_2x_href)}" '
+                    f'title="查看 2× 滑点压测详报">{_esc(st_txt)}</a></div>'
+                )
+            else:
+                ret_sub = f'<div class="sub-note">{_esc(st_txt)}</div>'
+        else:
+            slip1_txt = f"1×({row.slippage_bps:.0f}bp)" if row.slippage_bps is not None else "1×口径"
+            ret_sub = f'<div class="sub-note">{_esc(slip1_txt)} · 未单独 2× 压测</div>'
+    col4 = f'<td class="num">{ret_main}{ret_sub}</td>'
+
+    # 列 5：最大回撤（含修复）
+    dd_main = f"<b>{_esc(_fmt_drawdown_pct(row.max_drawdown_pct))}</b>"
+    dd_parts: list[str] = []
+    if row.source_kind == "backtest":
+        if row.max_drawdown_pct is not None:
+            if row.max_drawdown_recovery_days is not None:
+                if row.max_drawdown_recovery_days == 0 and abs(row.max_drawdown_pct) < 1e-9:
+                    dd_parts.append("无回撤")
+                else:
+                    dd_parts.append(f"修复 {row.max_drawdown_recovery_days} 交易日")
+            else:
+                dd_parts.append("截至期末未修复")
+        if row.max_underwater_days is not None:
+            dd_parts.append(f"最长水下 {row.max_underwater_days} 日")
+    else:
+        if row.max_underwater_days is not None:
+            dd_parts.append(f"最长水下 {row.max_underwater_days} 日")
+        else:
+            dd_parts.append("OOS 最大回撤")
+    dd_sub = f'<div class="sub-note">{_esc(" · ".join(dd_parts))}</div>' if dd_parts else ""
+    col5 = f'<td class="num">{dd_main}{dd_sub}</td>'
+
+    # 列 6：风险收益指标（夏普 / 索提诺 / 卡玛）
+    sh_main = f"<b>夏普 {_esc(_fmt_num(row.sharpe_ratio, 2, signed=True))}</b>"
+    sh_sub = (
+        f'<div class="sub-note">索提诺 {_esc(_fmt_num(row.sortino_ratio, 2, signed=True))} · '
+        f'卡玛 {_esc(_fmt_num(row.calmar_ratio, 2, signed=True))}</div>'
+    )
+    col6 = f'<td class="num">{sh_main}{sh_sub}</td>'
+
+    # 列 7：相对基准超额（主基准 + IR + 双边换手）
+    ex_main = f"<b>{_fmt_pct_span(row.excess_ann_pct)}</b>"
+    ex_parts: list[str] = []
+    if row.primary_benchmark_name:
+        ex_parts.append(row.primary_benchmark_name)
+    if row.information_ratio is not None:
+        ex_parts.append(f"IR {_fmt_num(row.information_ratio, 2, signed=True)}")
+    if row.bilateral_annualized_turnover_pct is not None:
+        ex_parts.append(f"换手 {_fmt_num(row.bilateral_annualized_turnover_pct, 0, suffix='%')}")
+    ex_sub_txt = " · ".join(ex_parts) if ex_parts else row.excess_sub
+    ex_sub = f'<div class="sub-note">{_esc(ex_sub_txt)}</div>' if ex_sub_txt else ""
+    col7 = f'<td class="num">{ex_main}{ex_sub}</td>'
+
+    # 列 8：报告入口
+    col8 = (
+        f'<td><a class="report-link" href="{_esc(row.report_href)}">查看详报</a></td>'
+        if row.report_href
+        else '<td><span class="badge b-muted">未导出</span></td>'
+    )
+    return col3 + col4 + col5 + col6 + col7 + col8
+
+
 def render_backtest_hub_html(
     view: BacktestHubView,
     *,
     include_site_nav: bool = True,
 ) -> str:
-    """渲染主入口一「历史回测中心」（总页导览 + 同级策略类型分页 + 策略分类下属研究子页挂接）。"""
+    """渲染主入口一「历史回测中心」（Excel 合并大格家族表 + 可折叠拓展区 + 8 聚焦指标列 + 零外链）。"""
     nav_html = (
         render_site_nav(
             "../../",
@@ -2322,18 +4050,22 @@ def render_backtest_hub_html(
     tab_buttons: list[str] = [
         f'<a href="#cat-all" class="cat-tab active" role="tab" aria-selected="true" '
         f'data-cat-tab="" data-cat-slug="cat-all" '
-        f'data-cat-desc="汇总全部完整策略历史回测与多因子合成方案，支持跨类型检索对比；点击上方策略类型分页可按流派查看并访问该类专属附属研究子页。">'
-        f'全部策略总览 <span class="tab-cnt">{view.total_records}</span></a>'
+        f'data-bt-count="{view.backtest_records_count}" data-all-count="{view.total_records}" '
+        f'data-cat-desc="按策略家族合并大格展示所有策略回测与多版本对照，2× 滑点压测自动折叠入收益率单元格；点击上方分类分页可按流派查看并访问专属研究子页。">'
+        f'全部策略总览 <span class="tab-cnt">{view.backtest_records_count}</span></a>'
     ]
     subpage_panels_html: list[str] = []
 
     for tab in view.category_tabs:
+        if tab.count <= 0:
+            continue
         desc_text = tab.description or f"当前分类「{tab.label}」下的全部策略历史回测记录。"
         tab_buttons.append(
             f'<a href="#{_esc(tab.slug)}" class="cat-tab" role="tab" aria-selected="false" '
             f'data-cat-tab="{_esc(tab.code)}" data-cat-slug="{_esc(tab.slug)}" '
+            f'data-bt-count="{tab.bt_count}" data-all-count="{tab.count}" '
             f'data-cat-desc="{_esc(desc_text)}">'
-            f'{_esc(tab.label)} <span class="tab-cnt">{tab.count}</span></a>'
+            f'{_esc(tab.label)} <span class="tab-cnt">{tab.bt_count}</span></a>'
         )
         if tab.subpages:
             cards: list[str] = []
@@ -2358,83 +4090,105 @@ def render_backtest_hub_html(
                 '</div>'
             )
 
-    tr_list: list[str] = []
-    for row in view.rows:
-        src_badge = (
-            '<span class="badge b-pub">多因子研究</span>'
-            if row.source_kind == "multifactor_study"
-            else '<span class="badge b-gold">策略回测</span>'
+    # 渲染按策略家族分组的 <tbody class="family-group">
+    tbodies_html: list[str] = []
+    for grp in view.family_groups:
+        core_rows = grp.core_rows
+        ext_rows = grp.extension_rows
+        has_ext = len(ext_rows) > 0
+        init_visible_rows = len(core_rows) + (1 if has_ext else 0)
+        if init_visible_rows <= 0:
+            continue
+
+        fam_desc_html = f'<div class="fam-desc">{_esc(grp.family_desc)}</div>' if grp.family_desc else ""
+        fam_cell_html = (
+            f'<td class="cell-family" rowspan="{init_visible_rows}">'
+            f'<div class="fam-name">{_esc(grp.family_name)}</div>{fam_desc_html}</td>'
         )
-        verdict_html = (
-            f' <span class="badge {_esc(row.verdict_badge[1])}">{_esc(row.verdict_badge[0])}</span>'
-            if row.verdict_badge
-            else ""
+        cat_cell_html = (
+            f'<td class="cell-category" rowspan="{init_visible_rows}">'
+            f'<span class="badge b-cat">{_esc(grp.category_label)}</span></td>'
         )
-        rep_cell = (
-            f'<td><a class="report-link" href="{_esc(row.report_href)}">查看报告</a>'
-            f'<div class="sub-note"><code>{_esc(row.report_filename)}</code></div></td>'
-            if row.report_href
-            else '<td><span class="badge b-muted">未导出</span></td>'
-        )
-        search_blob = " ".join(
+
+        fam_search = " ".join(
             part
-            for part in (
-                row.display_name,
-                row.strategy_id,
-                row.record_id,
-                row.subtitle,
-                row.category_code,
-                row.category_label,
-                row.date_range,
-            )
+            for part in (grp.family_name, grp.family_id, grp.family_desc, grp.category_code, grp.category_label)
             if part
         )
-        sort_ann = f"{row.ann_return_pct:.8f}" if row.ann_return_pct is not None else ""
-        sort_tot = f"{row.total_return_pct:.8f}" if row.total_return_pct is not None else ""
-        sort_sh = f"{row.sharpe_ratio:.8f}" if row.sharpe_ratio is not None else ""
-        sort_mdd = f"{row.max_drawdown_pct:.8f}" if row.max_drawdown_pct is not None else ""
-        sort_ex = f"{row.excess_ann_pct:.8f}" if row.excess_ann_pct is not None else ""
-        sort_st2 = f"{row.stress_2x_value:.8f}" if row.stress_2x_value is not None else ""
-        ann_sub = f'<div class="sub-note">{_esc(row.ann_return_sub)}</div>' if row.ann_return_sub else ""
-        ex_sub = f'<div class="sub-note">{_esc(row.excess_sub)}</div>' if row.excess_sub else ""
-        st2_sub = f'<div class="sub-note">{_esc(row.stress_2x_sub)}</div>' if row.stress_2x_sub else ""
-        st2_main = (
-            _fmt_pct_span(row.stress_2x_value)
-            if row.stress_2x_value is not None
-            else f'<span class="small muted">{_esc(row.stress_2x_display)}</span>'
-        )
-        if row.stress_2x_value is not None and row.source_kind == "multifactor_study":
-            st2_main = f"超额 {_fmt_pct_span(row.stress_2x_value)}"
-        elif row.stress_2x_value is not None:
-            st2_main = f"年化 {_fmt_pct_span(row.stress_2x_value)}"
+        sort_ann = f"{grp.best_ann_return_pct:.8f}" if grp.best_ann_return_pct is not None else ""
+        sort_mdd = f"{grp.best_max_drawdown_pct:.8f}" if grp.best_max_drawdown_pct is not None else ""
+        sort_sh = f"{grp.best_sharpe_ratio:.8f}" if grp.best_sharpe_ratio is not None else ""
+        sort_ex = f"{grp.best_excess_ann_pct:.8f}" if grp.best_excess_ann_pct is not None else ""
 
-        tr_list.append(
-            f'<tr data-hub-row="1" data-category="{_esc(row.category_code)}" '
-            f'data-source="{_esc(row.source_kind)}" data-search="{_esc(search_blob)}" '
-            f'data-sort-name="{_esc(row.display_name)}" '
-            f'data-sort-ann="{sort_ann}" data-sort-tot="{sort_tot}" '
-            f'data-sort-sharpe="{sort_sh}" data-sort-mdd="{sort_mdd}" '
-            f'data-sort-excess="{sort_ex}" data-sort-stress2x="{sort_st2}" '
-            f'data-sort-created="{_esc(row.created_at)}">'
-            f'<td><b>{_esc(row.display_name)}</b> {src_badge}{verdict_html}'
-            f'<div class="sub-note"><code>{_esc(row.subtitle)}</code></div></td>'
-            f'<td><span class="badge b-cat">{_esc(row.category_label)}</span></td>'
-            f'<td class="small">{_esc(row.date_range)}<div class="sub-note">{_esc(row.date_sub)}</div></td>'
-            f'<td class="num"><b>{_fmt_pct_span(row.ann_return_pct)}</b>{ann_sub}</td>'
-            f'<td class="num">{_fmt_pct_span(row.total_return_pct)}</td>'
-            f'<td class="num">{_esc(_fmt_num(row.sharpe_ratio, 2, signed=True))}</td>'
-            f'<td class="num">{_esc(_fmt_drawdown_pct(row.max_drawdown_pct))}</td>'
-            f'<td class="num"><b>{_fmt_pct_span(row.excess_ann_pct)}</b>{ex_sub}</td>'
-            f'<td class="num">{st2_main}{st2_sub}</td>'
-            f'<td class="small">{_esc(_fmt_short_dt(row.created_at))}'
-            f'<div class="sub-note"><code>{_esc(row.record_id)}</code></div></td>'
-            f"{rep_cell}</tr>"
+        tr_parts: list[str] = []
+        merged_placed = False
+
+        def _row_attrs(row: BacktestHubRow, row_cls: str, *, is_hidden: bool = False) -> str:
+            s_blob = " ".join(
+                part
+                for part in (
+                    grp.family_name,
+                    grp.family_id,
+                    row.variant_label,
+                    row.display_name,
+                    row.strategy_id,
+                    row.record_id,
+                    row.subtitle,
+                    row.category_code,
+                    row.category_label,
+                    row.date_range,
+                )
+                if part
+            )
+            hid_attr = " hidden" if is_hidden else ""
+            return (
+                f'<tr class="{row_cls}" data-hub-row="1" data-record-id="{_esc(row.record_id)}" '
+                f'data-strategy-id="{_esc(row.strategy_id)}" data-category="{_esc(grp.category_code)}" '
+                f'data-source="{_esc(row.source_kind)}" data-extension="{"1" if row.is_extension else "0"}" '
+                f'data-search="{_esc(s_blob)}"{hid_attr}>'
+            )
+
+        for row in core_rows:
+            prefix = ""
+            if not merged_placed:
+                prefix = fam_cell_html + cat_cell_html
+                merged_placed = True
+            tr_parts.append(f'{_row_attrs(row, "core-row")}{prefix}{_render_hub_row_cells(row)}</tr>')
+
+        if has_ext:
+            prefix = ""
+            if not merged_placed:
+                prefix = fam_cell_html + cat_cell_html
+                merged_placed = True
+            tr_parts.append(
+                f'<tr class="ext-toggle-row" data-ext-toggle-row="1">{prefix}'
+                f'<td class="ext-toggle-cell" colspan="6">'
+                f'<button type="button" class="btn-ext-toggle" aria-expanded="false">'
+                f'▶ 展开微调与对照拓展（{len(ext_rows)} 项）</button>'
+                f'</td></tr>'
+            )
+            for row in ext_rows:
+                tr_parts.append(f'{_row_attrs(row, "ext-row", is_hidden=True)}{_render_hub_row_cells(row)}</tr>')
+
+        tbodies_html.append(
+            f'<tbody class="family-group" data-family="{_esc(grp.family_id)}" '
+            f'data-category="{_esc(grp.category_code)}" data-ext-expanded="false" '
+            f'data-family-search="{_esc(fam_search)}" '
+            f'data-sort-family="{_esc(grp.family_name)}" '
+            f'data-sort-ann="{sort_ann}" data-sort-mdd="{sort_mdd}" '
+            f'data-sort-sharpe="{sort_sh}" data-sort-excess="{sort_ex}">\n'
+            + "\n".join(tr_parts)
+            + "\n</tbody>"
         )
 
-    tr_list.append(
-        '<tr id="hub-empty-row" hidden>'
-        '<td colspan="11"><div class="empty">当前分类或检索条件下无匹配策略回测记录，可点击“重置筛选”查看全部。</div></td>'
-        '</tr>'
+    folded_note = f"（已自动折叠 {view.folded_2x_count} 份 2× 滑点伴生压测至 1× 收益率栏）" if view.folded_2x_count > 0 else ""
+    bt_families_count = sum(1 for g in view.family_groups if g.has_backtest)
+    mf_chk_html = (
+        '    <label class="toggle-chk" title="主表默认仅展示完整策略回测（bt_*）；勾选后同表并列展示多因子合成消融草案（mfstudy_*）">'
+        '<input type="checkbox" id="hub-include-mf"> '
+        f'含多因子研究草案（{view.multifactor_records_count} 份）</label>\n'
+        if view.multifactor_records_count > 0
+        else ""
     )
 
     return (
@@ -2456,56 +4210,53 @@ def render_backtest_hub_html(
         '<span class="pill pill-safe">离线零外链 · 已脱敏</span></div>\n'
         '  <h1>历史回测中心</h1>\n'
         '  <div class="meta">'
-        f'完整策略记录：<b>{view.total_records}</b> 条（策略回测 <b>{view.backtest_records_count}</b> 份 · 多因子合成方案 <b>{view.multifactor_records_count}</b> 份）　|　'
-        f'已关联复盘报告：<b>{view.with_report_count}</b> 份　|　'
-        f'策略分类：<b>{len(view.category_tabs)}</b> 类<br>'
+        f'策略家族：<b>{bt_families_count}</b> 组　|　'
+        f'策略回测：<b>{view.backtest_records_count}</b> 份{_esc(folded_note)}　|　'
+        f'多因子合成草案：<b>{view.multifactor_records_count}</b> 份　|　'
+        f'已关联复盘报告：<b>{view.with_report_count}</b> 份<br>'
         f'最新研究时间：<b>{_esc(_fmt_dt_str(view.latest_created_at))}</b>　|　'
         f'中心刷新时间：<b>{_esc(_fmt_dt_str(view.generated_at))}</b>'
         "</div>\n"
         "</header>\n"
         '<div class="env-grid">'
-        f'<div class="env gold"><div class="v">{view.total_records}</div><div class="k">完整策略回测 / 方案总计</div></div>'
-        f'<div class="env"><div class="v">{view.backtest_records_count}</div><div class="k">策略引擎历史回测（bt_*.json）</div></div>'
-        f'<div class="env"><div class="v">{view.multifactor_records_count}</div><div class="k">多因子合成研究方案（mfstudy_*.json）</div></div>'
-        f'<div class="env"><div class="v">{view.with_report_count}</div><div class="k">已导出可点击复盘报告</div></div>'
+        f'<div class="env gold"><div class="v">{view.backtest_records_count}</div><div class="k">策略历史回测主记录（{bt_families_count} 个策略家族）</div></div>'
+        f'<div class="env"><div class="v">{view.with_report_count}</div><div class="k">已导出可点击离线复盘报告</div></div>'
+        f'<div class="env"><div class="v">{view.multifactor_records_count}</div><div class="k">多因子合成研究草案（mfstudy_*）</div></div>'
+        f'<div class="env"><div class="v">{len(view.category_tabs)}</div><div class="k">有效策略分类（自动隐藏空分类）</div></div>'
         '</div>\n'
         f'<div class="cat-tabs" role="tablist" aria-label="策略类型分页">{"".join(tab_buttons)}</div>\n'
         f'{"".join(subpage_panels_html)}\n'
         '<section id="sec-bt-hub">\n'
-        '  <h2><span class="num">1</span>全策略历史回测横向对比总表</h2>\n'
-        '  <p class="lead" id="hub-cat-desc">汇总全部完整策略历史回测与多因子合成方案，支持跨类型检索对比；点击上方策略类型分页可按流派查看并访问该类专属附属研究子页。</p>\n'
+        '  <h2><span class="num">1</span>策略家族历史回测横向对比总表</h2>\n'
+        '  <p class="lead" id="hub-cat-desc">按策略家族合并大格展示所有策略回测与多版本对照，2× 滑点压测自动折叠入收益率单元格；点击上方分类分页可按流派查看并访问专属研究子页。</p>\n'
         '  <div class="toolbar">\n'
         '    <label class="filter-lbl" for="hub-search">检索</label>\n'
-        '    <input id="hub-search" type="search" placeholder="输入策略名、ID、分类、区间或档案号">\n'
-        '    <select id="hub-source" aria-label="来源筛选">\n'
-        '      <option value="">全部来源</option>\n'
-        '      <option value="backtest">策略引擎回测 (bt_*)</option>\n'
-        '      <option value="multifactor_study">多因子合成研究 (mfstudy_*)</option>\n'
-        '    </select>\n'
+        '    <input id="hub-search" type="search" placeholder="输入家族名、版本名、策略 ID、分类或档案号">\n'
+        f'{mf_chk_html}'
         '    <button type="button" class="btn-reset" id="hub-reset">重置筛选</button>\n'
-        f'    <span class="count-pill" id="hub-count">显示 {view.total_records} / {view.total_records} 条策略回测</span>\n'
+        f'    <span class="count-pill" id="hub-count">显示 {bt_families_count} 个家族 · {view.backtest_records_count} 条版本</span>\n'
         '  </div>\n'
         '  <div class="table-wrap">\n'
-        '    <table id="bt-hub-table">\n'
+        '    <table id="bt-hub-table" class="hub-table">\n'
         '      <thead><tr>\n'
-        '        <th class="sortable" tabindex="0" aria-sort="none" data-sort-key="name" data-sort-type="str" data-default-dir="asc">策略 / 方案名 <span class="sort-ind">↕</span></th>\n'
+        '        <th class="sortable" tabindex="0" aria-sort="none" data-sort-key="family" data-sort-type="str" data-default-dir="asc">策略家族 <span class="sort-ind">↕</span></th>\n'
         '        <th>策略类型</th>\n'
-        '        <th>回测区间</th>\n'
-        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="ann" data-sort-type="num" data-default-dir="desc">年化收益 <span class="sort-ind">↕</span></th>\n'
-        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="tot" data-sort-type="num" data-default-dir="desc">累计收益 <span class="sort-ind">↕</span></th>\n'
-        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="sharpe" data-sort-type="num" data-default-dir="desc">夏普 <span class="sort-ind">↕</span></th>\n'
-        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="mdd" data-sort-type="num" data-default-dir="asc">最大回撤 <span class="sort-ind">↕</span></th>\n'
+        '        <th>版本 / 变体</th>\n'
+        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="ann" data-sort-type="num" data-default-dir="desc">收益率（1× / 2×） <span class="sort-ind">↕</span></th>\n'
+        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="mdd" data-sort-type="num" data-default-dir="asc">最大回撤（含修复） <span class="sort-ind">↕</span></th>\n'
+        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="sharpe" data-sort-type="num" data-default-dir="desc">风险收益指标 <span class="sort-ind">↕</span></th>\n'
         '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="excess" data-sort-type="num" data-default-dir="desc">相对基准超额 <span class="sort-ind">↕</span></th>\n'
-        '        <th class="num sortable" tabindex="0" aria-sort="none" data-sort-key="stress2x" data-sort-type="num" data-default-dir="desc">2× 滑点 / 压测 <span class="sort-ind">↕</span></th>\n'
-        '        <th class="sortable" tabindex="0" aria-sort="none" data-sort-key="created" data-sort-type="str" data-default-dir="desc">研究时间 <span class="sort-ind">↕</span></th>\n'
-        '        <th>复盘报告</th>\n'
+        '        <th>报告</th>\n'
         '      </tr></thead>\n'
-        f'      <tbody>{"".join(tr_list)}</tbody>\n'
+        f'      {"".join(tbodies_html)}\n'
+        '      <tbody id="hub-empty-tbody" hidden><tr id="hub-empty-row">'
+        '<td colspan="8"><div class="empty" id="hub-empty-hint">当前分类或检索条件下无匹配策略回测记录，可点击“重置筛选”查看全部。</div></td>'
+        '</tr></tbody>\n'
         '    </table>\n'
         '  </div>\n'
         '</section>\n'
         "<footer>"
-        "本页面为纯单文件离线脱敏 HTML（零外链），统一汇总本机全部历史回测与多因子合成方案；不含本机绝对路径、凭据密钥与个人账户绝对资金额。<br>"
+        "本页面为纯单文件离线脱敏 HTML（零外链），按策略家族汇总本机全部历史回测与多因子研究方案；不含本机绝对路径、凭据密钥与个人账户绝对资金额。<br>"
         f"历史回测中心 <code>{DEFAULT_BACKTEST_HUB_FILENAME}</code> · 刷新时间 {_esc(_fmt_dt_str(view.generated_at))}"
         "</footer>\n"
         "</main>\n"
@@ -2622,6 +4373,9 @@ def find_latest_backtest_links_by_strategy(
     bt_exact, bt_all = _scan_html_entries(bt_rep_dir)
     mf_exact, mf_all = _scan_html_entries(mf_rep_dir, skip_names=("index.html",))
 
+    stress_map = _find_bt_2x_stress_map(eff_bt or ())
+    folded_2x = _collect_folded_2x_ids(stress_map)
+
     best: dict[str, dict[str, Any]] = {}
 
     for raw in eff_bt or ():
@@ -2638,8 +4392,10 @@ def find_latest_backtest_links_by_strategy(
         if href is None:
             continue
         ts = str(raw.get("generated_at") or "")
+        is_main = bid not in folded_2x
         prev = best.get(sid)
-        if prev is None or ts > str(prev.get("created_at") or ""):
+        prev_key = (bool(prev.get("_is_main", True)), str(prev.get("created_at") or "")) if prev else None
+        if prev_key is None or (is_main, ts) > prev_key:
             pb = _pick_primary_benchmark(raw.get("benchmarks") or ())
             best[sid] = {
                 "record_id": bid,
@@ -2647,14 +4403,18 @@ def find_latest_backtest_links_by_strategy(
                 "href": href,
                 "report_filename": fn,
                 "date_range": f"{raw.get('start_date') or '—'} ~ {raw.get('end_date') or '—'}",
-                "ann_return_pct": _opt_float(raw.get("annualized_return_pct")),
-                "total_return_pct": _opt_float(raw.get("total_return_pct")),
-                "sharpe_ratio": _opt_float(raw.get("sharpe_ratio")),
-                "max_drawdown_pct": _opt_float(raw.get("max_drawdown_pct")),
+                "ann_return_pct": _extract_metric_float(raw, "annualized_return_pct"),
+                "total_return_pct": _extract_metric_float(raw, "total_return_pct"),
+                "sharpe_ratio": _extract_metric_float(raw, "sharpe_ratio"),
+                "max_drawdown_pct": _extract_metric_float(raw, "max_drawdown_pct"),
                 "excess_ann_pct": _opt_float(pb.get("excess_annualized_return_pct")) if pb else None,
                 "benchmark_name": str(pb.get("name") or pb.get("board_code") or "") if pb else None,
                 "created_at": ts,
+                "_is_main": is_main,
             }
+
+    for item in best.values():
+        item.pop("_is_main", None)
 
     for raw in eff_mf or ():
         if not isinstance(raw, Mapping):
@@ -2689,4 +4449,5 @@ def find_latest_backtest_links_by_strategy(
         }
 
     return best
+
 

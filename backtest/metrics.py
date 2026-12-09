@@ -211,6 +211,7 @@ class BacktestMetrics:
     risk_free_rate_annual: float = DEFAULT_RISK_FREE_RATE_ANNUAL
     sortino_ratio: float | None = None
     max_underwater_days: int | None = None
+    max_drawdown_recovery_days: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -224,6 +225,7 @@ class BacktestMetrics:
             "max_drawdown_pct": self.max_drawdown_pct,
             "max_drawdown_start": self.max_drawdown_start,
             "max_drawdown_end": self.max_drawdown_end,
+            "max_drawdown_recovery_days": self.max_drawdown_recovery_days,
             "annualized_volatility_pct": self.annualized_volatility_pct,
             "sharpe_ratio": self.sharpe_ratio,
             "sortino_ratio": self.sortino_ratio,
@@ -263,6 +265,7 @@ class BacktestMetrics:
         rf_annual = float(raw_rf) if raw_rf is not None else 0.0
         raw_sortino = data.get("sortino_ratio")
         raw_uw = data.get("max_underwater_days")
+        raw_rec = data.get("max_drawdown_recovery_days")
         return cls(
             trading_days=int(data["trading_days"]),
             initial_cash_cents=int(data["initial_cash_cents"]),
@@ -300,6 +303,7 @@ class BacktestMetrics:
             risk_free_rate_annual=rf_annual,
             sortino_ratio=float(raw_sortino) if raw_sortino is not None else None,
             max_underwater_days=int(raw_uw) if raw_uw is not None else None,
+            max_drawdown_recovery_days=int(raw_rec) if raw_rec is not None else None,
         )
 
 
@@ -341,12 +345,14 @@ def compute_backtest_metrics(
     else:
         ann_ret = ((final_equity / initial_cash_cents) ** (TRADING_DAYS_PER_YEAR / n_days) - 1.0) * 100.0
 
-    # Max drawdown & underwater duration (anchored at initial_cash before day 0)
+    # Max drawdown, recovery duration & underwater duration (anchored at initial_cash before day 0)
     peak_eq = initial_cash_cents
     peak_day: str | None = nav_series[0].trading_day if nav_series else None
     max_dd = 0.0
     dd_start: str | None = None
     dd_end: str | None = None
+    dd_peak_eq = initial_cash_cents
+    dd_end_idx: int | None = None
     cur_uw = 0
     max_uw = 0
 
@@ -356,7 +362,7 @@ def compute_backtest_metrics(
     total_ca = 0
     eq_sum = 0
 
-    for pt in nav_series:
+    for idx, pt in enumerate(nav_series):
         eq = pt.equity_cents
         eq_sum += eq
         total_div_cash += pt.dividend_cash_cents
@@ -380,6 +386,18 @@ def compute_backtest_metrics(
                 max_dd = dd
                 dd_start = peak_day
                 dd_end = pt.trading_day
+                dd_peak_eq = peak_eq
+                dd_end_idx = idx
+
+    dd_recovery_days: int | None = None
+    if n_days > 0:
+        if dd_end_idx is None:
+            dd_recovery_days = 0
+        else:
+            for j in range(dd_end_idx + 1, n_days):
+                if nav_series[j].equity_cents >= dd_peak_eq:
+                    dd_recovery_days = j - dd_end_idx
+                    break
 
     ann_vol = 0.0
     sharpe: float | None = None
@@ -494,6 +512,7 @@ def compute_backtest_metrics(
         risk_free_rate_annual=rf_annual,
         sortino_ratio=sortino,
         max_underwater_days=max_uw,
+        max_drawdown_recovery_days=dd_recovery_days,
     )
 
 
@@ -1010,6 +1029,12 @@ class BacktestResult:
     benchmarks: list[BenchmarkComparison] = field(default_factory=list)
     strategy_name: str | None = None
     strategy_category: str | None = None
+    family_id: str | None = None
+    family_name: str | None = None
+    family_desc: str | None = None
+    variant_label: str | None = None
+    is_extension: bool = False
+    variant_order: int | None = None
 
     def __post_init__(self) -> None:
         if BACKTEST_BASE_DISCLAIMER not in self.disclaimers:
@@ -1047,11 +1072,29 @@ class BacktestResult:
             out["strategy_name"] = self.strategy_name
         if self.strategy_category is not None:
             out["strategy_category"] = self.strategy_category
+        if self.family_id is not None:
+            out["family_id"] = self.family_id
+        if self.family_name is not None:
+            out["family_name"] = self.family_name
+        if self.family_desc is not None:
+            out["family_desc"] = self.family_desc
+        if self.variant_label is not None:
+            out["variant_label"] = self.variant_label
+        if self.is_extension:
+            out["is_extension"] = True
+        if self.variant_order is not None:
+            out["variant_order"] = self.variant_order
         return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BacktestResult:
         """从序列化字典还原 BacktestResult。"""
+        raw_vorder = data.get("variant_order")
+        vorder = (
+            int(raw_vorder)
+            if raw_vorder is not None and not isinstance(raw_vorder, bool)
+            else None
+        )
         return cls(
             backtest_id=str(data["backtest_id"]),
             mode=str(data["mode"]),
@@ -1079,7 +1122,117 @@ class BacktestResult:
             benchmarks=[BenchmarkComparison.from_dict(b) for b in (data.get("benchmarks") or [])],
             strategy_name=data.get("strategy_name"),
             strategy_category=data.get("strategy_category"),
+            family_id=data.get("family_id"),
+            family_name=data.get("family_name"),
+            family_desc=data.get("family_desc"),
+            variant_label=data.get("variant_label"),
+            is_extension=bool(data.get("is_extension", False)),
+            variant_order=vorder,
         )
+
+
+def compute_drawdown_stats_from_nav_dicts(
+    nav_series: Sequence[Mapping[str, Any]],
+    *,
+    initial_cash_cents: int | float | None = None,
+) -> tuple[str | None, str | None, int | None, int | None]:
+    """从原始 nav_series 字典列表零重算推导 (max_drawdown_start, max_drawdown_end, max_drawdown_recovery_days, max_underwater_days)。"""
+    if not nav_series:
+        return None, None, None, None
+    ordered = sorted(
+        (p for p in nav_series if isinstance(p, Mapping) and p.get("trading_day")),
+        key=lambda p: str(p["trading_day"]),
+    )
+    if not ordered:
+        return None, None, None, None
+
+    init_eq: float | None = None
+    if (
+        initial_cash_cents is not None
+        and not isinstance(initial_cash_cents, bool)
+        and isinstance(initial_cash_cents, (int, float))
+        and math.isfinite(float(initial_cash_cents))
+        and float(initial_cash_cents) > 0.0
+    ):
+        init_eq = float(initial_cash_cents)
+
+    series_vals: list[tuple[str, float]] = []
+    use_equity = init_eq is not None and all(
+        p.get("equity_cents") is not None
+        and not isinstance(p.get("equity_cents"), bool)
+        and isinstance(p.get("equity_cents"), (int, float))
+        and math.isfinite(float(p["equity_cents"]))
+        for p in ordered
+    )
+    if use_equity:
+        assert init_eq is not None
+        peak_val = init_eq
+        for p in ordered:
+            series_vals.append((str(p["trading_day"]), float(p["equity_cents"])))
+    else:
+        peak_val = 1.0
+        for p in ordered:
+            tot_ret = p.get("total_return_pct")
+            eq_raw = p.get("equity_cents")
+            if (
+                init_eq is not None
+                and eq_raw is not None
+                and not isinstance(eq_raw, bool)
+                and isinstance(eq_raw, (int, float))
+                and math.isfinite(float(eq_raw))
+            ):
+                val = float(eq_raw) / init_eq
+            elif (
+                tot_ret is not None
+                and not isinstance(tot_ret, bool)
+                and isinstance(tot_ret, (int, float))
+                and math.isfinite(float(tot_ret))
+            ):
+                val = 1.0 + float(tot_ret) / 100.0
+            else:
+                continue
+            series_vals.append((str(p["trading_day"]), val))
+
+    if not series_vals:
+        return None, None, None, None
+
+    peak_day: str | None = series_vals[0][0]
+    max_dd = 0.0
+    dd_start: str | None = None
+    dd_end: str | None = None
+    dd_peak_val = peak_val
+    dd_end_idx: int | None = None
+    cur_uw = 0
+    max_uw = 0
+
+    for idx, (day, val) in enumerate(series_vals):
+        if val >= peak_val:
+            if val > peak_val:
+                peak_val = val
+                peak_day = day
+            cur_uw = 0
+        elif peak_val > 0.0:
+            cur_uw += 1
+            if cur_uw > max_uw:
+                max_uw = cur_uw
+            dd = (1.0 - val / peak_val) * 100.0
+            if dd > max_dd:
+                max_dd = dd
+                dd_start = peak_day
+                dd_end = day
+                dd_peak_val = peak_val
+                dd_end_idx = idx
+
+    dd_recovery_days: int | None = None
+    if dd_end_idx is None:
+        dd_recovery_days = 0
+    else:
+        for j in range(dd_end_idx + 1, len(series_vals)):
+            if series_vals[j][1] >= dd_peak_val:
+                dd_recovery_days = j - dd_end_idx
+                break
+
+    return dd_start, dd_end, dd_recovery_days, max_uw
 
 
 def make_backtest_id(strategy_id: str, mode: str, *, now: datetime | None = None) -> str:
@@ -1116,7 +1269,7 @@ def load_backtest_result(settings: Settings, backtest_id: str) -> BacktestResult
 
 
 def list_backtest_results(settings: Settings) -> list[dict[str, Any]]:
-    """列举 <private>/data/backtests/ 下全部回测归档摘要。"""
+    """列举 <private>/data/backtests/ 下全部回测归档摘要（对缺少回撤修复天数的旧档直接从 nav_series 兼容推导）。"""
     root = backtests_dir(settings)
     if not root.is_dir():
         return []
@@ -1126,6 +1279,48 @@ def list_backtest_results(settings: Settings) -> list[dict[str, Any]]:
             data = json.loads(path.read_text(encoding="utf-8"))
             metrics = data.get("metrics") or {}
             fees = data.get("fees") or {}
+
+            dd_start = metrics.get("max_drawdown_start")
+            dd_end = metrics.get("max_drawdown_end")
+            has_rec_key = "max_drawdown_recovery_days" in metrics
+            dd_rec = metrics.get("max_drawdown_recovery_days")
+            max_uw = metrics.get("max_underwater_days")
+
+            need_derive = (
+                not has_rec_key
+                or max_uw is None
+                or (
+                    metrics.get("max_drawdown_pct") is not None
+                    and not isinstance(metrics.get("max_drawdown_pct"), bool)
+                    and float(metrics.get("max_drawdown_pct") or 0.0) > 1e-9
+                    and (dd_start is None or dd_end is None)
+                )
+            )
+            if need_derive:
+                raw_nav = data.get("nav_series")
+                if isinstance(raw_nav, list) and raw_nav:
+                    init_cash = data.get("initial_cash_cents")
+                    if init_cash is None:
+                        init_cash = metrics.get("initial_cash_cents")
+                    d_start, d_end, d_rec, d_uw = compute_drawdown_stats_from_nav_dicts(
+                        raw_nav,
+                        initial_cash_cents=init_cash,
+                    )
+                    if dd_start is None:
+                        dd_start = d_start
+                    if dd_end is None:
+                        dd_end = d_end
+                    if not has_rec_key:
+                        dd_rec = d_rec
+                    if max_uw is None:
+                        max_uw = d_uw
+
+            raw_vorder = data.get("variant_order")
+            vorder = (
+                int(raw_vorder)
+                if raw_vorder is not None and not isinstance(raw_vorder, bool)
+                else None
+            )
             out.append(
                 {
                     "backtest_id": data.get("backtest_id", path.stem),
@@ -1135,6 +1330,14 @@ def list_backtest_results(settings: Settings) -> list[dict[str, Any]]:
                     "strategy_version": data.get("strategy_version"),
                     "strategy_name": data.get("strategy_name"),
                     "strategy_category": data.get("strategy_category"),
+                    "family_id": data.get("family_id"),
+                    "family_name": data.get("family_name"),
+                    "family_desc": data.get("family_desc"),
+                    "variant_label": data.get("variant_label"),
+                    "is_extension": (
+                        bool(data["is_extension"]) if "is_extension" in data and data["is_extension"] is not None else None
+                    ),
+                    "variant_order": vorder,
                     "execution_price_mode": data.get("execution_price_mode"),
                     "start_date": data.get("start_date"),
                     "end_date": data.get("end_date"),
@@ -1142,10 +1345,13 @@ def list_backtest_results(settings: Settings) -> list[dict[str, Any]]:
                     "total_return_pct": metrics.get("total_return_pct"),
                     "annualized_return_pct": metrics.get("annualized_return_pct"),
                     "max_drawdown_pct": metrics.get("max_drawdown_pct"),
+                    "max_drawdown_start": dd_start,
+                    "max_drawdown_end": dd_end,
+                    "max_drawdown_recovery_days": dd_rec,
                     "sharpe_ratio": metrics.get("sharpe_ratio"),
                     "sortino_ratio": metrics.get("sortino_ratio"),
                     "calmar_ratio": metrics.get("calmar_ratio"),
-                    "max_underwater_days": metrics.get("max_underwater_days"),
+                    "max_underwater_days": max_uw,
                     "bilateral_annualized_turnover_pct": metrics.get("bilateral_annualized_turnover_pct"),
                     "filled_orders_count": metrics.get("filled_orders_count"),
                     "rejected_orders_count": metrics.get("rejected_orders_count"),
