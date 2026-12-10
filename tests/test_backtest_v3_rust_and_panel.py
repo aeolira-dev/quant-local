@@ -140,7 +140,7 @@ class TestRustAbiV3PendingSells(unittest.TestCase):
             build_rust_kernel(release=True)
 
     def test_abi_v3_available_and_import_isolation(self) -> None:
-        self.assertEqual(ABI_VERSION, 3)
+        self.assertGreaterEqual(ABI_VERSION, 3)
         self.assertTrue(is_rust_available())
         proc = subprocess.run(
             [

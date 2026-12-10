@@ -18,9 +18,9 @@ from typing import Any, Sequence
 
 from backtest.metrics import BacktestNavPoint, BacktestTradeRecord
 from factors.preprocess import _sequential_orthogonalize_py
-from ledger.account import FeeConfig, is_star_board_symbol
+from ledger.account import FeeConfig, is_star_board_symbol, validate_participation_pct
 
-ABI_VERSION = 3
+ABI_VERSION = 4
 
 SIDE_BUY = 1
 SIDE_SELL = 2
@@ -54,6 +54,7 @@ REJECT_NO_POSITION = 8
 REJECT_MAX_PRICE = 9
 REJECT_INSUFFICIENT_CASH = 10
 REJECT_INSUFFICIENT_CASH_LOCKED_BY_SELL = 11
+REJECT_PARTICIPATION_CAP = 12
 
 REJECTION_ORDER: tuple[str, ...] = (
     "UNKNOWN_SYMBOL",
@@ -65,6 +66,7 @@ REJECTION_ORDER: tuple[str, ...] = (
     "NO_POSITION",
     "T1_LOCKED",
     "ABOVE_MAX_PRICE",
+    "EXCEEDS_PARTICIPATION_CAP",
     "INSUFFICIENT_CASH",
 )
 
@@ -81,6 +83,7 @@ REJECT_CODE_TO_NAME: dict[int, str | None] = {
     REJECT_MAX_PRICE: "ABOVE_MAX_PRICE",
     REJECT_INSUFFICIENT_CASH: "INSUFFICIENT_CASH",
     REJECT_INSUFFICIENT_CASH_LOCKED_BY_SELL: "INSUFFICIENT_CASH_LOCKED_BY_SELL",
+    REJECT_PARTICIPATION_CAP: "EXCEEDS_PARTICIPATION_CAP",
 }
 
 REJECT_REASON_MAP: dict[str, str] = {
@@ -93,6 +96,7 @@ REJECT_REASON_MAP: dict[str, str] = {
     "NO_POSITION": "无该标的持仓",
     "T1_LOCKED": "受 A 股 T+1 限卖约束，可卖股数不足",
     "ABOVE_MAX_PRICE": "成交参考价高于最高可接受价",
+    "EXCEEDS_PARTICIPATION_CAP": "超出标的当日成交额参与率上限（向下取整不足最低买入股数）",
     "INSUFFICIENT_CASH": "可用资金不足",
     "INSUFFICIENT_CASH_LOCKED_BY_SELL": "资金不足（当日存在跌停/停牌卖单受阻，资金未回笼）",
 }
@@ -191,6 +195,7 @@ class CRebalanceConfig(ctypes.Structure):
         ("take_profit_bps", ctypes.c_int64),
         ("trailing_activate_bps", ctypes.c_int64),
         ("trailing_drawdown_bps", ctypes.c_int64),
+        ("max_participation_pct_micro", ctypes.c_int64),
     ]
 
 
@@ -219,6 +224,7 @@ class CBufferedRebalanceConfig(ctypes.Structure):
         ("stop_loss_bps", ctypes.c_int64),
         ("trailing_activate_bps", ctypes.c_int64),
         ("trailing_drawdown_bps", ctypes.c_int64),
+        ("max_participation_pct_micro", ctypes.c_int64),
     ]
 
 
@@ -301,6 +307,17 @@ def _compute_target_buy_shares(
     return max(0, lots) * MAIN_LOT_SHARES
 
 
+def _compute_participation_cap_shares(
+    amount_cents: int,
+    pct_micro: int,
+    price_micro: int,
+    is_star: bool = False,
+) -> int:
+    if amount_cents <= 0 or pct_micro <= 0 or price_micro <= 0:
+        return 0
+    return _compute_target_buy_shares(amount_cents, pct_micro, price_micro, is_star=is_star)
+
+
 def _lib_filename() -> str:
     sys_name = platform.system().lower()
     if sys_name == "windows":
@@ -361,6 +378,7 @@ def _configure_cdll(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.quant_bt_run_orders.argtypes = [
         ctypes.c_int64,
         ctypes.POINTER(CFeeConfig),
+        ctypes.c_int64,
         ctypes.c_uint32,
         ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_uint8),
@@ -368,6 +386,7 @@ def _configure_cdll(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint32),
         ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_int64),
@@ -401,6 +420,7 @@ def _configure_cdll(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_uint8),
         ctypes.POINTER(CCorpAction),
         ctypes.c_uint32,
@@ -428,6 +448,7 @@ def _configure_cdll(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint32),
         ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_int64),
@@ -517,6 +538,7 @@ class KernelMarketData:
     bar_limit_down_micro: array  # 'q' (int64)
     bar_suspended: bytearray
     sym_is_star: bytearray = field(default_factory=bytearray)
+    bar_amount_cents: array = field(default_factory=lambda: array("q"))
 
     def __post_init__(self) -> None:
         if self.sym_is_star is None or (len(self.sym_is_star) == 0 and len(self.symbols) > 0):
@@ -524,6 +546,13 @@ class KernelMarketData:
         elif len(self.sym_is_star) != len(self.symbols):
             raise ValueError(
                 f"sym_is_star 长度 ({len(self.sym_is_star)}) 必须与 symbols 长度 ({len(self.symbols)}) 一致"
+            )
+        n_b = len(self.bar_sym_idx)
+        if self.bar_amount_cents is None or (len(self.bar_amount_cents) == 0 and n_b > 0):
+            self.bar_amount_cents = array("q", [-1] * n_b)
+        elif len(self.bar_amount_cents) != n_b:
+            raise ValueError(
+                f"bar_amount_cents 长度 ({len(self.bar_amount_cents)}) 必须与 bar_sym_idx 长度 ({n_b}) 一致"
             )
 
     @property
@@ -610,6 +639,7 @@ class RebalanceRules:
     trailing_activate_pct: float | None = None
     trailing_drawdown_pct: float | None = None
     carry_pending_sells: bool = False
+    max_daily_amount_participation_pct: float | None = None
 
 
 @dataclass(frozen=True)
@@ -636,6 +666,8 @@ def _rebal_to_c(cfg: RebalanceRules) -> CRebalanceConfig:
     tp_bps = int(round(cfg.take_profit_pct * 100)) if cfg.take_profit_pct is not None else 0
     ta_bps = int(round(cfg.trailing_activate_pct * 100)) if cfg.trailing_activate_pct is not None else 0
     td_bps = int(round(cfg.trailing_drawdown_pct * 100)) if cfg.trailing_drawdown_pct is not None else 0
+    cap_pct = validate_participation_pct(cfg.max_daily_amount_participation_pct)
+    cap_micro = to_micro(cap_pct) if cap_pct is not None else 0
     return CRebalanceConfig(
         max_positions=int(cfg.max_positions),
         sell_not_in_target=1 if cfg.sell_not_in_target else 0,
@@ -645,6 +677,7 @@ def _rebal_to_c(cfg: RebalanceRules) -> CRebalanceConfig:
         take_profit_bps=tp_bps,
         trailing_activate_bps=ta_bps,
         trailing_drawdown_bps=td_bps,
+        max_participation_pct_micro=cap_micro,
     )
 
 
@@ -661,12 +694,18 @@ def _c_order_out_to_record(
     side_str = "buy" if int(item.side) == SIDE_BUY else ("sell" if int(item.side) == SIDE_SELL else "unknown")
     rej_code = REJECT_CODE_TO_NAME.get(int(item.reject_code))
     raw_px = round(int(item.raw_price_micro) / PRICE_SCALE, 6) if int(item.raw_price_micro) > 0 else None
+    req_sh = int(item.requested_shares)
+    fil_sh = int(item.filled_shares)
+    eff_note = note
+    if rej_code is None and side_str == "buy" and 0 < fil_sh < req_sh:
+        shrink_tag = f"[参与率缩量 {req_sh}->{fil_sh}股]"
+        eff_note = f"{note} {shrink_tag}".strip()
     return BacktestTradeRecord(
         trading_day=day_str,
         symbol=sym_str,
         side=side_str,
-        requested_shares=int(item.requested_shares),
-        filled_shares=int(item.filled_shares),
+        requested_shares=req_sh,
+        filled_shares=fil_sh,
         raw_price=raw_px,
         gross_cents=int(item.gross_cents),
         slippage_cents=int(item.slippage_cents),
@@ -676,7 +715,7 @@ def _c_order_out_to_record(
         realized_pnl_delta_cents=int(item.realized_pnl_delta_cents),
         reject_code=rej_code,
         reject_reason=REJECT_REASON_MAP.get(rej_code) if rej_code else None,
-        note=note,
+        note=eff_note,
     )
 
 
@@ -718,6 +757,7 @@ def _market_pointers(market: KernelMarketData):
         bar_close_p = (ctypes.c_int64 * n_bars).from_buffer(market.bar_close_price_micro)
         bar_lu_p = (ctypes.c_int64 * n_bars).from_buffer(market.bar_limit_up_micro)
         bar_ld_p = (ctypes.c_int64 * n_bars).from_buffer(market.bar_limit_down_micro)
+        bar_amt_p = (ctypes.c_int64 * n_bars).from_buffer(market.bar_amount_cents)
         bar_susp_p = (ctypes.c_uint8 * n_bars).from_buffer(market.bar_suspended)
     else:
         bar_sym_p = ctypes.POINTER(ctypes.c_uint32)()
@@ -726,6 +766,7 @@ def _market_pointers(market: KernelMarketData):
         bar_close_p = ctypes.POINTER(ctypes.c_int64)()
         bar_lu_p = ctypes.POINTER(ctypes.c_int64)()
         bar_ld_p = ctypes.POINTER(ctypes.c_int64)()
+        bar_amt_p = ctypes.POINTER(ctypes.c_int64)()
         bar_susp_p = ctypes.POINTER(ctypes.c_uint8)()
     return (
         sym_is_star_p,
@@ -737,6 +778,7 @@ def _market_pointers(market: KernelMarketData):
         bar_close_p,
         bar_lu_p,
         bar_ld_p,
+        bar_amt_p,
         bar_susp_p,
     )
 
@@ -910,7 +952,12 @@ class _PyEngineState:
                     )
         return True, total_div_inflow
 
-    def execute_order(self, mv: KernelMarketData, order: COrderInput) -> COrderOutput:
+    def execute_order(
+        self,
+        mv: KernelMarketData,
+        order: COrderInput,
+        max_participation_pct_micro: int = 0,
+    ) -> COrderOutput:
         d = int(order.day_idx)
         s = int(order.sym_idx)
         side = int(order.side)
@@ -935,6 +982,7 @@ class _PyEngineState:
         price = int(mv.bar_exec_price_micro[b_idx])
         limit_up = int(mv.bar_limit_up_micro[b_idx])
         limit_down = int(mv.bar_limit_down_micro[b_idx])
+        amount_cents = int(mv.bar_amount_cents[b_idx]) if b_idx < len(mv.bar_amount_cents) else -1
         out.raw_price_micro = price
         is_star = mv.is_star(s)
 
@@ -953,8 +1001,20 @@ class _PyEngineState:
                 out.reject_code = REJECT_MAX_PRICE
                 return out
 
-            raw_gross = _compute_raw_gross_cents(price, shares)
-            gross = _compute_slipped_gross_cents(price, shares, int(self.fees.slippage_scaled), True)
+            eff_shares = shares
+            if max_participation_pct_micro > 0 and amount_cents >= 0:
+                cap_shares = _compute_participation_cap_shares(
+                    amount_cents, max_participation_pct_micro, price, is_star=is_star
+                )
+                if eff_shares > cap_shares:
+                    min_sh = STAR_MIN_SHARES if is_star else MAIN_LOT_SHARES
+                    if cap_shares < min_sh:
+                        out.reject_code = REJECT_PARTICIPATION_CAP
+                        return out
+                    eff_shares = cap_shares
+
+            raw_gross = _compute_raw_gross_cents(price, eff_shares)
+            gross = _compute_slipped_gross_cents(price, eff_shares, int(self.fees.slippage_scaled), True)
             slippage = gross - raw_gross
             commission = max(
                 int(self.fees.min_commission_cents),
@@ -966,14 +1026,14 @@ class _PyEngineState:
                 return out
 
             self.cash_cents -= total_cost
-            self.total_shares[s] += shares
-            self.locked_today_shares[s] += shares
+            self.total_shares[s] += eff_shares
+            self.locked_today_shares[s] += eff_shares
             self.cost_basis_cents[s] += total_cost
             if self.peak_price_micro[s] < price:
                 self.peak_price_micro[s] = price
             self.add_active(s)
 
-            out.filled_shares = shares
+            out.filled_shares = eff_shares
             out.gross_cents = gross
             out.slippage_cents = slippage
             out.commission_cents = commission
@@ -1130,9 +1190,12 @@ def run_orders_kernel(
     corp_actions: Sequence[KernelCorpActionSpec] = (),
     symbol_migrations: Sequence[KernelSymbolMigrationSpec] = (),
     backend: str = "auto",
+    max_daily_amount_participation_pct: float | None = None,
 ) -> KernelRunOutput:
     """运行显式订单流整数分撮合核（自动选 Rust C-ABI 或显式回退纯 Python 同契约核）。"""
     t0 = time_mod.monotonic()
+    cap_pct = validate_participation_pct(max_daily_amount_participation_pct)
+    cap_micro = to_micro(cap_pct) if cap_pct is not None else 0
     actual_backend, lib = _resolve_backend(backend)
     c_fees = _fee_to_c(fees)
     ca_buf, n_ca = _pack_corp_actions(corp_actions)
@@ -1189,6 +1252,7 @@ def run_orders_kernel(
             lib.quant_bt_run_orders(
                 ctypes.c_int64(initial_cash_cents),
                 ctypes.byref(c_fees),
+                ctypes.c_int64(cap_micro),
                 ctypes.c_uint32(market.n_days),
                 ctypes.c_uint32(market.n_symbols),
                 ptrs[0],
@@ -1202,6 +1266,7 @@ def run_orders_kernel(
                 ptrs[7],
                 ptrs[8],
                 ptrs[9],
+                ptrs[10],
                 ca_buf,
                 ctypes.c_uint32(n_ca),
                 mig_buf,
@@ -1270,7 +1335,7 @@ def run_orders_kernel(
                     ca_applied += 1
                     div_cash += inflow
         for oi_idx in orders_by_day[d]:
-            py_out[oi_idx] = eng.execute_order(market, c_orders_in[oi_idx])
+            py_out[oi_idx] = eng.execute_order(market, c_orders_in[oi_idx], cap_micro)
         c_nav = eng.update_eod_peaks_and_snapshot(market, d, ca_applied, div_cash)
         nav_pts_py.append(_c_nav_to_point(c_nav, market.dates, initial_cash_cents))
 
@@ -1349,6 +1414,7 @@ def run_rebalance_kernel(
                     ptrs[7],
                     ptrs[8],
                     ptrs[9],
+                    ptrs[10],
                     ca_buf,
                     ctypes.c_uint32(n_ca),
                     mig_buf,
@@ -1570,7 +1636,7 @@ def run_rebalance_kernel(
                 shares=sh,
                 max_price_micro=int(sg.max_price_micro),
             )
-            res = eng.execute_order(market, ord_in)
+            res = eng.execute_order(market, ord_in, int(c_rebal.max_participation_pct_micro))
             if int(res.reject_code) == REJECT_INSUFFICIENT_CASH and had_blocked_sell_today:
                 res.reject_code = REJECT_INSUFFICIENT_CASH_LOCKED_BY_SELL
             emitted_out.append((res, ""))
@@ -1665,6 +1731,7 @@ def run_buffered_rebalance_rust(
                 ptrs[7],
                 ptrs[8],
                 ptrs[9],
+                ptrs[10],
                 ca_buf,
                 ctypes.c_uint32(n_ca),
                 eff_mig_buf,

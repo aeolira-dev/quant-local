@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator, Mapping
 import ctypes
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -56,7 +57,7 @@ from backtest.rust_bridge import (
     to_signed_micro,
 )
 from factors.preprocess import DEFAULT_MAD_N, DEFAULT_MAD_SCALE
-from ledger.account import FeeConfig
+from ledger.account import FeeConfig, validate_participation_pct
 
 DEFAULT_MOMENTUM_LIQUID_PARAMS: dict[str, Any] = {
     "exclude_st": True,
@@ -1774,6 +1775,8 @@ def build_kernel_market_data(
     need_bar_cols = ["trade_date", "symbol", "high", "close", "limit_up", "limit_down", "suspended"]
     if execution_price_mode == "open" and "open" in bars_df.columns:
         need_bar_cols.append("open")
+    if "amount" in bars_df.columns:
+        need_bar_cols.append("amount")
     date_cond = (pl.col("trade_date") >= first_day) & (pl.col("trade_date") <= last_day)
 
     if active_symbols is not None:
@@ -1816,6 +1819,20 @@ def build_kernel_market_data(
             .alias(alias)
         )
 
+    if "amount" in sub.columns:
+        amt_cents_expr = (
+            pl.when(
+                pl.col("amount").is_not_null()
+                & pl.col("amount").is_finite()
+                & (pl.col("amount") >= 0)
+            )
+            .then((pl.col("amount").cast(pl.Float64) * 100.0).round(0).cast(pl.Int64))
+            .otherwise(-1)
+            .alias("_amt_c")
+        )
+    else:
+        amt_cents_expr = pl.lit(-1, dtype=pl.Int64).alias("_amt_c")
+
     packed = (
         sub.join(day_df, on="trade_date", how="inner")
         .join(sym_df, on="symbol", how="inner")
@@ -1829,6 +1846,7 @@ def build_kernel_market_data(
                 _to_micro_expr(pl.col("close"), "_close_m"),
                 _to_micro_expr(pl.col("limit_up"), "_lu_m"),
                 _to_micro_expr(pl.col("limit_down"), "_ld_m"),
+                amt_cents_expr,
                 pl.col("suspended").fill_null(False).cast(pl.UInt8).alias("_susp"),
             ]
         )
@@ -1858,6 +1876,7 @@ def build_kernel_market_data(
         bar_limit_up_micro=_series_to_c_array(packed["_lu_m"], "q", 8),
         bar_limit_down_micro=_series_to_c_array(packed["_ld_m"], "q", 8),
         bar_suspended=_series_to_c_array(packed["_susp"], "B", 1),
+        bar_amount_cents=_series_to_c_array(packed["_amt_c"], "q", 8),
     )
 
     # 同步打包除权事件
@@ -2631,6 +2650,7 @@ def run_buffered_rebalance_kernel(
     carry_pending_sells: bool = False,
     symbol_migrations: Sequence[KernelSymbolMigrationSpec] = (),
     backend: str = "auto",
+    max_daily_amount_participation_pct: float | None = None,
 ) -> KernelRunOutput:
     """整数分确定性 Top-N 缓冲区调仓内核（Rust C-ABI 优先，同契约纯 Python 回退，0 分误差对齐）。
 
@@ -2679,6 +2699,8 @@ def run_buffered_rebalance_kernel(
     has_max_cg = max_confirm_gain_pct is not None
     min_cg_micro = to_signed_micro(min_confirm_gain_pct) if has_min_cg else 0
     max_cg_micro = to_signed_micro(max_confirm_gain_pct) if has_max_cg else 0
+    cap_pct = validate_participation_pct(max_daily_amount_participation_pct)
+    cap_micro = to_micro(cap_pct) if cap_pct is not None else 0
 
     ca_ref_micro_by_day_sym: dict[tuple[int, int], int] = {}
     for i in range(n_ca):
@@ -2737,6 +2759,7 @@ def run_buffered_rebalance_kernel(
             stop_loss_bps=sl_bps,
             trailing_activate_bps=ta_bps,
             trailing_drawdown_bps=td_bps,
+            max_participation_pct_micro=cap_micro,
         )
         return run_buffered_rebalance_rust(
             lib,
@@ -3030,7 +3053,7 @@ def run_buffered_rebalance_kernel(
                         shares=sh,
                         max_price_micro=eff_max_px_m,
                     )
-                    res = eng.execute_order(market, ord_in)
+                    res = eng.execute_order(market, ord_in, cap_micro)
                     if int(res.reject_code) == REJECT_INSUFFICIENT_CASH and had_blocked_sell_today:
                         res.reject_code = REJECT_INSUFFICIENT_CASH_LOCKED_BY_SELL
                     emitted_out.append((res, f"缓冲区第{sg.rank}名买入"))
@@ -3136,33 +3159,201 @@ _PRECOMP_ROUND6_FACTORS: frozenset[str] = frozenset(
 )
 
 
-def _fill_precomputed_from_df(
-    df_sub: Any,
+_FIN_PRECOMP_CHUNK_DAYS = 64
+
+
+def _build_day_slice_index(df: Any) -> tuple[Any, dict[str, tuple[int, int]]]:
+    """将含 trade_date 列的 Polars 表按交易日排序并建立轻量 (offset, length) 行切片索引。"""
+    if df is None or df.height == 0:
+        return None, {}
+    sorted_df = df.sort("trade_date")
+    counts = sorted_df.group_by("trade_date", maintain_order=True).len()
+    slices: dict[str, tuple[int, int]] = {}
+    offset = 0
+    for d_val, ln_val in zip(counts["trade_date"].to_list(), counts["len"].to_list()):
+        ln_int = int(ln_val)
+        slices[str(d_val)] = (offset, ln_int)
+        offset += ln_int
+    return sorted_df, slices
+
+
+def _fill_day_bucket_from_slice(
+    df: Any,
+    slices: dict[str, tuple[int, int]],
     fids: Sequence[str],
-    out: dict[str, dict[str, dict[str, float]]],
+    day_iso: str,
+    bucket: dict[str, dict[str, float]],
 ) -> None:
-    if df_sub is None or df_sub.height == 0 or not fids:
+    if df is None or not fids:
         return
-    parts = df_sub.partition_by("trade_date", as_dict=True, include_key=False)
-    for key_tuple, part_df in parts.items():
-        day_iso = str(key_tuple[0]) if isinstance(key_tuple, tuple) else str(key_tuple)
-        day_bucket = out.get(day_iso)
-        if day_bucket is None:
+    sl = slices.get(day_iso)
+    if sl is None:
+        return
+    off, ln = sl
+    part_df = df.slice(off, ln)
+    syms_list = part_df["symbol"].to_list()
+    for fid in fids:
+        if fid not in part_df.columns:
             continue
-        syms_list = part_df["symbol"].to_list()
-        for fid in fids:
-            if fid not in part_df.columns:
-                continue
-            vals_list = part_df[fid].to_list()
-            target = day_bucket[fid]
-            if fid in _PRECOMP_ROUND6_FACTORS:
-                for sym, v in zip(syms_list, vals_list):
-                    if v is not None and math.isfinite(v):
-                        target[sym] = round(v, 6)
-            else:
-                for sym, v in zip(syms_list, vals_list):
-                    if v is not None and math.isfinite(v):
-                        target[sym] = v
+        vals_list = part_df[fid].to_list()
+        target = bucket[fid]
+        if fid in _PRECOMP_ROUND6_FACTORS:
+            for sym, v in zip(syms_list, vals_list):
+                if v is not None and math.isfinite(v):
+                    target[sym] = round(v, 6)
+        else:
+            for sym, v in zip(syms_list, vals_list):
+                if v is not None and math.isfinite(v):
+                    target[sym] = v
+
+
+class PrecomputedFactorStore(Mapping[str, dict[str, dict[str, float]]]):
+    """紧凑按日切片 + 分块惰性 PIT 财报的预计算因子容器（兼容 dict/Mapping 读写与 pop 语义）。
+
+    仅在内存中持有紧凑 Polars 列式表及当前活跃的 64 日财报块，按日按需物化单日
+    `{factor_id: {symbol: float}}`，避免 12 年全市场嵌套 Python 字典引发的 GB 级内存峰值。
+    """
+
+    def __init__(
+        self,
+        day_list: Sequence[str],
+        active_fids: Sequence[str],
+        *,
+        daily_df: Any = None,
+        daily_slices: dict[str, tuple[int, int]] | None = None,
+        daily_fids: Sequence[str] = (),
+        to_df: Any = None,
+        to_slices: dict[str, tuple[int, int]] | None = None,
+        val_df: Any = None,
+        val_slices: dict[str, tuple[int, int]] | None = None,
+        val_fids: Sequence[str] = (),
+        fin_ev_df: Any = None,
+        fin_syms_df: Any = None,
+        fin_dm_mv_df: Any = None,
+        fin_fids: Sequence[str] = (),
+        fin_chunk_days: int = _FIN_PRECOMP_CHUNK_DAYS,
+    ) -> None:
+        self._days_order: list[str] = list(day_list)
+        self._remaining: dict[str, None] = {d: None for d in self._days_order}
+        self._active_fids: tuple[str, ...] = tuple(active_fids)
+        self._daily_df = daily_df
+        self._daily_slices: dict[str, tuple[int, int]] = daily_slices or {}
+        self._daily_fids: tuple[str, ...] = tuple(daily_fids)
+        self._to_df = to_df
+        self._to_slices: dict[str, tuple[int, int]] = to_slices or {}
+        self._val_df = val_df
+        self._val_slices: dict[str, tuple[int, int]] = val_slices or {}
+        self._val_fids: tuple[str, ...] = tuple(val_fids)
+
+        self._fin_ev_df = fin_ev_df
+        self._fin_syms_df = fin_syms_df
+        self._fin_dm_mv_df = fin_dm_mv_df
+        self._fin_fids: tuple[str, ...] = tuple(fin_fids)
+        self._fin_chunks: list[list[str]] = []
+        self._day_to_fin_chunk: dict[str, int] = {}
+        self._fin_chunk_remaining: list[set[str]] = []
+        self._fin_cur_idx: int = -1
+        self._fin_cur_df: Any = None
+        self._fin_cur_slices: dict[str, tuple[int, int]] = {}
+
+        if self._fin_fids and self._fin_ev_df is not None and self._fin_syms_df is not None:
+            sorted_days = sorted(self._days_order)
+            step = max(1, int(fin_chunk_days))
+            for start_i in range(0, len(sorted_days), step):
+                chunk = sorted_days[start_i : start_i + step]
+                c_idx = len(self._fin_chunks)
+                self._fin_chunks.append(chunk)
+                self._fin_chunk_remaining.append(set(chunk))
+                for d in chunk:
+                    self._day_to_fin_chunk[d] = c_idx
+
+    def _ensure_fin_chunk(self, chunk_idx: int) -> None:
+        if self._fin_cur_idx == chunk_idx and self._fin_cur_df is not None:
+            return
+        import polars as pl
+
+        self._fin_cur_df = None
+        self._fin_cur_slices = {}
+        self._fin_cur_idx = chunk_idx
+        chunk_days = self._fin_chunks[chunk_idx]
+        if not chunk_days or self._fin_syms_df is None or self._fin_syms_df.height == 0:
+            return
+        draft_df = pl.DataFrame({"trade_date": chunk_days}, schema={"trade_date": pl.String})
+        grid = self._fin_syms_df.join(draft_df, how="cross")
+        if "deducted_ep_ttm" in self._fin_fids and self._fin_dm_mv_df is not None:
+            c_start, c_end = chunk_days[0], chunk_days[-1]
+            dm_sub = self._fin_dm_mv_df.filter(
+                (pl.col("trade_date") >= c_start) & (pl.col("trade_date") <= c_end)
+            )
+            grid = grid.join(dm_sub, on=["symbol", "trade_date"], how="left")
+        fin_joined = join_pit_financial_events(grid, self._fin_ev_df)
+        if "revenue_growth_ttm" in self._fin_fids:
+            fin_joined = fin_joined.with_columns(pl.col("revenue_yoy").alias("revenue_growth_ttm"))
+        fin_out = fin_joined.select(["trade_date", "symbol", *self._fin_fids])
+        self._fin_cur_df, self._fin_cur_slices = _build_day_slice_index(fin_out)
+
+    def _materialize_day(self, day_iso: str) -> dict[str, dict[str, float]]:
+        bucket: dict[str, dict[str, float]] = {fid: {} for fid in self._active_fids}
+        if self._daily_df is not None and self._daily_fids:
+            _fill_day_bucket_from_slice(self._daily_df, self._daily_slices, self._daily_fids, day_iso, bucket)
+        if self._to_df is not None:
+            _fill_day_bucket_from_slice(self._to_df, self._to_slices, ("turnover_mean_20d",), day_iso, bucket)
+        if self._val_df is not None and self._val_fids:
+            _fill_day_bucket_from_slice(self._val_df, self._val_slices, self._val_fids, day_iso, bucket)
+        if self._fin_fids:
+            c_idx = self._day_to_fin_chunk.get(day_iso)
+            if c_idx is not None:
+                self._ensure_fin_chunk(c_idx)
+                _fill_day_bucket_from_slice(
+                    self._fin_cur_df, self._fin_cur_slices, self._fin_fids, day_iso, bucket
+                )
+        return bucket
+
+    def __getitem__(self, key: str) -> dict[str, dict[str, float]]:
+        if key not in self._remaining:
+            raise KeyError(key)
+        return self._materialize_day(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._remaining)
+
+    def __len__(self) -> int:
+        return len(self._remaining)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._remaining
+
+    def pop(self, key: str, default: Any = None) -> Any:
+        if key not in self._remaining:
+            return default
+        data = self._materialize_day(key)
+        del self._remaining[key]
+        c_idx = self._day_to_fin_chunk.get(key)
+        if c_idx is not None:
+            rem_set = self._fin_chunk_remaining[c_idx]
+            rem_set.discard(key)
+            if not rem_set and self._fin_cur_idx == c_idx:
+                self._fin_cur_df = None
+                self._fin_cur_slices = {}
+                self._fin_cur_idx = -1
+        if not self._remaining:
+            self.clear()
+        return data
+
+    def clear(self) -> None:
+        self._remaining.clear()
+        self._daily_df = None
+        self._daily_slices.clear()
+        self._to_df = None
+        self._to_slices.clear()
+        self._val_df = None
+        self._val_slices.clear()
+        self._fin_ev_df = None
+        self._fin_syms_df = None
+        self._fin_dm_mv_df = None
+        self._fin_cur_df = None
+        self._fin_cur_slices.clear()
+        self._fin_cur_idx = -1
 
 
 def precompute_public_factors_panel(
@@ -3171,15 +3362,15 @@ def precompute_public_factors_panel(
     draft_days: Sequence[str],
     *,
     total_warmup: int | None = None,
-) -> dict[str, dict[str, dict[str, float]]]:
-    """在 Polars 中一次性向量化预计算公开 v1.0.0 基础因子面板（零前视偏差、与 factors/public/*.py 逐位等价）。
+) -> Mapping[str, dict[str, dict[str, float]]]:
+    """在 Polars 中向量化预计算公开 v1.0.0 基础因子面板（紧凑按日切片存储、零前视偏差、与 factors/public/*.py 逐位等价）。
 
-    返回 `{day_iso: {factor_id: {symbol: float_val}}}`：
+    返回兼容 `Mapping` 与 `.pop(day_iso)` 的 `PrecomputedFactorStore`（无可用组时返回空 `{}`）：
     - 缺失值、停牌缺日、非有限值及未满足预热窗口的标的一律省略，供调用方按缺数语义处理，绝不静默填零；
     - 9 个纯日线因子严格仅在非停牌日线上滚动，并按 `total_warmup * 2 + 20` 自然日回看边界与 `factors/engine.py` 对齐；
     - `turnover_mean_20d`、`book_to_market`、`log_market_cap` 仅在 `aux_tables["daily_metrics"]` 存在时预计算；
-    - 5 个 PIT 财报因子仅在 `aux_tables["financial_events"]` 存在且无逐日 `financial_ttm` 覆盖表时预计算
-      （其中 `deducted_ep_ttm` 同时要求 `daily_metrics` 存在）。
+    - 5 个 PIT 财报因子仅在 `aux_tables["financial_events"]` 存在且无逐日 `financial_ttm` 覆盖表时按 64 日分块惰性计算
+      （其中 `deducted_ep_ttm` 同时要求 `daily_metrics` 存在），显著降低长周期峰值内存。
     """
     import polars as pl
 
@@ -3193,16 +3384,22 @@ def precompute_public_factors_panel(
         return {}
 
     max_draft_day = max(day_list)
-    out: dict[str, dict[str, dict[str, float]]] = {d: {} for d in day_list}
+    active_fids: list[str] = []
     any_group = False
+
+    daily_df_sorted: Any = None
+    daily_slices: dict[str, tuple[int, int]] = {}
+    to_df_sorted: Any = None
+    to_slices: dict[str, tuple[int, int]] = {}
+    val_df_sorted: Any = None
+    val_slices: dict[str, tuple[int, int]] = {}
+    val_fids_used: list[str] = []
 
     # 1. 纯日线量价因子（9 个，仅在非停牌 K 线上计算）
     daily_fids = [fid for fid in req_fids if fid in _PRECOMP_DAILY_BAR_FACTORS]
     if daily_fids and hist_panel.bars_df is not None and hist_panel.bars_df.height > 0:
         any_group = True
-        for d in day_list:
-            for fid in daily_fids:
-                out[d][fid] = {}
+        active_fids.extend(daily_fids)
 
         eff_warmup = (
             int(total_warmup)
@@ -3287,8 +3484,8 @@ def precompute_public_factors_panel(
                 )
 
             df_b = active_bars.with_columns(base_exprs)
+            del active_bars
 
-            # 第一阶段派生列（避免嵌套 over）
             stage1_exprs: list[Any] = []
             if "volatility_20d" in dfid_set:
                 adj_c = pl.col("_adj_c")
@@ -3310,7 +3507,6 @@ def precompute_public_factors_panel(
                     <= win_back_days
                 )
 
-            # 第二阶段滚动指标
             stage2_exprs: list[Any] = []
             if "ret_5d" in dfid_set:
                 v0 = pl.col("_adj_c").shift(5).over("symbol")
@@ -3402,7 +3598,9 @@ def precompute_public_factors_panel(
                 .filter(pl.col("trade_date").is_in(day_list))
                 .select(["trade_date", "symbol", *daily_fids])
             )
-            _fill_precomputed_from_df(df_b_out, daily_fids, out)
+            del df_b
+            daily_df_sorted, daily_slices = _build_day_slice_index(df_b_out)
+            del df_b_out
 
     # 2. daily_metrics 因子（turnover_mean_20d / book_to_market / log_market_cap）
     dm_raw = hist_panel.aux_tables.get("daily_metrics")
@@ -3433,9 +3631,7 @@ def precompute_public_factors_panel(
 
     if dm_fids and dm_clean is not None:
         any_group = True
-        for d in day_list:
-            for fid in dm_fids:
-                out[d][fid] = {}
+        active_fids.extend(dm_fids)
 
         if "turnover_mean_20d" in dm_fids:
             cal_src = (
@@ -3476,12 +3672,13 @@ def precompute_public_factors_panel(
                     .filter(pl.col("trade_date").is_in(day_list))
                     .select(["trade_date", "symbol", "turnover_mean_20d"])
                 )
-                _fill_precomputed_from_df(to_df, ["turnover_mean_20d"], out)
+                to_df_sorted, to_slices = _build_day_slice_index(to_df)
+                del to_df
 
-        val_fids = [fid for fid in dm_fids if fid in ("book_to_market", "log_market_cap")]
-        if val_fids:
+        val_fids_used = [fid for fid in dm_fids if fid in ("book_to_market", "log_market_cap")]
+        if val_fids_used:
             val_exprs: list[Any] = []
-            if "book_to_market" in val_fids:
+            if "book_to_market" in val_fids_used:
                 val_exprs.append(
                     pl.when(
                         pl.col("pb").is_not_null() & pl.col("pb").is_finite() & (pl.col("pb") > 0)
@@ -3490,7 +3687,7 @@ def precompute_public_factors_panel(
                     .otherwise(None)
                     .alias("book_to_market")
                 )
-            if "log_market_cap" in val_fids:
+            if "log_market_cap" in val_fids_used:
                 val_exprs.append(
                     pl.when(
                         pl.col("total_mv").is_not_null()
@@ -3504,11 +3701,12 @@ def precompute_public_factors_panel(
             val_df = (
                 dm_clean.filter(pl.col("trade_date").is_in(day_list))
                 .with_columns(val_exprs)
-                .select(["trade_date", "symbol", *val_fids])
+                .select(["trade_date", "symbol", *val_fids_used])
             )
-            _fill_precomputed_from_df(val_df, val_fids, out)
+            val_df_sorted, val_slices = _build_day_slice_index(val_df)
+            del val_df
 
-    # 3. 严格 PIT 财报事件因子（仅在 financial_events 存在且无逐日 financial_ttm 覆盖表时预计算）
+    # 3. 严格 PIT 财报事件因子（64 日分块惰性计算，不一次性物化全区间交叉网格与大字典）
     fin_ev_df = hist_panel.aux_tables.get("financial_events")
     fin_daily_df = hist_panel.aux_tables.get("financial_ttm")
     has_fin_events = (
@@ -3521,24 +3719,22 @@ def precompute_public_factors_panel(
         for fid in req_fids
         if fid in _PRECOMP_FINANCIAL_FACTORS and (fid != "deducted_ep_ttm" or dm_clean is not None)
     ]
+    fin_syms_df: Any = None
+    fin_dm_mv_df: Any = None
     if fin_fids and has_fin_events:
         any_group = True
-        for d in day_list:
-            for fid in fin_fids:
-                out[d][fid] = {}
-
-        fin_syms = (
+        active_fids.extend(fin_fids)
+        fin_syms_df = (
             fin_ev_df.select(
                 pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase().alias("symbol")
             )
             .filter(pl.col("symbol").is_not_null() & (pl.col("symbol").str.len_chars() > 0))
             .unique()
         )
-        if fin_syms.height > 0:
-            draft_df = pl.DataFrame({"trade_date": day_list}, schema={"trade_date": pl.String})
-            grid = fin_syms.join(draft_df, how="cross")
-            if "deducted_ep_ttm" in fin_fids and dm_clean is not None:
-                dm_mv = dm_clean.filter(pl.col("trade_date").is_in(day_list)).select(
+        if "deducted_ep_ttm" in fin_fids and dm_clean is not None:
+            fin_dm_mv_df = (
+                dm_clean.filter(pl.col("trade_date").is_in(day_list))
+                .select(
                     [
                         "symbol",
                         "trade_date",
@@ -3552,14 +3748,25 @@ def precompute_public_factors_panel(
                         .alias("total_mv"),
                     ]
                 )
-                grid = grid.join(dm_mv, on=["symbol", "trade_date"], how="left")
+                .sort("trade_date")
+            )
 
-            fin_joined = join_pit_financial_events(grid, fin_ev_df)
-            if "revenue_growth_ttm" in fin_fids:
-                fin_joined = fin_joined.with_columns(pl.col("revenue_yoy").alias("revenue_growth_ttm"))
-            fin_out_df = fin_joined.select(["trade_date", "symbol", *fin_fids])
-            _fill_precomputed_from_df(fin_out_df, fin_fids, out)
-
+    del dm_clean
     if not any_group:
         return {}
-    return out
+    return PrecomputedFactorStore(
+        day_list,
+        active_fids,
+        daily_df=daily_df_sorted,
+        daily_slices=daily_slices,
+        daily_fids=daily_fids if daily_df_sorted is not None else (),
+        to_df=to_df_sorted,
+        to_slices=to_slices,
+        val_df=val_df_sorted,
+        val_slices=val_slices,
+        val_fids=val_fids_used,
+        fin_ev_df=fin_ev_df if (fin_fids and has_fin_events) else None,
+        fin_syms_df=fin_syms_df,
+        fin_dm_mv_df=fin_dm_mv_df,
+        fin_fids=fin_fids if (fin_fids and has_fin_events) else (),
+    )

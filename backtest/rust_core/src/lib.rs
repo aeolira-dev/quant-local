@@ -8,7 +8,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 pub const SIDE_BUY: i32 = 1;
 pub const SIDE_SELL: i32 = 2;
@@ -41,6 +41,7 @@ pub const REJECT_NO_POSITION: i32 = 8;
 pub const REJECT_MAX_PRICE: i32 = 9;
 pub const REJECT_INSUFFICIENT_CASH: i32 = 10;
 pub const REJECT_INSUFFICIENT_CASH_LOCKED_BY_SELL: i32 = 11;
+pub const REJECT_PARTICIPATION_CAP: i32 = 12;
 
 const PRICE_SCALE: i128 = 1_000_000;
 const RATE_DENOM: i128 = 100_000_000; // 1.0 = 10^8, 1 bps = 10^4
@@ -133,6 +134,7 @@ pub struct CRebalanceConfig {
     pub take_profit_bps: i64,     // e.g. 1500 for +15.0%; 0 = disabled
     pub trailing_activate_bps: i64,
     pub trailing_drawdown_bps: i64,
+    pub max_participation_pct_micro: i64, // <= 0 means disabled; e.g. 2.0% -> 2_000_000
 }
 
 #[repr(C)]
@@ -161,6 +163,7 @@ pub struct CBufferedRebalanceConfig {
     pub stop_loss_bps: i64,          // e.g. -600 for -6.0%; 0 = disabled
     pub trailing_activate_bps: i64,  // e.g. 1000 for +10.0%; 0 = disabled
     pub trailing_drawdown_bps: i64,  // e.g. 500 for 5.0%; 0 = disabled
+    pub max_participation_pct_micro: i64, // <= 0 means disabled; e.g. 2.0% -> 2_000_000
 }
 
 #[repr(C)]
@@ -199,6 +202,7 @@ struct MarketBar {
     close_price_micro: i64,
     limit_up_micro: i64,
     limit_down_micro: i64,
+    amount_cents: i64, // < 0 means missing; >= 0 means daily turnover in integer cents
     suspended: bool,
 }
 
@@ -278,6 +282,19 @@ fn compute_target_buy_shares(
     }
 }
 
+#[inline]
+fn compute_participation_cap_shares(
+    amount_cents: i64,
+    pct_micro: i64,
+    price_micro: i64,
+    is_star: bool,
+) -> i64 {
+    if amount_cents <= 0 || pct_micro <= 0 || price_micro <= 0 {
+        return 0;
+    }
+    compute_target_buy_shares(amount_cents, pct_micro, price_micro, is_star)
+}
+
 struct MarketView<'a> {
     n_days: usize,
     n_symbols: usize,
@@ -290,6 +307,7 @@ struct MarketView<'a> {
     bar_close_price_micro: &'a [i64],
     bar_limit_up_micro: &'a [i64],
     bar_limit_down_micro: &'a [i64],
+    bar_amount_cents: &'a [i64],
     bar_suspended: &'a [u8],
 }
 
@@ -320,6 +338,11 @@ impl<'a> MarketView<'a> {
                     close_price_micro: self.bar_close_price_micro[idx],
                     limit_up_micro: self.bar_limit_up_micro[idx],
                     limit_down_micro: self.bar_limit_down_micro[idx],
+                    amount_cents: if idx < self.bar_amount_cents.len() {
+                        self.bar_amount_cents[idx]
+                    } else {
+                        -1
+                    },
                     suspended: self.bar_suspended[idx] != 0,
                 })
             }
@@ -525,7 +548,12 @@ impl EngineState {
         (true, total_div_inflow)
     }
 
-    fn execute_order(&mut self, mv: &MarketView<'_>, order: &COrderInput) -> COrderOutput {
+    fn execute_order(
+        &mut self,
+        mv: &MarketView<'_>,
+        order: &COrderInput,
+        max_participation_pct_micro: i64,
+    ) -> COrderOutput {
         let mut out = COrderOutput {
             day_idx: order.day_idx,
             sym_idx: order.sym_idx,
@@ -591,8 +619,27 @@ impl EngineState {
                 return out;
             }
 
-            let raw_gross = compute_raw_gross_cents(price, order.shares);
-            let gross = compute_slipped_gross_cents(price, order.shares, self.fees.slippage_scaled, true);
+            // 7.5. daily amount participation cap (shrink to lot boundary or reject if < min_sh)
+            let mut eff_shares = order.shares;
+            if max_participation_pct_micro > 0 && bar.amount_cents >= 0 {
+                let cap_shares = compute_participation_cap_shares(
+                    bar.amount_cents,
+                    max_participation_pct_micro,
+                    price,
+                    is_star,
+                );
+                if eff_shares > cap_shares {
+                    let min_sh = if is_star { STAR_MIN_SHARES } else { MAIN_LOT_SHARES };
+                    if cap_shares < min_sh {
+                        out.reject_code = REJECT_PARTICIPATION_CAP;
+                        return out;
+                    }
+                    eff_shares = cap_shares;
+                }
+            }
+
+            let raw_gross = compute_raw_gross_cents(price, eff_shares);
+            let gross = compute_slipped_gross_cents(price, eff_shares, self.fees.slippage_scaled, true);
             let slippage = gross - raw_gross;
             let commission = self
                 .fees
@@ -608,15 +655,15 @@ impl EngineState {
 
             self.cash_cents -= total_cost;
             let pos = &mut self.positions[s];
-            pos.total_shares += order.shares;
-            pos.locked_today_shares += order.shares;
+            pos.total_shares += eff_shares;
+            pos.locked_today_shares += eff_shares;
             pos.cost_basis_cents += total_cost;
             if pos.peak_price_micro < price {
                 pos.peak_price_micro = price;
             }
             self.add_active(s);
 
-            out.filled_shares = order.shares;
+            out.filled_shares = eff_shares;
             out.gross_cents = gross;
             out.slippage_cents = slippage;
             out.commission_cents = commission;
@@ -814,6 +861,7 @@ pub unsafe extern "C" fn quant_bt_struct_sizes(out_sizes: *mut u32, count: u32) 
 pub unsafe extern "C" fn quant_bt_run_orders(
     initial_cash_cents: i64,
     fees: *const CFeeConfig,
+    max_participation_pct_micro: i64,
     n_days: u32,
     n_symbols: u32,
     sym_is_star: *const u8,
@@ -826,6 +874,7 @@ pub unsafe extern "C" fn quant_bt_run_orders(
     bar_close_price_micro: *const i64,
     bar_limit_up_micro: *const i64,
     bar_limit_down_micro: *const i64,
+    bar_amount_cents: *const i64,
     bar_suspended: *const u8,
     corp_actions: *const CCorpAction,
     n_corp_actions: u32,
@@ -937,6 +986,11 @@ pub unsafe extern "C" fn quant_bt_run_orders(
             } else {
                 &[]
             },
+            bar_amount_cents: if n_bars_u > 0 && !bar_amount_cents.is_null() {
+                slice::from_raw_parts(bar_amount_cents, n_bars_u)
+            } else {
+                &[]
+            },
             bar_suspended: if n_bars_u > 0 {
                 slice::from_raw_parts(bar_suspended, n_bars_u)
             } else {
@@ -1019,7 +1073,7 @@ pub unsafe extern "C" fn quant_bt_run_orders(
                 }
             }
             for &oi in &orders_by_day[d] {
-                ord_out[oi] = engine.execute_order(&mv, &ord_in[oi]);
+                ord_out[oi] = engine.execute_order(&mv, &ord_in[oi], max_participation_pct_micro);
             }
             nav_slice[d] = engine.update_eod_peaks_and_snapshot(&mv, d, ca_applied, div_cash);
         }
@@ -1045,6 +1099,7 @@ pub unsafe extern "C" fn quant_bt_run_rebalance(
     bar_close_price_micro: *const i64,
     bar_limit_up_micro: *const i64,
     bar_limit_down_micro: *const i64,
+    bar_amount_cents: *const i64,
     bar_suspended: *const u8,
     corp_actions: *const CCorpAction,
     n_corp_actions: u32,
@@ -1137,6 +1192,11 @@ pub unsafe extern "C" fn quant_bt_run_rebalance(
             },
             bar_limit_down_micro: if n_bars_u > 0 {
                 slice::from_raw_parts(bar_limit_down_micro, n_bars_u)
+            } else {
+                &[]
+            },
+            bar_amount_cents: if n_bars_u > 0 && !bar_amount_cents.is_null() {
+                slice::from_raw_parts(bar_amount_cents, n_bars_u)
             } else {
                 &[]
             },
@@ -1250,7 +1310,7 @@ pub unsafe extern "C" fn quant_bt_run_rebalance(
                         shares: pos.sellable_shares,
                         max_price_micro: 0,
                     };
-                    let res = engine.execute_order(&mv, &order);
+                    let res = engine.execute_order(&mv, &order, 0);
                     if emitted < ord_out.len() {
                         ord_out[emitted] = res;
                     }
@@ -1360,7 +1420,7 @@ pub unsafe extern "C" fn quant_bt_run_rebalance(
                         shares: pos.sellable_shares,
                         max_price_micro: 0,
                     };
-                    let res = engine.execute_order(&mv, &order);
+                    let res = engine.execute_order(&mv, &order, 0);
                     if emitted < ord_out.len() {
                         ord_out[emitted] = res;
                     }
@@ -1440,7 +1500,7 @@ pub unsafe extern "C" fn quant_bt_run_rebalance(
                     shares,
                     max_price_micro: sig.max_price_micro,
                 };
-                let mut res = engine.execute_order(&mv, &order);
+                let mut res = engine.execute_order(&mv, &order, rebal.max_participation_pct_micro);
                 if res.reject_code == REJECT_INSUFFICIENT_CASH && had_blocked_sell_today {
                     res.reject_code = REJECT_INSUFFICIENT_CASH_LOCKED_BY_SELL;
                 }
@@ -1494,6 +1554,7 @@ pub unsafe extern "C" fn quant_bt_run_buffered_rebalance(
     bar_close_price_micro: *const i64,
     bar_limit_up_micro: *const i64,
     bar_limit_down_micro: *const i64,
+    bar_amount_cents: *const i64,
     bar_suspended: *const u8,
     corp_actions: *const CCorpAction,
     n_corp_actions: u32,
@@ -1587,6 +1648,11 @@ pub unsafe extern "C" fn quant_bt_run_buffered_rebalance(
             },
             bar_limit_down_micro: if n_bars_u > 0 {
                 slice::from_raw_parts(bar_limit_down_micro, n_bars_u)
+            } else {
+                &[]
+            },
+            bar_amount_cents: if n_bars_u > 0 && !bar_amount_cents.is_null() {
+                slice::from_raw_parts(bar_amount_cents, n_bars_u)
             } else {
                 &[]
             },
@@ -1745,7 +1811,7 @@ pub unsafe extern "C" fn quant_bt_run_buffered_rebalance(
                         shares: pos.sellable_shares,
                         max_price_micro: 0,
                     };
-                    let res = engine.execute_order(&mv, &order);
+                    let res = engine.execute_order(&mv, &order, 0);
                     if emitted < ord_out.len() {
                         ord_out[emitted] = res;
                     }
@@ -1836,7 +1902,7 @@ pub unsafe extern "C" fn quant_bt_run_buffered_rebalance(
                             shares: pos.sellable_shares,
                             max_price_micro: 0,
                         };
-                        let res = engine.execute_order(&mv, &order);
+                        let res = engine.execute_order(&mv, &order, 0);
                         if emitted < ord_out.len() {
                             ord_out[emitted] = res;
                         }
@@ -1950,7 +2016,7 @@ pub unsafe extern "C" fn quant_bt_run_buffered_rebalance(
                             shares: sellable,
                             max_price_micro: 0,
                         };
-                        let res = engine.execute_order(&mv, &order);
+                        let res = engine.execute_order(&mv, &order, 0);
                         if emitted < ord_out.len() {
                             ord_out[emitted] = res;
                         }
@@ -2120,7 +2186,7 @@ pub unsafe extern "C" fn quant_bt_run_buffered_rebalance(
                             shares: sh,
                             max_price_micro: eff_max_px_m,
                         };
-                        let mut res = engine.execute_order(&mv, &order);
+                        let mut res = engine.execute_order(&mv, &order, bcfg.max_participation_pct_micro);
                         if res.reject_code == REJECT_INSUFFICIENT_CASH && had_blocked_sell_today {
                             res.reject_code = REJECT_INSUFFICIENT_CASH_LOCKED_BY_SELL;
                         }

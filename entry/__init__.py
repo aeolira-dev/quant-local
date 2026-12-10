@@ -53,6 +53,13 @@ from entry.mcp_server import (
     serve_mcp_reloading,
     write_stdio_message,
 )
+from entry.plugin_sync import (
+    PluginSyncError,
+    inspect_plugin_status,
+    render_mcp_config_from_template,
+    resolve_plugin_paths,
+    sync_plugin_runtime,
+)
 from entry.scheduler import (
     CLOUD_SYNC_TASK_ID,
     CLOUD_SYNC_TASK_VERSION,
@@ -76,6 +83,7 @@ __all__ = [
     "HISTORY_UPDATE_TASK_ID",
     "HISTORY_UPDATE_TASK_VERSION",
     "MCP_PROTOCOL_VERSION",
+    "PluginSyncError",
     "QuantMCPServer",
     "ScheduledTaskSpec",
     "WINDOW_SPECS",
@@ -121,16 +129,20 @@ __all__ = [
     "execute_review",
     "execute_telegram_poll",
     "init_workspace",
+    "inspect_plugin_status",
     "is_retrospective_run",
     "list_strategy_summaries",
     "main",
     "parse_param_overrides",
     "read_stdio_message",
+    "render_mcp_config_from_template",
     "render_windows_schedule_script",
+    "resolve_plugin_paths",
     "run_data_doctor",
     "scheduled_datetime_for",
     "serve_mcp",
     "serve_mcp_reloading",
+    "sync_plugin_runtime",
     "write_schedule_script",
     "write_stdio_message",
 ]

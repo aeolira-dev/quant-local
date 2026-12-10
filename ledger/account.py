@@ -101,6 +101,7 @@ class MarketQuote:
     limit_down: float | None = None
     suspended: bool = False
     volume: float | None = None
+    amount: float | None = None
 
 
 @dataclass(frozen=True)
@@ -406,14 +407,71 @@ def _rejected_event(
     )
 
 
+def validate_participation_pct(max_daily_amount_participation_pct: float | None) -> float | None:
+    """校验单笔买入占标的当日成交额参与率上限（None 表示不启用，启用时须位于 (0, 100]）。"""
+    if max_daily_amount_participation_pct is None:
+        return None
+    if isinstance(max_daily_amount_participation_pct, bool) or not isinstance(
+        max_daily_amount_participation_pct, (int, float)
+    ):
+        raise ValueError(
+            f"max_daily_amount_participation_pct 必须为 (0, 100] 的有限数值或 None: {max_daily_amount_participation_pct!r}"
+        )
+    val = float(max_daily_amount_participation_pct)
+    if not math.isfinite(val) or val <= 0.0 or val > 100.0:
+        raise ValueError(
+            f"max_daily_amount_participation_pct 必须为 (0, 100] 的有限数值或 None: {max_daily_amount_participation_pct!r}"
+        )
+    return val
+
+
+def compute_participation_cap_shares(
+    daily_amount: float,
+    max_participation_pct: float,
+    price: float,
+    *,
+    symbol: str | None = None,
+) -> int:
+    """按标的当日成交额 × 参与率上限与分板整手规则计算单笔最大可买股数（与 Rust 整数核逐股一致）。"""
+    if (
+        isinstance(daily_amount, bool)
+        or not isinstance(daily_amount, (int, float))
+        or not math.isfinite(float(daily_amount))
+        or float(daily_amount) <= 0.0
+    ):
+        return 0
+    pct = validate_participation_pct(max_participation_pct)
+    assert pct is not None
+    if (
+        isinstance(price, bool)
+        or not isinstance(price, (int, float))
+        or not math.isfinite(float(price))
+        or float(price) <= 0.0
+    ):
+        return 0
+
+    amount_cents = _round_cents(Decimal(str(float(daily_amount))) * Decimal("100"))
+    pct_micro = int((Decimal(str(pct)) * Decimal("1000000")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    price_micro = int((Decimal(str(float(price))) * Decimal("1000000")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    if amount_cents <= 0 or pct_micro <= 0 or price_micro <= 0:
+        return 0
+    if is_star_board_symbol(symbol):
+        raw_shares = (amount_cents * pct_micro) // (price_micro * 10_000)
+        return raw_shares if raw_shares >= 200 else 0
+    lots = (amount_cents * pct_micro) // (price_micro * 1_000_000)
+    return lots * 100 if lots > 0 else 0
+
+
 def apply_order(
     state: AccountState,
     order: OrderRequest,
     market: MarketQuote,
     *,
     timestamp: datetime | None = None,
+    max_daily_amount_participation_pct: float | None = None,
 ) -> tuple[AccountState, LedgerEvent]:
-    """纯确定性 A 股撮合状态转换函数（整手、T+1、涨跌停/停牌拦截、整数分费用）。"""
+    """纯确定性 A 股撮合状态转换函数（整手、T+1、涨跌停/停牌拦截、可选成交额参与率缩量/拒单、整数分费用）。"""
+    cap_pct = validate_participation_pct(max_daily_amount_participation_pct)
     rolled = rollover_day(state, order.trading_day)
     seq = rolled.order_seq + 1
     ts = _ensure_tz(timestamp or now_shanghai())
@@ -460,8 +518,29 @@ def apply_order(
         if order.max_price is not None and price > float(order.max_price) + 1e-6:
             return reject("ABOVE_MAX_PRICE", f"现价 {price:.2f} 高于最高可接受价 {order.max_price:.2f}")
 
-        raw_gross = _round_cents(price_dec * shares_dec * Decimal("100"))
-        gross = _round_cents(price_dec * (Decimal("1") + slip_rate) * shares_dec * Decimal("100"))
+        eff_shares = order.shares
+        eff_note = order.reason
+        if cap_pct is not None and market.amount is not None:
+            amt_val = float(market.amount)
+            cap_shares = (
+                compute_participation_cap_shares(amt_val, cap_pct, price, symbol=order.symbol)
+                if math.isfinite(amt_val) and amt_val > 0.0
+                else 0
+            )
+            if eff_shares > cap_shares:
+                min_sh = min_buy_shares(order.symbol)
+                if cap_shares < min_sh:
+                    return reject(
+                        "EXCEEDS_PARTICIPATION_CAP",
+                        f"当日成交额 {amt_val:.2f} 元 × 参与率上限 {cap_pct:g}% 向下取整不足最低买入 {min_sh} 股",
+                    )
+                eff_shares = cap_shares
+                shrink_tag = f"[参与率缩量 {order.shares}->{eff_shares}股]"
+                eff_note = f"{order.reason} {shrink_tag}".strip()
+
+        eff_shares_dec = Decimal(eff_shares)
+        raw_gross = _round_cents(price_dec * eff_shares_dec * Decimal("100"))
+        gross = _round_cents(price_dec * (Decimal("1") + slip_rate) * eff_shares_dec * Decimal("100"))
         slippage = gross - raw_gross
         commission = max(rolled.fees.min_commission_cents, _round_cents(Decimal(gross) * comm_rate))
         total_cost = gross + commission
@@ -473,9 +552,9 @@ def apply_order(
         if prev_pos is None:
             new_positions[order.symbol] = PositionState(
                 symbol=order.symbol,
-                total_shares=order.shares,
+                total_shares=eff_shares,
                 sellable_shares=0,
-                locked_today_shares=order.shares,
+                locked_today_shares=eff_shares,
                 cost_basis_cents=total_cost,
                 first_buy_day=order.trading_day,
                 last_buy_day=order.trading_day,
@@ -483,9 +562,9 @@ def apply_order(
         else:
             new_positions[order.symbol] = PositionState(
                 symbol=order.symbol,
-                total_shares=prev_pos.total_shares + order.shares,
+                total_shares=prev_pos.total_shares + eff_shares,
                 sellable_shares=prev_pos.sellable_shares,
-                locked_today_shares=prev_pos.locked_today_shares + order.shares,
+                locked_today_shares=prev_pos.locked_today_shares + eff_shares,
                 cost_basis_cents=prev_pos.cost_basis_cents + total_cost,
                 first_buy_day=prev_pos.first_buy_day,
                 last_buy_day=order.trading_day,
@@ -511,7 +590,7 @@ def apply_order(
             symbol=order.symbol,
             side="buy",
             requested_shares=order.shares,
-            filled_shares=order.shares,
+            filled_shares=eff_shares,
             raw_price=price,
             gross_cents=gross,
             slippage_cents=slippage,
@@ -522,7 +601,7 @@ def apply_order(
             reject_code=None,
             reject_reason=None,
             run_id=order.run_id,
-            note=order.reason,
+            note=eff_note,
         )
         return new_state, ev
 
@@ -876,7 +955,7 @@ def replay_account(settings: Settings, strategy_id: str, strategy_version: str) 
             order = OrderRequest(
                 symbol=str(ev.symbol),
                 side=str(ev.side),
-                shares=ev.requested_shares,
+                shares=ev.filled_shares if ev.event_type == "order_filled" else ev.requested_shares,
                 trading_day=ev.trading_day,
                 reason=ev.note,
                 run_id=ev.run_id,
@@ -919,10 +998,17 @@ def submit_order(
     market: MarketQuote,
     *,
     now: datetime | None = None,
+    max_daily_amount_participation_pct: float | None = None,
 ) -> tuple[AccountState, LedgerEvent]:
     """执行单笔模拟订单并将流水追加与状态快照持久化。"""
     state = load_account(settings, strategy_id, strategy_version)
-    new_state, event = apply_order(state, order, market, timestamp=now)
+    new_state, event = apply_order(
+        state,
+        order,
+        market,
+        timestamp=now,
+        max_daily_amount_participation_pct=max_daily_amount_participation_pct,
+    )
     acc_dir = _account_dir(settings, strategy_id, strategy_version)
     _append_jsonl(acc_dir / "events.jsonl", event.to_dict())
     _atomic_write_json(acc_dir / "state.json", new_state.to_dict())
@@ -1194,6 +1280,7 @@ def apply_sim_run(
     max_positions: int | None = None,
     max_per_industry: int | None = None,
     held_industries: dict[str, str | None] | None = None,
+    max_daily_amount_participation_pct: float | None = None,
     now: datetime | None = None,
 ) -> SimRunOutcome:
     """按单个 confirm 归档 run_id 原子防重地先卖后买推进模拟账本（纯规则留在 ledger）。"""
@@ -1351,7 +1438,15 @@ def apply_sim_run(
             run_id=run_id,
             max_price=intent.max_price,
         )
-        state, ev = submit_order(settings, strategy_id, strategy_version, order, market, now=ts)
+        state, ev = submit_order(
+            settings,
+            strategy_id,
+            strategy_version,
+            order,
+            market,
+            now=ts,
+            max_daily_amount_participation_pct=max_daily_amount_participation_pct,
+        )
         events.append(ev)
         if ev.event_type == "order_filled" and eff_ind:
             ind_counts[eff_ind] = ind_counts.get(eff_ind, 0) + 1

@@ -13,6 +13,11 @@ from core.config import ConfigError, Settings, load_settings
 from core.models import DataResult
 from entry.channels.contracts import ChannelError, ChannelLeakError
 from entry.mcp_server import serve_mcp, serve_mcp_reloading
+from entry.plugin_sync import (
+    PluginSyncError,
+    inspect_plugin_status,
+    sync_plugin_runtime,
+)
 from entry.scheduler import (
     build_schedule_specs,
     render_windows_schedule_script,
@@ -85,6 +90,7 @@ _KNOWN_ERRORS = (
     FutureDataLeakError,
     LedgerError,
     MinuteDailyQuotaError,
+    PluginSyncError,
     ReportError,
     ResearchError,
     ResearchIsolationError,
@@ -801,6 +807,7 @@ def _cmd_backtest_strategy(args: argparse.Namespace) -> int:
         rebalance_every_n_days=args.rebalance_every,
         carry_pending_sells=not args.no_carry_pending_sells,
         financial_restatement_cooldown_days=args.restatement_cooldown_days,
+        max_daily_amount_participation_pct=args.max_participation_pct,
         save=args.save,
         progress_callback=progress_cb,
     )
@@ -826,6 +833,7 @@ def _cmd_backtest_panel(args: argparse.Namespace) -> int:
         signal_params=overrides,
         carry_pending_sells=not args.no_carry_pending_sells,
         financial_restatement_cooldown_days=args.restatement_cooldown_days,
+        max_daily_amount_participation_pct=args.max_participation_pct,
         build_rust=args.build_rust,
         save=args.save,
         progress_callback=progress_cb,
@@ -1526,6 +1534,48 @@ def _cmd_research_multifactor_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_plugin_status(args: argparse.Namespace) -> int:
+    res = inspect_plugin_status(
+        runtime_dir=args.runtime_dir,
+        plugin_dir=args.plugin_dir,
+        remote=args.remote,
+        fetch=bool(args.fetch),
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    state = "隔离干净且同步" if res["isolated_clean"] else "存在偏差或隔离告警"
+    print(f"插件生产运行态 [{res['plugin_name']}]：{state}")
+    print(f"- 运行目录：{res['runtime_dir']} (branch={res['branch'] or 'detached'}, head={(res['head_sha'] or '-')[:7]})")
+    print(f"- 上游基线：{res['upstream_ref'] or '-'} ({(res['upstream_sha'] or '-')[:7]}) | 本地未上游提交={res['local_only_commits']} | 落后={res['behind_upstream']} | 未提交改动={len(res['dirty_files'])}")
+    print(f"- 宿主插件：{res['plugin_dir']} (v{res['installed_version'] or '-'} vs 运行模板 v{res['runtime_version'] or '-'}) | MCP 指向一致={res['mcp_config_synced']}")
+    for issue in res["issues"]:
+        print(f"- 告警：{issue}")
+    return 0
+
+
+def _cmd_plugin_sync(args: argparse.Namespace) -> int:
+    res = sync_plugin_runtime(
+        runtime_dir=args.runtime_dir,
+        plugin_dir=args.plugin_dir,
+        repo_url=args.repo_url,
+        remote=args.remote,
+        ref=args.ref,
+        uv_exe=args.uv_exe,
+        reset_to_upstream=bool(args.reset_to_upstream),
+        skip_uv_sync=bool(args.skip_uv_sync),
+        skip_rust_build=bool(args.skip_rust_build),
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"生产插件 [{res['plugin_name']} v{res['version']}] 已单向对齐上游 {res['target_ref']}")
+    print(f"- 提交变更：{(res['before_sha'] or 'fresh')[:7]} -> {res['after_sha'][:7]} (mode={res['target_mode']}, reset={res['reset_to_upstream']})")
+    print(f"- 环境同步：uv={res['uv_sync']} | rust={res['rust']['status']}")
+    print(f"- 宿主目录：{res['plugin_dir']} (已同步 {len(res['bundle']['synced_files'])} 项, isolated_clean={res['isolated_clean']})")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构造极薄 CLI 参数解析器。"""
     parser = argparse.ArgumentParser(
@@ -1734,6 +1784,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt_strat.add_argument("--rebalance-every", type=int, default=1, help="调仓间隔交易日数（默认 1）")
     p_bt_strat.add_argument("--no-carry-pending-sells", action="store_true", help="关闭跌停/停牌卖单跨日顺延自动重挂（默认开启）")
     p_bt_strat.add_argument("--restatement-cooldown-days", type=int, default=None, help="财务重述公告后禁止新开仓冷静期自然日数（默认读取策略配置，未配置时为 0）")
+    p_bt_strat.add_argument("--max-participation-pct", type=float, default=None, help="单笔买入金额占标的当日成交额参与率上限百分比（如 2.0 表示 2%，默认不限制）")
     p_bt_strat.add_argument("--save", action="store_true", help="将结果归档至 <private>/data/backtests/ 并自动导出离线复盘报告")
     p_bt_strat.add_argument("--no-progress", action="store_true", help="关闭输出到 stderr 的实时进度提示")
     p_bt_strat.set_defaults(handler=_cmd_backtest_strategy)
@@ -1748,6 +1799,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt_panel.add_argument("--rebalance-every", type=int, default=None, help="调仓间隔交易日数（未指定时按策略默认：动量策略 5 / 缓冲策略 20）")
     p_bt_panel.add_argument("--no-carry-pending-sells", action="store_true", help="关闭跌停/停牌卖单跨日顺延自动重挂（默认开启）")
     p_bt_panel.add_argument("--restatement-cooldown-days", type=int, default=None, help="财务重述公告后禁止新开仓冷静期自然日数（默认读取策略配置，未配置时为 0）")
+    p_bt_panel.add_argument("--max-participation-pct", type=float, default=None, help="单笔买入金额占标的当日成交额参与率上限百分比（如 2.0 表示 2%，默认不限制）")
     p_bt_panel.add_argument("--build-rust", action="store_true", help="若尚未编译则自动编译 Rust C-ABI 加速核")
     p_bt_panel.add_argument("--save", action="store_true", help="将结果归档至 <private>/data/backtests/ 并自动导出离线复盘报告")
     p_bt_panel.add_argument("--no-progress", action="store_true", help="关闭输出到 stderr 的实时进度提示")
@@ -1972,6 +2024,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_res_mf_rep.add_argument("--backfill-missing", action="store_true", help="刷新总索引前为多因子研究库中已有 JSON 零重算补导离线报告")
     p_res_mf_rep.set_defaults(handler=_cmd_research_multifactor_report)
 
+    # plugin
+    p_plug = sub.add_parser("plugin", help="生产插件运行态隔离审计与单向上游同步（严禁在生产目录直接开发提交）")
+    p_plug_sub = p_plug.add_subparsers(dest="plugin_cmd", required=True)
+
+    p_plug_status = p_plug_sub.add_parser("status", parents=[common_flags], help="只读审计生产插件运行目录与上游仓库、宿主插件清单的同步状态")
+    p_plug_status.add_argument("--runtime-dir", default=None, help="可选生产运行目录（默认按 QUANT_LOCAL_RUNTIME_DIR 或宿主标准目录解析）")
+    p_plug_status.add_argument("--plugin-dir", default=None, help="可选宿主插件配置目录（默认按 QUANT_LOCAL_PLUGIN_DIR 或宿主标准目录解析）")
+    p_plug_status.add_argument("--remote", default="origin", help="上游 Git 远端名（默认 origin）")
+    p_plug_status.add_argument("--fetch", action="store_true", help="审计前先从上游 fetch 最新 refs 与 tags")
+    p_plug_status.set_defaults(handler=_cmd_plugin_status)
+
+    p_plug_sync = p_plug_sub.add_parser("sync", parents=[common_flags], help="单向从上游 Git 仓库同步生产插件运行目录、锁定依赖、Rust 核与宿主插件清单")
+    p_plug_sync.add_argument("--runtime-dir", default=None, help="可选生产运行目录（默认按 QUANT_LOCAL_RUNTIME_DIR 或宿主标准目录解析）")
+    p_plug_sync.add_argument("--plugin-dir", default=None, help="可选宿主插件配置目录（默认按 QUANT_LOCAL_PLUGIN_DIR 或宿主标准目录解析）")
+    p_plug_sync.add_argument("--repo-url", default=None, help="首次克隆时可选显式上游仓库 URL（默认从当前仓库 origin 推断）")
+    p_plug_sync.add_argument("--remote", default="origin", help="上游 Git 远端名（默认 origin）")
+    p_plug_sync.add_argument("--ref", default=None, help="可选上游目标分支或发布 Tag（如 v0.2.2；默认跟踪上游默认主分支）")
+    p_plug_sync.add_argument("--uv-exe", default=None, help="可选 uv 可执行文件路径（默认按 QUANT_UV_EXE 或 PATH 自动解析）")
+    p_plug_sync.add_argument("--reset-to-upstream", action="store_true", help="显式丢弃生产运行目录中的本地未提交改动或分叉提交，并强制对齐上游")
+    p_plug_sync.add_argument("--skip-uv-sync", action="store_true", help="跳过 uv sync --frozen 依赖同步")
+    p_plug_sync.add_argument("--skip-rust-build", action="store_true", help="跳过 Rust 撮合核编译检查")
+    p_plug_sync.set_defaults(handler=_cmd_plugin_sync)
+
     return parser
 
 
@@ -1985,7 +2060,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         safe_msg = str(exc)
         try:
             root_arg = getattr(args, "root", None)
-            if getattr(args, "command", None) != "init":
+            if getattr(args, "command", None) not in ("init", "plugin"):
                 st = load_settings(root_arg)
                 safe_msg = sanitize_text(safe_msg, build_sanitize_context(st))
         except Exception:

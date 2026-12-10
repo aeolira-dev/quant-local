@@ -22,6 +22,18 @@ Open-source Antigravity plugin bundle for **Quant Local** — a decoupled local 
 3. Optional credentials in `~/Documents/QuantPrivate/.env`:
    - Zero-key free sources work immediately without credentials: `tencent`, `sina`, `eastmoney` (`datacenter-web`), `cninfo` announcements, and optional `baostock`.
    - Optional `FUYAO_API_KEY` and `TUSHARE_TOKEN` unlock full-market cross-sections, auction snapshots, PIT financial statements, shareholder datasets, and local Parquet history backfill.
-4. Wire the MCP server:
-   - Copy `mcp_config.example.json` to `mcp_config.json` (or add the `quant-local` block to `~/.gemini/config/mcp_config.json`), replacing `<path-to-quant-local-repo>` with your local checkout path (or omitting `--directory` when running directly from the repo root).
+4. Wire & keep the production plugin runtime strictly synced from upstream (Dev/Prod isolation):
+   - Always develop and release changes in your development repository -> push to upstream Git -> then sync the local production runtime one-way from upstream:
+     ```bash
+     # Inspect drift / isolation state of the local production plugin runtime
+     uv run python -m entry plugin status --fetch
+
+     # One-way sync from upstream (fast-forward only, refuses dirty/diverged prod runtime,
+     # runs `uv sync --frozen`, rebuilds Rust kernel if needed, and atomically syncs
+     # plugin.json, skills/, and rendered mcp_config.json)
+     uv run python -m entry plugin sync
+     # Or pin production to a specific release tag:
+     uv run python -m entry plugin sync --ref v0.2.2
+     ```
+   - All paths resolve dynamically via CLI flags or environment variables (`QUANT_PLUGIN_HOST_HOME`, `QUANT_LOCAL_RUNTIME_DIR`, `QUANT_LOCAL_PLUGIN_DIR`, `QUANT_UV_EXE`) without hardcoded user paths.
    - Note: keep only one active `"quant-local"` MCP entry (either in global `mcp_config.json` or inside the plugin's `mcp_config.json`) to avoid global server-name collisions.

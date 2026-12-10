@@ -112,6 +112,7 @@ REJECT_REASON_LABELS: dict[str, str] = {
     "ABOVE_MAX_PRICE": "成交参考价高于最高可接受限价",
     "INSUFFICIENT_CASH": "可用资金不足",
     "INSUFFICIENT_CASH_LOCKED_BY_SELL": "可用资金不足（当日卖单受跌停或停牌阻断，资金未回笼）",
+    "EXCEEDS_PARTICIPATION_CAP": "超出标的当日成交额参与率上限（向下取整不足最低买入股数）",
     # 兼容历史旧键名
     "LIMIT_UP_BLOCKED": "触及涨停价，涨停无法买入",
     "LIMIT_DOWN_BLOCKED": "触及跌停价，跌停无法卖出",
