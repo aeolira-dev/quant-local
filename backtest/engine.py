@@ -89,6 +89,7 @@ from ledger.account import (
     compute_target_buy_shares,
     min_buy_shares,
     rollover_day,
+    validate_participation_pct,
 )
 from strategies.registry import StrategyRegistry, StrategySpec, discover_strategies
 from strategies.runner import run_check_exit, run_confirm_before_trade, run_post_close
@@ -635,26 +636,83 @@ def _build_rebalance_rules(
     eff_params: dict[str, Any],
     *,
     carry_pending_sells: bool,
+    max_daily_amount_participation_pct: float | None = None,
 ) -> RebalanceRules:
+    eff_cap = validate_participation_pct(
+        max_daily_amount_participation_pct
+        if max_daily_amount_participation_pct is not None
+        else eff_params.get("max_daily_amount_participation_pct")
+    )
     if rules is not None:
-        return replace(rules, carry_pending_sells=bool(carry_pending_sells))
+        return replace(
+            rules,
+            carry_pending_sells=bool(carry_pending_sells),
+            max_daily_amount_participation_pct=(
+                eff_cap if max_daily_amount_participation_pct is not None else rules.max_daily_amount_participation_pct
+            ),
+        )
     return _rust_bridge.RebalanceRules(
         max_positions=int(eff_params.get("max_positions", 5)),
         sell_not_in_target=True,
         stop_loss_pct=eff_params.get("stop_loss_pct"),
         take_profit_pct=eff_params.get("take_profit_pct"),
         carry_pending_sells=bool(carry_pending_sells),
+        max_daily_amount_participation_pct=eff_cap,
     )
 
 
-def run_strategy_backtest(
+class _StrategySimScenario:
+    """多滑点共享信号回测中的单个独立账本状态机。"""
+
+    __slots__ = (
+        "fee_cfg",
+        "state",
+        "peak_prices",
+        "pending_sells",
+        "nav_series",
+        "trades",
+        "ca_records",
+        "exited_today",
+        "attempted_exit_today",
+        "had_blocked_sell_today",
+        "day_ca_applied",
+        "day_div_cash",
+    )
+
+    def __init__(self, spec: StrategySpec, cash_cents: int, fee_cfg: FeeConfig) -> None:
+        self.fee_cfg = fee_cfg
+        self.state = AccountState(
+            account_id=f"bt_{spec.id}__v{spec.version}",
+            strategy_id=spec.id,
+            strategy_version=spec.version,
+            initial_cash_cents=cash_cents,
+            cash_cents=cash_cents,
+            realized_pnl_cents=0,
+            fees=fee_cfg,
+            last_trading_day=None,
+            positions={},
+            order_seq=0,
+        )
+        self.peak_prices: dict[str, float] = {}
+        self.pending_sells: dict[str, str] = {}
+        self.nav_series: list[BacktestNavPoint] = []
+        self.trades: list[BacktestTradeRecord] = []
+        self.ca_records: list[dict[str, Any]] = []
+        self.exited_today: set[str] = set()
+        self.attempted_exit_today: set[str] = set()
+        self.had_blocked_sell_today: bool = False
+        self.day_ca_applied: int = 0
+        self.day_div_cash: int = 0
+
+
+def run_strategy_backtest_multi_fees(
     settings: Settings,
     strategy_id: str,
     start_date: str | date,
     end_date: str | date,
     *,
+    fees_list: Sequence[FeeConfig],
     initial_cash_cents: int | None = None,
-    fees: FeeConfig | None = None,
     param_overrides: dict[str, Any] | None = None,
     execution_price_mode: str | None = None,
     universe: Iterable[str] | None = None,
@@ -668,17 +726,20 @@ def run_strategy_backtest(
     benchmarks: Sequence[tuple[str, str]] = DEFAULT_COMPARISON_BENCHMARKS,
     carry_pending_sells: bool = True,
     financial_restatement_cooldown_days: int | None = None,
+    max_daily_amount_participation_pct: float | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
-) -> BacktestResult:
-    """精确策略复用模式：构造严格 PIT 内存 fetcher 直接复用现役 strategies/ 与 factors/ 钩子。
+) -> list[BacktestResult]:
+    """多滑点/费率共享每日初选与复核信号的精确策略复用回测（与单次 run_strategy_backtest 0 分一致）。
 
-    关键保证：
-    - 拦截任何 `> as_of_date` 的未来日期查询；
-    - 逐日维护持仓 `peak_price`（含除权换算）透传至 `PositionInput.highest_price`；
-    - 直接复用 `ledger/account.py` 确定性状态机（`rollover_day`/`apply_order`/`compute_snapshot`）
-      与 `backtest/corporate_actions.py` 除权结算，确保与前向模拟账本 0 分口径一致。
+    同一策略、同一时间窗传入多组 `FeeConfig`（如 1× 10bp 与 2× 20bp）时，仅计算一次每日
+    `screen_post_close` 初选单与 `confirm_before_trade` 复核单，分别驱动各自独立账本状态机。
     """
+    fee_cfgs = list(fees_list)
+    if not fee_cfgs:
+        raise ValueError("fees_list 不能为空")
+    cap_pct = validate_participation_pct(max_daily_amount_participation_pct)
+
     t_total_start = time_mod.monotonic()
     start_iso = parse_iso_date(start_date, "start_date").isoformat()
     end_iso = parse_iso_date(end_date, "end_date").isoformat()
@@ -706,10 +767,8 @@ def run_strategy_backtest(
 
     carry_pending = bool(carry_pending_sells)
     restatement_cd = _resolve_restatement_cooldown_days(financial_restatement_cooldown_days, eff_params)
+    cash_cents, _ = _resolve_cash_and_fees(settings, initial_cash_cents, fee_cfgs[0])
 
-    cash_cents, fee_cfg = _resolve_cash_and_fees(settings, initial_cash_cents, fees)
-
-    # 识别策略所需可选辅助数据集
     req_aux = [
         ds
         for ds in spec.datasets
@@ -771,27 +830,10 @@ def run_strategy_backtest(
         list(dict.fromkeys(normalize_symbol(s) for s in universe)) if universe is not None else None
     )
 
-    state = AccountState(
-        account_id=f"bt_{spec.id}__v{spec.version}",
-        strategy_id=spec.id,
-        strategy_version=spec.version,
-        initial_cash_cents=cash_cents,
-        cash_cents=cash_cents,
-        realized_pnl_cents=0,
-        fees=fee_cfg,
-        last_trading_day=None,
-        positions={},
-        order_seq=0,
-    )
-
-    peak_prices: dict[str, float] = {}
-    pending_sells: dict[str, str] = {}
+    scenarios = [_StrategySimScenario(spec, cash_cents, fc) for fc in fee_cfgs]
     symbol_migrations_by_day: dict[str, list[Any]] = {}
     for mig_rule in _resolve_symbol_migrations(hist_panel, start_iso, end_iso):
         symbol_migrations_by_day.setdefault(str(mig_rule.effective_date), []).append(mig_rule)
-    nav_series: list[BacktestNavPoint] = []
-    trades: list[BacktestTradeRecord] = []
-    ca_records: list[dict[str, Any]] = []
     runtime_gaps: list[Gap] = list(hist_panel.coverage.gaps) + list(deg_gaps)
 
     pending_draft: PlanResult | None = None
@@ -807,7 +849,7 @@ def run_strategy_backtest(
     )
     t_precomp_start = time_mod.monotonic()
     polars_precomp_fn, precomp_units = _get_polars_precompute_support()
-    precomp_float_cache: dict[str, dict[str, dict[str, float]]] = {}
+    precomp_float_cache: Any = {}
     if spec.factors and callable(spec.screen_post_close) and total_days >= 2:
         order = f_reg.calculation_order(spec.factors)
         total_warmup = f_reg.warmup_days(spec.factors)
@@ -846,42 +888,13 @@ def run_strategy_backtest(
     last_prog_t = t_sim_start
     for day_i, day_iso in enumerate(trading_days):
         _check_cancelled(cancel_check, phase="strategy_loop")
-        state = rollover_day(state, day_iso)
         day_dt = datetime.combine(
             date.fromisoformat(day_iso),
             time(9, 30) if exec_mode == "open" else time(14, 50),
             tzinfo=SHANGHAI,
         )
-
-        # 1. 1:1 换码迁仓（在除权与顺延卖出之前执行，0 费用 0 换手，同步迁移 peak_prices 与 pending_sells）
         day_mig_rules = symbol_migrations_by_day.get(day_iso, [])
-        if day_mig_rules and state.positions:
-            for mig_rule in day_mig_rules:
-                if mig_rule.old_symbol not in state.positions:
-                    continue
-                state, mig_rec, peak_prices, pending_sells = _symbol_continuity.migrate_account_position(
-                    state,
-                    mig_rule,
-                    peak_prices=peak_prices,
-                    pending_sells=pending_sells,
-                )
-                if mig_rec is not None:
-                    ca_records.append(mig_rec)
-
-        # 2. 除权分红送转结算（含 peak_price 换算；在顺延卖出前结算送转/配股以更新 sellable_shares）
-        day_ca_applied = 0
-        day_div_cash = 0
         day_ca_pairs = corp_by_day.get(day_iso, [])
-        if day_ca_pairs and state.positions:
-            events_only = [ev for ev, _ in day_ca_pairs]
-            prev_closes = {ev.symbol: pc for ev, pc in day_ca_pairs}
-            state, settlements, peak_prices = apply_corporate_actions_for_day(
-                state, events_only, prev_closes=prev_closes, peak_prices=peak_prices
-            )
-            for st in settlements:
-                day_ca_applied += 1
-                day_div_cash += st.dividend_cash_cents + st.fractional_cash_cents
-                ca_records.append(st.to_dict())
 
         def _exec_quote_for(sym: str) -> MarketQuote:
             bar = pit_fetcher.get_bar(day_iso, sym)
@@ -890,114 +903,72 @@ def run_strategy_backtest(
             px = (bar["open"] if bar["open"] is not None else bar["close"]) if exec_mode == "open" else bar["close"]
             if px is None:
                 return MarketQuote(price=None, suspended=True)
+            raw_amt = bar.get("amount")
             return MarketQuote(
                 price=float(px),
                 limit_up=float(bar["limit_up"]) if bar.get("limit_up") is not None else None,
                 limit_down=float(bar["limit_down"]) if bar.get("limit_down") is not None else None,
                 suspended=False,
                 volume=float(bar["volume"]) if bar.get("volume") is not None else None,
+                amount=float(raw_amt) if raw_amt is not None else None,
             )
 
-        exited_today: set[str] = set()
-        attempted_exit_today: set[str] = set()
-        had_blocked_sell_today = False
+        # 1-4. 各场景独立执行日切、换码、除权、顺延卖出重试与持仓退出检查
+        for sc in scenarios:
+            sc.state = rollover_day(sc.state, day_iso)
+            sc.exited_today = set()
+            sc.attempted_exit_today = set()
+            sc.had_blocked_sell_today = False
+            sc.day_ca_applied = 0
+            sc.day_div_cash = 0
 
-        # 3. 顺延卖出重试（处理前序交易日因跌停或停牌未能成交的清仓指令）
-        if carry_pending and pending_sells:
-            pit_fetcher.set_clock(day_iso, "exit")
-            for p_sym in sorted(list(pending_sells.keys())):
-                orig_reason = pending_sells[p_sym]
-                pos = state.positions.get(p_sym)
-                if pos is None or pos.total_shares <= 0:
-                    pending_sells.pop(p_sym, None)
-                    continue
-                if pos.sellable_shares <= 0:
-                    continue
-                q = _exec_quote_for(p_sym)
-                req = OrderRequest(
-                    symbol=p_sym,
-                    side="sell",
-                    shares=pos.sellable_shares,
-                    trading_day=day_iso,
-                    reason=f"跌停/停牌顺延卖出(原:{orig_reason})",
-                )
-                state, ev = apply_order(state, req, q, timestamp=day_dt)
-                trades.append(
-                    BacktestTradeRecord(
-                        trading_day=day_iso,
-                        symbol=p_sym,
-                        side="sell",
-                        requested_shares=ev.requested_shares,
-                        filled_shares=ev.filled_shares,
-                        raw_price=ev.raw_price,
-                        gross_cents=ev.gross_cents,
-                        slippage_cents=ev.slippage_cents,
-                        commission_cents=ev.commission_cents,
-                        stamp_tax_cents=ev.stamp_tax_cents,
-                        net_cash_delta_cents=ev.net_cash_delta_cents,
-                        realized_pnl_delta_cents=ev.realized_pnl_delta_cents,
-                        reject_code=ev.reject_code,
-                        reject_reason=ev.reject_reason,
-                        note=ev.note,
+            if day_mig_rules and sc.state.positions:
+                for mig_rule in day_mig_rules:
+                    if mig_rule.old_symbol not in sc.state.positions:
+                        continue
+                    sc.state, mig_rec, sc.peak_prices, sc.pending_sells = _symbol_continuity.migrate_account_position(
+                        sc.state,
+                        mig_rule,
+                        peak_prices=sc.peak_prices,
+                        pending_sells=sc.pending_sells,
                     )
-                )
-                if ev.event_type == "order_filled":
-                    exited_today.add(p_sym)
-                    attempted_exit_today.add(p_sym)
-                    remaining = state.positions.get(p_sym)
-                    if remaining is None or remaining.total_shares <= 0:
-                        pending_sells.pop(p_sym, None)
-                        peak_prices.pop(p_sym, None)
-                elif ev.reject_code in ("LIMIT_DOWN_NO_SELL", "SUSPENDED_OR_NO_PRICE"):
-                    had_blocked_sell_today = True
-                    attempted_exit_today.add(p_sym)
+                    if mig_rec is not None:
+                        sc.ca_records.append(mig_rec)
 
-        # 4. 持仓退出检查（透传逐日维护的 peak_price -> PositionInput.highest_price）
-        if state.positions and callable(spec.check_exit):
-            pit_fetcher.set_clock(day_iso, "exit")
-            pos_inputs = [
-                PositionInput(
-                    symbol=pos.symbol,
-                    entry_date=pos.last_buy_day,
-                    entry_price=max(0.0001, round(pos.avg_cost_cents / 100.0, 4)),
-                    shares=pos.total_shares,
-                    highest_price=peak_prices.get(pos.symbol),
-                    name=(hist_panel.stock_metadata.get(pos.symbol) or {}).get("name"),
+            if day_ca_pairs and sc.state.positions:
+                events_only = [ev for ev, _ in day_ca_pairs]
+                prev_closes = {ev.symbol: pc for ev, pc in day_ca_pairs}
+                sc.state, settlements, sc.peak_prices = apply_corporate_actions_for_day(
+                    sc.state, events_only, prev_closes=prev_closes, peak_prices=sc.peak_prices
                 )
-                for _, pos in sorted(state.positions.items())
-                if pos.total_shares > 0
-            ]
-            if pos_inputs:
-                advices = run_check_exit(
-                    spec.id,
-                    pos_inputs,
-                    day_iso,
-                    settings=None,
-                    param_overrides=param_overrides,
-                    strategy_registry=s_reg,
-                    fetcher=pit_fetcher,
-                )
-                for adv in advices:
-                    if adv.action != "exit":
+                for st in settlements:
+                    sc.day_ca_applied += 1
+                    sc.day_div_cash += st.dividend_cash_cents + st.fractional_cash_cents
+                    sc.ca_records.append(st.to_dict())
+
+            if carry_pending and sc.pending_sells:
+                pit_fetcher.set_clock(day_iso, "exit")
+                for p_sym in sorted(list(sc.pending_sells.keys())):
+                    orig_reason = sc.pending_sells[p_sym]
+                    pos = sc.state.positions.get(p_sym)
+                    if pos is None or pos.total_shares <= 0:
+                        sc.pending_sells.pop(p_sym, None)
                         continue
-                    if adv.symbol in attempted_exit_today:
+                    if pos.sellable_shares <= 0:
                         continue
-                    pos = state.positions.get(adv.symbol)
-                    if pos is None or pos.sellable_shares <= 0:
-                        continue
-                    q = _exec_quote_for(adv.symbol)
+                    q = _exec_quote_for(p_sym)
                     req = OrderRequest(
-                        symbol=adv.symbol,
+                        symbol=p_sym,
                         side="sell",
                         shares=pos.sellable_shares,
                         trading_day=day_iso,
-                        reason=adv.reason,
+                        reason=f"跌停/停牌顺延卖出(原:{orig_reason})",
                     )
-                    state, ev = apply_order(state, req, q, timestamp=day_dt)
-                    trades.append(
+                    sc.state, ev = apply_order(sc.state, req, q, timestamp=day_dt)
+                    sc.trades.append(
                         BacktestTradeRecord(
                             trading_day=day_iso,
-                            symbol=adv.symbol,
+                            symbol=p_sym,
                             side="sell",
                             requested_shares=ev.requested_shares,
                             filled_shares=ev.filled_shares,
@@ -1014,18 +985,89 @@ def run_strategy_backtest(
                         )
                     )
                     if ev.event_type == "order_filled":
-                        exited_today.add(adv.symbol)
-                        attempted_exit_today.add(adv.symbol)
-                        if adv.symbol not in state.positions:
-                            peak_prices.pop(adv.symbol, None)
-                            pending_sells.pop(adv.symbol, None)
+                        sc.exited_today.add(p_sym)
+                        sc.attempted_exit_today.add(p_sym)
+                        remaining = sc.state.positions.get(p_sym)
+                        if remaining is None or remaining.total_shares <= 0:
+                            sc.pending_sells.pop(p_sym, None)
+                            sc.peak_prices.pop(p_sym, None)
                     elif ev.reject_code in ("LIMIT_DOWN_NO_SELL", "SUSPENDED_OR_NO_PRICE"):
-                        had_blocked_sell_today = True
-                        if carry_pending:
-                            pending_sells[adv.symbol] = adv.reason or "退出信号"
-                            attempted_exit_today.add(adv.symbol)
+                        sc.had_blocked_sell_today = True
+                        sc.attempted_exit_today.add(p_sym)
 
-        # 5. 执行昨日盘后初选名单的交易前复核、缓冲区调仓卖出与买入
+            if sc.state.positions and callable(spec.check_exit):
+                pit_fetcher.set_clock(day_iso, "exit")
+                pos_inputs = [
+                    PositionInput(
+                        symbol=pos.symbol,
+                        entry_date=pos.last_buy_day,
+                        entry_price=max(0.0001, round(pos.avg_cost_cents / 100.0, 4)),
+                        shares=pos.total_shares,
+                        highest_price=sc.peak_prices.get(pos.symbol),
+                        name=(hist_panel.stock_metadata.get(pos.symbol) or {}).get("name"),
+                    )
+                    for _, pos in sorted(sc.state.positions.items())
+                    if pos.total_shares > 0
+                ]
+                if pos_inputs:
+                    advices = run_check_exit(
+                        spec.id,
+                        pos_inputs,
+                        day_iso,
+                        settings=None,
+                        param_overrides=param_overrides,
+                        strategy_registry=s_reg,
+                        fetcher=pit_fetcher,
+                    )
+                    for adv in advices:
+                        if adv.action != "exit":
+                            continue
+                        if adv.symbol in sc.attempted_exit_today:
+                            continue
+                        pos = sc.state.positions.get(adv.symbol)
+                        if pos is None or pos.sellable_shares <= 0:
+                            continue
+                        q = _exec_quote_for(adv.symbol)
+                        req = OrderRequest(
+                            symbol=adv.symbol,
+                            side="sell",
+                            shares=pos.sellable_shares,
+                            trading_day=day_iso,
+                            reason=adv.reason,
+                        )
+                        sc.state, ev = apply_order(sc.state, req, q, timestamp=day_dt)
+                        sc.trades.append(
+                            BacktestTradeRecord(
+                                trading_day=day_iso,
+                                symbol=adv.symbol,
+                                side="sell",
+                                requested_shares=ev.requested_shares,
+                                filled_shares=ev.filled_shares,
+                                raw_price=ev.raw_price,
+                                gross_cents=ev.gross_cents,
+                                slippage_cents=ev.slippage_cents,
+                                commission_cents=ev.commission_cents,
+                                stamp_tax_cents=ev.stamp_tax_cents,
+                                net_cash_delta_cents=ev.net_cash_delta_cents,
+                                realized_pnl_delta_cents=ev.realized_pnl_delta_cents,
+                                reject_code=ev.reject_code,
+                                reject_reason=ev.reject_reason,
+                                note=ev.note,
+                            )
+                        )
+                        if ev.event_type == "order_filled":
+                            sc.exited_today.add(adv.symbol)
+                            sc.attempted_exit_today.add(adv.symbol)
+                            if adv.symbol not in sc.state.positions:
+                                sc.peak_prices.pop(adv.symbol, None)
+                                sc.pending_sells.pop(adv.symbol, None)
+                        elif ev.reject_code in ("LIMIT_DOWN_NO_SELL", "SUSPENDED_OR_NO_PRICE"):
+                            sc.had_blocked_sell_today = True
+                            if carry_pending:
+                                sc.pending_sells[adv.symbol] = adv.reason or "退出信号"
+                                sc.attempted_exit_today.add(adv.symbol)
+
+        # 5. 共享交易前复核一次，再分别驱动各场景缓冲区调仓卖出与买入
         is_buffered_spec = (
             spec.rebalance_mode == "buffered_top_n"
             or (pending_draft is not None and pending_draft.rebalance_mode == "buffered_top_n")
@@ -1057,193 +1099,202 @@ def run_strategy_backtest(
             buf_size = int(rebal_cfg["buffer_size"] or 30)
             day_max_per_ind = rebal_cfg["max_per_industry"]
 
-            held_ind_map: dict[str, str | None] = {}
+            base_ind_map: dict[str, str | None] = {}
             if is_buffered:
                 for c in confirm_plan.candidates:
                     if c.industry:
-                        held_ind_map[c.symbol] = c.industry
-                for held_sym in state.positions:
-                    if held_sym not in held_ind_map or held_ind_map[held_sym] is None:
-                        sw_info = pit_fetcher.get_pit_sw_industry(held_sym, day_iso)
-                        if sw_info and sw_info.get("industry_name"):
-                            held_ind_map[held_sym] = str(sw_info["industry_name"])
-                        else:
-                            meta_ind = (hist_panel.stock_metadata.get(held_sym) or {}).get("industry")
-                            held_ind_map[held_sym] = str(meta_ind) if meta_ind else None
-
-                # 先执行缓冲区跌出/单行业超限调仓卖出
-                if state.positions:
-                    buf_exits = select_buffered_rebalance_exits(
-                        sorted(state.positions.keys()),
-                        confirm_plan,
-                        buffer_size=buf_size,
-                        max_per_industry=day_max_per_ind,
-                        held_industries=held_ind_map,
-                    )
-                    for sym_out, reason_out in buf_exits:
-                        if sym_out in attempted_exit_today:
-                            continue
-                        pos = state.positions.get(sym_out)
-                        if pos is None or pos.sellable_shares <= 0:
-                            continue
-                        q = _exec_quote_for(sym_out)
-                        req = OrderRequest(
-                            symbol=sym_out,
-                            side="sell",
-                            shares=pos.sellable_shares,
-                            trading_day=day_iso,
-                            reason=reason_out,
-                        )
-                        state, ev = apply_order(state, req, q, timestamp=day_dt)
-                        trades.append(
-                            BacktestTradeRecord(
-                                trading_day=day_iso,
-                                symbol=sym_out,
-                                side="sell",
-                                requested_shares=ev.requested_shares,
-                                filled_shares=ev.filled_shares,
-                                raw_price=ev.raw_price,
-                                gross_cents=ev.gross_cents,
-                                slippage_cents=ev.slippage_cents,
-                                commission_cents=ev.commission_cents,
-                                stamp_tax_cents=ev.stamp_tax_cents,
-                                net_cash_delta_cents=ev.net_cash_delta_cents,
-                                realized_pnl_delta_cents=ev.realized_pnl_delta_cents,
-                                reject_code=ev.reject_code,
-                                reject_reason=ev.reject_reason,
-                                note=ev.note,
-                            )
-                        )
-                        if ev.event_type == "order_filled":
-                            exited_today.add(sym_out)
-                            attempted_exit_today.add(sym_out)
-                            if sym_out not in state.positions:
-                                peak_prices.pop(sym_out, None)
-                                pending_sells.pop(sym_out, None)
-                        elif ev.reject_code in ("LIMIT_DOWN_NO_SELL", "SUSPENDED_OR_NO_PRICE"):
-                            had_blocked_sell_today = True
-                            if carry_pending:
-                                pending_sells[sym_out] = reason_out or "缓冲区调仓退出"
-                                attempted_exit_today.add(sym_out)
-
-                # 按卖出后的真实剩余持仓统计当前行业占位
-                ind_counts_now: dict[str, int] = {}
-                for held_sym, pos in state.positions.items():
-                    if pos.total_shares > 0:
-                        ind_v = held_ind_map.get(held_sym)
-                        if ind_v:
-                            ind_counts_now[ind_v] = ind_counts_now.get(ind_v, 0) + 1
+                        base_ind_map[c.symbol] = c.industry
                 buy_queue = ordered_buffered_buy_candidates(confirm_plan, buffer_size=buf_size)
             else:
-                ind_counts_now = {}
                 buy_queue = [c for c in confirm_plan.candidates if c.action == "consider"]
 
-            for cand in buy_queue:
-                if cand.symbol in state.positions or cand.symbol in exited_today:
-                    continue
-                if restatement_cd > 0 and pit_fetcher.is_in_financial_restatement_cooldown(
-                    cand.symbol, day_iso, cooldown_days=restatement_cd
-                ):
-                    continue
-                if day_max_positions is not None and len(state.positions) >= day_max_positions:
-                    break
-                cand_ind = cand.industry or held_ind_map.get(cand.symbol)
-                if is_buffered and day_max_per_ind is not None and day_max_per_ind > 0 and cand_ind:
-                    if ind_counts_now.get(cand_ind, 0) >= day_max_per_ind:
-                        continue
-                weight_pct = cand.target_weight_pct or float(eff_params.get("single_weight_pct") or 0.0)
-                if weight_pct <= 0:
-                    continue
-                q = _exec_quote_for(cand.symbol)
-                min_sh = min_buy_shares(cand.symbol)
-                if q.suspended or q.price is None or q.price <= 0:
-                    shares = min_sh
+            for sc in scenarios:
+                held_ind_map: dict[str, str | None] = dict(base_ind_map) if is_buffered else {}
+                if is_buffered:
+                    for held_sym in sc.state.positions:
+                        if held_sym not in held_ind_map or held_ind_map[held_sym] is None:
+                            sw_info = pit_fetcher.get_pit_sw_industry(held_sym, day_iso)
+                            if sw_info and sw_info.get("industry_name"):
+                                held_ind_map[held_sym] = str(sw_info["industry_name"])
+                            else:
+                                meta_ind = (hist_panel.stock_metadata.get(held_sym) or {}).get("industry")
+                                held_ind_map[held_sym] = str(meta_ind) if meta_ind else None
+
+                    if sc.state.positions:
+                        buf_exits = select_buffered_rebalance_exits(
+                            sorted(sc.state.positions.keys()),
+                            confirm_plan,
+                            buffer_size=buf_size,
+                            max_per_industry=day_max_per_ind,
+                            held_industries=held_ind_map,
+                        )
+                        for sym_out, reason_out in buf_exits:
+                            if sym_out in sc.attempted_exit_today:
+                                continue
+                            pos = sc.state.positions.get(sym_out)
+                            if pos is None or pos.sellable_shares <= 0:
+                                continue
+                            q = _exec_quote_for(sym_out)
+                            req = OrderRequest(
+                                symbol=sym_out,
+                                side="sell",
+                                shares=pos.sellable_shares,
+                                trading_day=day_iso,
+                                reason=reason_out,
+                            )
+                            sc.state, ev = apply_order(sc.state, req, q, timestamp=day_dt)
+                            sc.trades.append(
+                                BacktestTradeRecord(
+                                    trading_day=day_iso,
+                                    symbol=sym_out,
+                                    side="sell",
+                                    requested_shares=ev.requested_shares,
+                                    filled_shares=ev.filled_shares,
+                                    raw_price=ev.raw_price,
+                                    gross_cents=ev.gross_cents,
+                                    slippage_cents=ev.slippage_cents,
+                                    commission_cents=ev.commission_cents,
+                                    stamp_tax_cents=ev.stamp_tax_cents,
+                                    net_cash_delta_cents=ev.net_cash_delta_cents,
+                                    realized_pnl_delta_cents=ev.realized_pnl_delta_cents,
+                                    reject_code=ev.reject_code,
+                                    reject_reason=ev.reject_reason,
+                                    note=ev.note,
+                                )
+                            )
+                            if ev.event_type == "order_filled":
+                                sc.exited_today.add(sym_out)
+                                sc.attempted_exit_today.add(sym_out)
+                                if sym_out not in sc.state.positions:
+                                    sc.peak_prices.pop(sym_out, None)
+                                    sc.pending_sells.pop(sym_out, None)
+                            elif ev.reject_code in ("LIMIT_DOWN_NO_SELL", "SUSPENDED_OR_NO_PRICE"):
+                                sc.had_blocked_sell_today = True
+                                if carry_pending:
+                                    sc.pending_sells[sym_out] = reason_out or "缓冲区调仓退出"
+                                    sc.attempted_exit_today.add(sym_out)
+
+                    ind_counts_now: dict[str, int] = {}
+                    for held_sym, pos in sc.state.positions.items():
+                        if pos.total_shares > 0:
+                            ind_v = held_ind_map.get(held_sym)
+                            if ind_v:
+                                ind_counts_now[ind_v] = ind_counts_now.get(ind_v, 0) + 1
                 else:
-                    # 按当前执行参考价计算账户总资产与目标股数（含科创板 200 股起步、1 股递增规则）
-                    mark_exec: dict[str, float | None] = {}
-                    for held_sym in state.positions:
-                        hq = _exec_quote_for(held_sym)
-                        mark_exec[held_sym] = hq.price if not hq.suspended else None
-                    snap_now = compute_snapshot(state, day_iso, mark_exec)
-                    shares = compute_target_buy_shares(
-                        snap_now.equity_cents, weight_pct, q.price, symbol=cand.symbol
-                    )
-                    if shares < min_sh:
+                    ind_counts_now = {}
+
+                for cand in buy_queue:
+                    if cand.symbol in sc.state.positions or cand.symbol in sc.exited_today:
                         continue
-                req = OrderRequest(
-                    symbol=cand.symbol,
-                    side="buy",
-                    shares=shares,
-                    trading_day=day_iso,
-                    reason=cand.summary,
-                    max_price=cand.max_entry_price,
-                )
-                state, ev = apply_order(state, req, q, timestamp=day_dt)
-                rec_reject_code = ev.reject_code
-                rec_reject_reason = ev.reject_reason
-                if rec_reject_code == "INSUFFICIENT_CASH" and had_blocked_sell_today:
-                    rec_reject_code = "INSUFFICIENT_CASH_LOCKED_BY_SELL"
-                    rec_reject_reason = _rust_bridge.REJECT_REASON_MAP["INSUFFICIENT_CASH_LOCKED_BY_SELL"]
-                trades.append(
-                    BacktestTradeRecord(
-                        trading_day=day_iso,
+                    if restatement_cd > 0 and pit_fetcher.is_in_financial_restatement_cooldown(
+                        cand.symbol, day_iso, cooldown_days=restatement_cd
+                    ):
+                        continue
+                    if day_max_positions is not None and len(sc.state.positions) >= day_max_positions:
+                        break
+                    cand_ind = cand.industry or held_ind_map.get(cand.symbol)
+                    if is_buffered and day_max_per_ind is not None and day_max_per_ind > 0 and cand_ind:
+                        if ind_counts_now.get(cand_ind, 0) >= day_max_per_ind:
+                            continue
+                    weight_pct = cand.target_weight_pct or float(eff_params.get("single_weight_pct") or 0.0)
+                    if weight_pct <= 0:
+                        continue
+                    q = _exec_quote_for(cand.symbol)
+                    min_sh = min_buy_shares(cand.symbol)
+                    if q.suspended or q.price is None or q.price <= 0:
+                        shares = min_sh
+                    else:
+                        mark_exec: dict[str, float | None] = {}
+                        for held_sym in sc.state.positions:
+                            hq = _exec_quote_for(held_sym)
+                            mark_exec[held_sym] = hq.price if not hq.suspended else None
+                        snap_now = compute_snapshot(sc.state, day_iso, mark_exec)
+                        shares = compute_target_buy_shares(
+                            snap_now.equity_cents, weight_pct, q.price, symbol=cand.symbol
+                        )
+                        if shares < min_sh:
+                            continue
+                    req = OrderRequest(
                         symbol=cand.symbol,
                         side="buy",
-                        requested_shares=ev.requested_shares,
-                        filled_shares=ev.filled_shares,
-                        raw_price=ev.raw_price,
-                        gross_cents=ev.gross_cents,
-                        slippage_cents=ev.slippage_cents,
-                        commission_cents=ev.commission_cents,
-                        stamp_tax_cents=ev.stamp_tax_cents,
-                        net_cash_delta_cents=ev.net_cash_delta_cents,
-                        realized_pnl_delta_cents=ev.realized_pnl_delta_cents,
-                        reject_code=rec_reject_code,
-                        reject_reason=rec_reject_reason,
-                        note=ev.note,
+                        shares=shares,
+                        trading_day=day_iso,
+                        reason=cand.summary,
+                        max_price=cand.max_entry_price,
                     )
-                )
-                if ev.event_type == "order_filled":
-                    if ev.raw_price is not None:
-                        peak_prices[cand.symbol] = max(peak_prices.get(cand.symbol, 0.0), float(ev.raw_price))
-                    if is_buffered and cand_ind:
-                        ind_counts_now[cand_ind] = ind_counts_now.get(cand_ind, 0) + 1
+                    sc.state, ev = apply_order(
+                        sc.state,
+                        req,
+                        q,
+                        timestamp=day_dt,
+                        max_daily_amount_participation_pct=cap_pct,
+                    )
+                    rec_reject_code = ev.reject_code
+                    rec_reject_reason = ev.reject_reason
+                    if rec_reject_code == "INSUFFICIENT_CASH" and sc.had_blocked_sell_today:
+                        rec_reject_code = "INSUFFICIENT_CASH_LOCKED_BY_SELL"
+                        rec_reject_reason = _rust_bridge.REJECT_REASON_MAP["INSUFFICIENT_CASH_LOCKED_BY_SELL"]
+                    sc.trades.append(
+                        BacktestTradeRecord(
+                            trading_day=day_iso,
+                            symbol=cand.symbol,
+                            side="buy",
+                            requested_shares=ev.requested_shares,
+                            filled_shares=ev.filled_shares,
+                            raw_price=ev.raw_price,
+                            gross_cents=ev.gross_cents,
+                            slippage_cents=ev.slippage_cents,
+                            commission_cents=ev.commission_cents,
+                            stamp_tax_cents=ev.stamp_tax_cents,
+                            net_cash_delta_cents=ev.net_cash_delta_cents,
+                            realized_pnl_delta_cents=ev.realized_pnl_delta_cents,
+                            reject_code=rec_reject_code,
+                            reject_reason=rec_reject_reason,
+                            note=ev.note,
+                        )
+                    )
+                    if ev.event_type == "order_filled":
+                        if ev.raw_price is not None:
+                            sc.peak_prices[cand.symbol] = max(sc.peak_prices.get(cand.symbol, 0.0), float(ev.raw_price))
+                        if is_buffered and cand_ind:
+                            ind_counts_now[cand_ind] = ind_counts_now.get(cand_ind, 0) + 1
             pending_draft = None
 
-        # 4. 收盘后更新持仓最高价并计算日终净值快照
+        # 6. 收盘后更新各场景持仓最高价并计算日终净值快照
         pit_fetcher.set_clock(day_iso, "draft")
-        eod_prices: dict[str, float | None] = {}
-        for held_sym, pos in state.positions.items():
-            bar = pit_fetcher.get_bar(day_iso, held_sym)
-            if bar is not None and not bar["suspended"] and bar.get("close") is not None:
-                c_px = float(bar["close"])
-                h_px = float(bar["high"]) if bar.get("high") is not None else c_px
-                eod_prices[held_sym] = c_px
-                if pos.last_buy_day == day_iso and exec_mode == "close":
-                    peak_prices[held_sym] = max(peak_prices.get(held_sym, pos.avg_cost_cents / 100.0), c_px)
+        for sc in scenarios:
+            eod_prices: dict[str, float | None] = {}
+            for held_sym, pos in sc.state.positions.items():
+                bar = pit_fetcher.get_bar(day_iso, held_sym)
+                if bar is not None and not bar["suspended"] and bar.get("close") is not None:
+                    c_px = float(bar["close"])
+                    h_px = float(bar["high"]) if bar.get("high") is not None else c_px
+                    eod_prices[held_sym] = c_px
+                    if pos.last_buy_day == day_iso and exec_mode == "close":
+                        sc.peak_prices[held_sym] = max(sc.peak_prices.get(held_sym, pos.avg_cost_cents / 100.0), c_px)
+                    else:
+                        sc.peak_prices[held_sym] = max(sc.peak_prices.get(held_sym, pos.avg_cost_cents / 100.0), h_px, c_px)
                 else:
-                    peak_prices[held_sym] = max(peak_prices.get(held_sym, pos.avg_cost_cents / 100.0), h_px, c_px)
-            else:
-                eod_prices[held_sym] = None
+                    eod_prices[held_sym] = None
 
-        snap = compute_snapshot(state, day_iso, eod_prices)
-        nav_series.append(
-            BacktestNavPoint(
-                trading_day=day_iso,
-                cash_cents=snap.cash_cents,
-                market_value_cents=snap.market_value_cents,
-                equity_cents=snap.equity_cents,
-                realized_pnl_cents=snap.realized_pnl_cents,
-                unrealized_pnl_cents=snap.unrealized_pnl_cents,
-                total_return_pct=snap.total_return_pct,
-                positions_count=len(state.positions),
-                missing_price_count=len(snap.missing_price_symbols),
-                corp_actions_applied=day_ca_applied,
-                dividend_cash_cents=day_div_cash,
+            snap = compute_snapshot(sc.state, day_iso, eod_prices)
+            sc.nav_series.append(
+                BacktestNavPoint(
+                    trading_day=day_iso,
+                    cash_cents=snap.cash_cents,
+                    market_value_cents=snap.market_value_cents,
+                    equity_cents=snap.equity_cents,
+                    realized_pnl_cents=snap.realized_pnl_cents,
+                    unrealized_pnl_cents=snap.unrealized_pnl_cents,
+                    total_return_pct=snap.total_return_pct,
+                    positions_count=len(sc.state.positions),
+                    missing_price_count=len(snap.missing_price_symbols),
+                    corp_actions_applied=sc.day_ca_applied,
+                    dividend_cash_cents=sc.day_div_cash,
+                )
             )
-        )
 
-        # 5. 运行 T 日盘后初选，冻结供 T+1 日复核
+        # 7. 运行 T 日盘后初选一次，冻结供 T+1 日所有场景复核共享
         if day_i < total_days - 1 and (day_i % step == 0) and callable(spec.screen_post_close):
             day_precomp = _wrap_day_precomputed_factors(
                 day_iso,
@@ -1288,68 +1339,77 @@ def run_strategy_backtest(
 
     precomp_float_cache.clear()
     t_sim = round(time_mod.monotonic() - t_sim_start, 4)
-    metrics = compute_backtest_metrics(
-        cash_cents,
-        nav_series,
-        trades,
-        risk_free_rate_annual=risk_free_rate_annual,
-    )
     eff_start = trading_days[0] if trading_days else start_iso
     eff_end = trading_days[-1] if trading_days else end_iso
     bench_bars_map = _extract_benchmark_bars_map(settings, hist_panel, eff_start, eff_end, benchmarks)
-    bench_comparisons = compute_benchmark_comparisons(
-        trading_days,
-        metrics,
-        bench_bars_map,
-        benchmarks=benchmarks,
-        nav_series=nav_series,
-        initial_cash_cents=cash_cents,
-    )
-
     warnings = _dedup_texts(list(hist_panel.coverage.coverage_warnings) + list(deg_warnings))
     disclaimers = _dedup_texts(list(hist_panel.coverage.disclaimers) + list(deg_disclaimers))
-    result = BacktestResult(
-        backtest_id=make_backtest_id(spec.id, "strategy_reuse"),
-        mode="strategy_reuse",
-        backend="python",
-        strategy_id=spec.id,
-        strategy_version=spec.version,
-        strategy_name=spec.name,
-        strategy_category=spec.category,
-        family_id=spec.family_id,
-        family_name=spec.family_name,
-        family_desc=spec.family_desc,
-        variant_label=spec.variant_label,
-        is_extension=spec.is_extension,
-        variant_order=spec.variant_order,
-        start_date=eff_start,
-        end_date=eff_end,
-        execution_price_mode=exec_mode,
-        generated_at=now_shanghai(),
-        initial_cash_cents=cash_cents,
-        fees=fee_cfg.to_dict(),
-        params=eff_params,
-        universe_count=len(norm_universe) if norm_universe is not None else hist_panel.coverage.active_symbols_in_window,
-        has_delisted_stocks=hist_panel.coverage.has_delisted_stocks,
-        delisted_symbol_count=hist_panel.coverage.delisted_symbol_count,
-        metrics=metrics,
-        benchmarks=bench_comparisons,
-        nav_series=nav_series,
-        trades=trades,
-        corporate_actions=ca_records,
-        gaps=_dedup_gaps(runtime_gaps),
-        coverage_warnings=warnings,
-        disclaimers=disclaimers,
-        timing_sec={
-            "load_panel": t_load,
-            "index_memory": t_index,
-            "precompute_factors": t_precomp,
-            "strategy_loop": t_sim,
-            "total": round(time_mod.monotonic() - t_total_start, 4),
-        },
-    )
-    if save:
-        save_backtest_result(settings, result)
+    deduped_gaps = _dedup_gaps(runtime_gaps)
+    eff_params_out = dict(eff_params)
+    if cap_pct is not None:
+        eff_params_out["max_daily_amount_participation_pct"] = cap_pct
+    total_elapsed = round(time_mod.monotonic() - t_total_start, 4)
+
+    results: list[BacktestResult] = []
+    for sc in scenarios:
+        metrics = compute_backtest_metrics(
+            cash_cents,
+            sc.nav_series,
+            sc.trades,
+            risk_free_rate_annual=risk_free_rate_annual,
+        )
+        bench_comparisons = compute_benchmark_comparisons(
+            trading_days,
+            metrics,
+            bench_bars_map,
+            benchmarks=benchmarks,
+            nav_series=sc.nav_series,
+            initial_cash_cents=cash_cents,
+        )
+        result = BacktestResult(
+            backtest_id=make_backtest_id(spec.id, "strategy_reuse"),
+            mode="strategy_reuse",
+            backend="python",
+            strategy_id=spec.id,
+            strategy_version=spec.version,
+            strategy_name=spec.name,
+            strategy_category=spec.category,
+            family_id=spec.family_id,
+            family_name=spec.family_name,
+            family_desc=spec.family_desc,
+            variant_label=spec.variant_label,
+            is_extension=spec.is_extension,
+            variant_order=spec.variant_order,
+            start_date=eff_start,
+            end_date=eff_end,
+            execution_price_mode=exec_mode,
+            generated_at=now_shanghai(),
+            initial_cash_cents=cash_cents,
+            fees=sc.fee_cfg.to_dict(),
+            params=eff_params_out,
+            universe_count=len(norm_universe) if norm_universe is not None else hist_panel.coverage.active_symbols_in_window,
+            has_delisted_stocks=hist_panel.coverage.has_delisted_stocks,
+            delisted_symbol_count=hist_panel.coverage.delisted_symbol_count,
+            metrics=metrics,
+            benchmarks=bench_comparisons,
+            nav_series=sc.nav_series,
+            trades=sc.trades,
+            corporate_actions=sc.ca_records,
+            gaps=list(deduped_gaps),
+            coverage_warnings=list(warnings),
+            disclaimers=list(disclaimers),
+            timing_sec={
+                "load_panel": t_load,
+                "index_memory": t_index,
+                "precompute_factors": t_precomp,
+                "strategy_loop": t_sim,
+                "total": total_elapsed,
+            },
+        )
+        if save:
+            save_backtest_result(settings, result)
+        results.append(result)
+
     _emit_progress(
         progress_callback,
         phase="done",
@@ -1360,7 +1420,67 @@ def run_strategy_backtest(
         started_at=t_total_start,
         eta_sec=0.0,
     )
-    return result
+    return results
+
+
+def run_strategy_backtest(
+    settings: Settings,
+    strategy_id: str,
+    start_date: str | date,
+    end_date: str | date,
+    *,
+    initial_cash_cents: int | None = None,
+    fees: FeeConfig | None = None,
+    param_overrides: dict[str, Any] | None = None,
+    execution_price_mode: str | None = None,
+    universe: Iterable[str] | None = None,
+    rebalance_every_n_days: int = 1,
+    strategy_registry: StrategyRegistry | None = None,
+    factor_registry: FactorRegistry | None = None,
+    panel: HistoryPanel | None = None,
+    save: bool = False,
+    allow_last_good_names: bool = True,
+    risk_free_rate_annual: float = DEFAULT_RISK_FREE_RATE_ANNUAL,
+    benchmarks: Sequence[tuple[str, str]] = DEFAULT_COMPARISON_BENCHMARKS,
+    carry_pending_sells: bool = True,
+    financial_restatement_cooldown_days: int | None = None,
+    max_daily_amount_participation_pct: float | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> BacktestResult:
+    """精确策略复用模式：构造严格 PIT 内存 fetcher 直接复用现役 strategies/ 与 factors/ 钩子。
+
+    关键保证：
+    - 拦截任何 `> as_of_date` 的未来日期查询；
+    - 逐日维护持仓 `peak_price`（含除权换算）透传至 `PositionInput.highest_price`；
+    - 直接复用 `ledger/account.py` 确定性状态机（`rollover_day`/`apply_order`/`compute_snapshot`）
+      与 `backtest/corporate_actions.py` 除权结算，确保与前向模拟账本 0 分口径一致。
+    """
+    _, fee_cfg = _resolve_cash_and_fees(settings, initial_cash_cents, fees)
+    return run_strategy_backtest_multi_fees(
+        settings,
+        strategy_id,
+        start_date,
+        end_date,
+        fees_list=[fee_cfg],
+        initial_cash_cents=initial_cash_cents,
+        param_overrides=param_overrides,
+        execution_price_mode=execution_price_mode,
+        universe=universe,
+        rebalance_every_n_days=rebalance_every_n_days,
+        strategy_registry=strategy_registry,
+        factor_registry=factor_registry,
+        panel=panel,
+        save=save,
+        allow_last_good_names=allow_last_good_names,
+        risk_free_rate_annual=risk_free_rate_annual,
+        benchmarks=benchmarks,
+        carry_pending_sells=carry_pending_sells,
+        financial_restatement_cooldown_days=financial_restatement_cooldown_days,
+        max_daily_amount_participation_pct=max_daily_amount_participation_pct,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )[0]
 
 
 def run_panel_backtest(
@@ -1387,6 +1507,7 @@ def run_panel_backtest(
     benchmarks: Sequence[tuple[str, str]] = DEFAULT_COMPARISON_BENCHMARKS,
     carry_pending_sells: bool = True,
     financial_restatement_cooldown_days: int | None = None,
+    max_daily_amount_participation_pct: float | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> BacktestResult:
@@ -1398,6 +1519,7 @@ def run_panel_backtest(
         raise ValueError(f"execution_price_mode 必须为 'open' 或 'close': {execution_price_mode!r}")
 
     carry_pending = bool(carry_pending_sells)
+    cap_pct = validate_participation_pct(max_daily_amount_participation_pct)
     restatement_cd = _resolve_restatement_cooldown_days(financial_restatement_cooldown_days, signal_params)
     cash_cents, fee_cfg = _resolve_cash_and_fees(settings, initial_cash_cents, fees)
 
@@ -1435,7 +1557,14 @@ def run_panel_backtest(
     total_days = len(trading_days)
 
     eff_params = {**DEFAULT_MOMENTUM_LIQUID_PARAMS, **(signal_params or {})}
-    eff_rules = _build_rebalance_rules(rules, eff_params, carry_pending_sells=carry_pending)
+    if cap_pct is not None:
+        eff_params["max_daily_amount_participation_pct"] = cap_pct
+    eff_rules = _build_rebalance_rules(
+        rules,
+        eff_params,
+        carry_pending_sells=carry_pending,
+        max_daily_amount_participation_pct=cap_pct,
+    )
 
     _check_cancelled(cancel_check, phase="polars_signals")
     _emit_progress(
@@ -1548,6 +1677,7 @@ def run_panel_backtest(
             corp_actions=corp_specs,
             symbol_migrations=mig_specs,
             backend=backend,
+            max_daily_amount_participation_pct=eff_rules.max_daily_amount_participation_pct,
         )
     else:
         sig_specs = signals_df_to_kernel_specs(sig_df_used, day_to_idx, sym_to_idx)
@@ -1673,6 +1803,7 @@ def run_buffered_panel_backtest(
     benchmarks: Sequence[tuple[str, str]] = DEFAULT_COMPARISON_BENCHMARKS,
     carry_pending_sells: bool = True,
     financial_restatement_cooldown_days: int | None = None,
+    max_daily_amount_participation_pct: float | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> BacktestResult:
@@ -1689,6 +1820,13 @@ def run_buffered_panel_backtest(
 
     carry_pending = bool(carry_pending_sells)
     eff_params = {**DEFAULT_BUFFERED_PANEL_PARAMS, **(params or {})}
+    cap_pct = validate_participation_pct(
+        max_daily_amount_participation_pct
+        if max_daily_amount_participation_pct is not None
+        else eff_params.get("max_daily_amount_participation_pct")
+    )
+    if cap_pct is not None:
+        eff_params["max_daily_amount_participation_pct"] = cap_pct
     restatement_cd = _resolve_restatement_cooldown_days(financial_restatement_cooldown_days, eff_params)
     cash_cents, fee_cfg = _resolve_cash_and_fees(settings, initial_cash_cents, fees)
 
@@ -1899,6 +2037,7 @@ def run_buffered_panel_backtest(
         carry_pending_sells=carry_pending,
         symbol_migrations=mig_specs,
         backend=backend,
+        max_daily_amount_participation_pct=cap_pct,
     )
 
     metrics = compute_backtest_metrics(
@@ -2079,12 +2218,14 @@ def run_fast_strategy_backtest(
     strategy_registry: StrategyRegistry | None = None,
     carry_pending_sells: bool = True,
     financial_restatement_cooldown_days: int | None = None,
+    max_daily_amount_participation_pct: float | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> BacktestResult:
     """统一向量化高速回测调度器：按 strategy_id 路由至内置或自定义向量化/Rust 快路径。"""
     sid = (strategy_id or "panel_momentum_liquid").strip() or "panel_momentum_liquid"
     carry_pending = bool(carry_pending_sells)
+    cap_pct = validate_participation_pct(max_daily_amount_participation_pct)
     if financial_restatement_cooldown_days is not None:
         _validate_restatement_cooldown_days(financial_restatement_cooldown_days)
 
@@ -2138,6 +2279,7 @@ def run_fast_strategy_backtest(
                     "benchmarks": benchmarks,
                     "carry_pending_sells": carry_pending,
                     "financial_restatement_cooldown_days": restatement_cd,
+                    "max_daily_amount_participation_pct": cap_pct,
                     "progress_callback": progress_callback,
                     "cancel_check": cancel_check,
                 },
@@ -2261,11 +2403,17 @@ def run_fast_strategy_backtest(
                     benchmarks=benchmarks,
                     carry_pending_sells=carry_pending,
                     financial_restatement_cooldown_days=restatement_cd,
+                    max_daily_amount_participation_pct=cap_pct,
                     progress_callback=_inner_progress if progress_callback is not None else None,
                     cancel_check=cancel_check,
                 )
             else:
-                eff_rules = _build_rebalance_rules(None, eff_params, carry_pending_sells=carry_pending)
+                eff_rules = _build_rebalance_rules(
+                    None,
+                    eff_params,
+                    carry_pending_sells=carry_pending,
+                    max_daily_amount_participation_pct=cap_pct,
+                )
                 inner_res = run_panel_backtest(
                     settings,
                     start_date=start_date,
@@ -2287,6 +2435,7 @@ def run_fast_strategy_backtest(
                     benchmarks=benchmarks,
                     carry_pending_sells=carry_pending,
                     financial_restatement_cooldown_days=restatement_cd,
+                    max_daily_amount_participation_pct=cap_pct,
                     progress_callback=_inner_progress if progress_callback is not None else None,
                     cancel_check=cancel_check,
                 )
@@ -2346,6 +2495,7 @@ def run_fast_strategy_backtest(
             benchmarks=benchmarks,
             carry_pending_sells=carry_pending,
             financial_restatement_cooldown_days=restatement_cd,
+            max_daily_amount_participation_pct=cap_pct,
             progress_callback=progress_callback,
             cancel_check=cancel_check,
         )
@@ -2373,6 +2523,7 @@ def run_fast_strategy_backtest(
             benchmarks=benchmarks,
             carry_pending_sells=carry_pending,
             financial_restatement_cooldown_days=restatement_cd,
+            max_daily_amount_participation_pct=cap_pct,
             progress_callback=progress_callback,
             cancel_check=cancel_check,
         )

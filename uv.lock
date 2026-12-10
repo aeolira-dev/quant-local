@@ -303,7 +303,7 @@ wheels = [
 
 [[package]]
 name = "quant-local"
-version = "0.2.0"
+version = "0.2.2"
 source = { virtual = "." }
 dependencies = [
     { name = "polars" },

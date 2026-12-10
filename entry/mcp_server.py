@@ -735,6 +735,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "params": {"type": "object", "description": "可选参数覆盖字典。"},
                     "carry_pending_sells": {"type": "boolean", "default": True, "description": "是否启用跌停/停牌卖单跨日顺延自动重挂（默认 true）。"},
                     "financial_restatement_cooldown_days": {"type": "integer", "minimum": 0, "maximum": 3650, "description": "财务重述公告后禁止新开仓冷静期自然日数（未传时读取策略配置，未配置为 0；传 0 显式关闭；不影响持有与卖出）。"},
+                    "max_daily_amount_participation_pct": {"type": "number", "exclusiveMinimum": 0, "maximum": 100, "description": "可选单笔买入金额占标的当日成交额上限百分比（如 2.0 表示 2%；超出按整手缩量，不足最低股数拒单；默认不启用）。"},
                     "save": {"type": "boolean", "default": False, "description": "是否保存结果至回测目录。"},
                     "async_job": {"type": "boolean", "default": False, "description": "是否作为独立后台子进程异步启动并立即返回 job_id（避免长回测阻塞 STDIO MCP；后续通过 quant_list_backtests 查询进度或取消）。"},
                 },
@@ -1498,6 +1499,9 @@ class QuantMCPServer:
         restatement_cd = _optional_int(args, "financial_restatement_cooldown_days", minimum=0)
         if restatement_cd is not None and restatement_cd > 3650:
             raise ValueError("参数 'financial_restatement_cooldown_days' 必须 <= 3650")
+        max_part_pct = _optional_number(args, "max_daily_amount_participation_pct", minimum=0.0)
+        if max_part_pct is not None and (max_part_pct <= 0.0 or max_part_pct > 100.0):
+            raise ValueError("参数 'max_daily_amount_participation_pct' 必须位于 (0, 100]")
         save = _optional_bool(args, "save", False)
         async_job = _optional_bool(args, "async_job", False)
 
@@ -1517,6 +1521,7 @@ class QuantMCPServer:
                 params=params,
                 carry_pending_sells=carry_pending_sells,
                 financial_restatement_cooldown_days=restatement_cd,
+                max_daily_amount_participation_pct=max_part_pct,
                 save=save,
             )
             return job, settings
@@ -1533,6 +1538,7 @@ class QuantMCPServer:
                 rebalance_every_n_days=rebalance_n or 1,
                 carry_pending_sells=carry_pending_sells,
                 financial_restatement_cooldown_days=restatement_cd,
+                max_daily_amount_participation_pct=max_part_pct,
                 save=save,
                 strategy_registry=self._strategy_registry,
             )
@@ -1548,6 +1554,7 @@ class QuantMCPServer:
             signal_params=params,
             carry_pending_sells=carry_pending_sells,
             financial_restatement_cooldown_days=restatement_cd,
+            max_daily_amount_participation_pct=max_part_pct,
             save=save,
             strategy_registry=self._strategy_registry,
         )

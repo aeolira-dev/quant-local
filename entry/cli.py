@@ -801,6 +801,7 @@ def _cmd_backtest_strategy(args: argparse.Namespace) -> int:
         rebalance_every_n_days=args.rebalance_every,
         carry_pending_sells=not args.no_carry_pending_sells,
         financial_restatement_cooldown_days=args.restatement_cooldown_days,
+        max_daily_amount_participation_pct=args.max_participation_pct,
         save=args.save,
         progress_callback=progress_cb,
     )
@@ -826,6 +827,7 @@ def _cmd_backtest_panel(args: argparse.Namespace) -> int:
         signal_params=overrides,
         carry_pending_sells=not args.no_carry_pending_sells,
         financial_restatement_cooldown_days=args.restatement_cooldown_days,
+        max_daily_amount_participation_pct=args.max_participation_pct,
         build_rust=args.build_rust,
         save=args.save,
         progress_callback=progress_cb,
@@ -1734,6 +1736,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt_strat.add_argument("--rebalance-every", type=int, default=1, help="调仓间隔交易日数（默认 1）")
     p_bt_strat.add_argument("--no-carry-pending-sells", action="store_true", help="关闭跌停/停牌卖单跨日顺延自动重挂（默认开启）")
     p_bt_strat.add_argument("--restatement-cooldown-days", type=int, default=None, help="财务重述公告后禁止新开仓冷静期自然日数（默认读取策略配置，未配置时为 0）")
+    p_bt_strat.add_argument("--max-participation-pct", type=float, default=None, help="单笔买入金额占标的当日成交额参与率上限百分比（如 2.0 表示 2%，默认不限制）")
     p_bt_strat.add_argument("--save", action="store_true", help="将结果归档至 <private>/data/backtests/ 并自动导出离线复盘报告")
     p_bt_strat.add_argument("--no-progress", action="store_true", help="关闭输出到 stderr 的实时进度提示")
     p_bt_strat.set_defaults(handler=_cmd_backtest_strategy)
@@ -1748,6 +1751,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt_panel.add_argument("--rebalance-every", type=int, default=None, help="调仓间隔交易日数（未指定时按策略默认：动量策略 5 / 缓冲策略 20）")
     p_bt_panel.add_argument("--no-carry-pending-sells", action="store_true", help="关闭跌停/停牌卖单跨日顺延自动重挂（默认开启）")
     p_bt_panel.add_argument("--restatement-cooldown-days", type=int, default=None, help="财务重述公告后禁止新开仓冷静期自然日数（默认读取策略配置，未配置时为 0）")
+    p_bt_panel.add_argument("--max-participation-pct", type=float, default=None, help="单笔买入金额占标的当日成交额参与率上限百分比（如 2.0 表示 2%，默认不限制）")
     p_bt_panel.add_argument("--build-rust", action="store_true", help="若尚未编译则自动编译 Rust C-ABI 加速核")
     p_bt_panel.add_argument("--save", action="store_true", help="将结果归档至 <private>/data/backtests/ 并自动导出离线复盘报告")
     p_bt_panel.add_argument("--no-progress", action="store_true", help="关闭输出到 stderr 的实时进度提示")

@@ -73,6 +73,7 @@ from backtest.engine import (
     run_fast_strategy_backtest,
     run_panel_backtest,
     run_strategy_backtest,
+    run_strategy_backtest_multi_fees,
 )
 from backtest.jobs import (
     cancel_backtest_job,
@@ -119,6 +120,7 @@ from backtest.polars_kernel import (
     DEFAULT_BUFFERED_PANEL_PARAMS,
     DEFAULT_MOMENTUM_LIQUID_PARAMS,
     BufferedSignalItem,
+    PrecomputedFactorStore,
     attach_daily_metrics_and_turnover_20d,
     build_buffered_panel_signals,
     build_buffered_signal_panel,
@@ -188,6 +190,8 @@ __all__ = [
     "BacktestCancelledError",
     "BacktestMetrics",
     "BacktestNavPoint",
+    "PrecomputedFactorStore",
+    "run_strategy_backtest_multi_fees",
     "BacktestResult",
     "BacktestTradeRecord",
     "BenchmarkComparison",

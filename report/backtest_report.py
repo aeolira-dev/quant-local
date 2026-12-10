@@ -152,6 +152,7 @@ _REJECT_CODE_LABELS: dict[str, str] = {
     "UNKNOWN_SYMBOL": "证券代码不在历史标的全集中",
     "NON_TRADING_DAY": "非交易日不可成交",
     "RESTATEMENT_COOLDOWN": "财报重述冷静期拦截",
+    "EXCEEDS_PARTICIPATION_CAP": "超出当日成交额参与率上限（缩量后不足一手）",
     "UNKNOWN": "未知拒单原因",
 }
 
@@ -210,6 +211,7 @@ _BACKTEST_PARAM_LABELS: dict[str, tuple[str, str]] = {
     "stop_loss_atr_mult": ("ATR 止损倍数", "倍"),
     "trailing_stop_atr_mult": ("ATR 移动止盈倍数", "倍"),
     "atr_window": ("波动率 ATR 窗口", "日"),
+    "max_daily_amount_participation_pct": ("单笔买入当日成交额参与率上限", "%"),
 }
 
 _FEE_KEY_LABELS: dict[str, str] = {

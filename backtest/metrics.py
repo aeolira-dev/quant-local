@@ -212,6 +212,8 @@ class BacktestMetrics:
     sortino_ratio: float | None = None
     max_underwater_days: int | None = None
     max_drawdown_recovery_days: int | None = None
+    participation_shrunk_orders_count: int = 0
+    participation_rejected_orders_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -250,6 +252,8 @@ class BacktestMetrics:
             "total_fees_cents": self.total_fees_cents,
             "total_dividend_cash_cents": self.total_dividend_cash_cents,
             "corp_actions_applied": self.corp_actions_applied,
+            "participation_shrunk_orders_count": self.participation_shrunk_orders_count,
+            "participation_rejected_orders_count": self.participation_rejected_orders_count,
             "reject_counts_by_code": dict(self.reject_counts_by_code),
         }
 
@@ -304,6 +308,13 @@ class BacktestMetrics:
             sortino_ratio=float(raw_sortino) if raw_sortino is not None else None,
             max_underwater_days=int(raw_uw) if raw_uw is not None else None,
             max_drawdown_recovery_days=int(raw_rec) if raw_rec is not None else None,
+            participation_shrunk_orders_count=int(data.get("participation_shrunk_orders_count", 0)),
+            participation_rejected_orders_count=int(
+                data.get(
+                    "participation_rejected_orders_count",
+                    (data.get("reject_counts_by_code") or {}).get("EXCEEDS_PARTICIPATION_CAP", 0),
+                )
+            ),
         )
 
 
@@ -419,6 +430,8 @@ def compute_backtest_metrics(
 
     filled_count = 0
     rejected_count = 0
+    participation_shrunk_count = 0
+    participation_rejected_count = 0
     buy_count = 0
     sell_count = 0
     win_pnls: list[int] = []
@@ -439,6 +452,8 @@ def compute_backtest_metrics(
             total_slip += tr.slippage_cents
             if tr.side == "buy":
                 buy_count += 1
+                if tr.requested_shares > 0 and tr.filled_shares < tr.requested_shares:
+                    participation_shrunk_count += 1
             elif tr.side == "sell":
                 sell_count += 1
                 if tr.realized_pnl_delta_cents > 0:
@@ -451,6 +466,8 @@ def compute_backtest_metrics(
             rejected_count += 1
             code = tr.reject_code or "UNKNOWN"
             reject_counts[code] = reject_counts.get(code, 0) + 1
+            if code == "EXCEEDS_PARTICIPATION_CAP":
+                participation_rejected_count += 1
 
     win_rate: float | None = None
     if sell_count > 0:
@@ -513,6 +530,8 @@ def compute_backtest_metrics(
         sortino_ratio=sortino,
         max_underwater_days=max_uw,
         max_drawdown_recovery_days=dd_recovery_days,
+        participation_shrunk_orders_count=participation_shrunk_count,
+        participation_rejected_orders_count=participation_rejected_count,
     )
 
 

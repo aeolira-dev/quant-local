@@ -257,6 +257,7 @@ def start_backtest_job(
     params: dict[str, Any] | None = None,
     carry_pending_sells: bool = True,
     financial_restatement_cooldown_days: int | None = None,
+    max_daily_amount_participation_pct: float | None = None,
     build_rust: bool = False,
     save: bool = False,
     worker_cmd: Sequence[str] | None = None,
@@ -292,6 +293,9 @@ def start_backtest_job(
         raise ValueError(
             f"financial_restatement_cooldown_days 必须为非负整数: {financial_restatement_cooldown_days!r}"
         )
+    from ledger.account import validate_participation_pct
+
+    eff_cap_pct = validate_participation_pct(max_daily_amount_participation_pct)
 
     job_id = _make_job_id(eff_mode, eff_sid)
     now_iso = now_shanghai().isoformat()
@@ -312,6 +316,7 @@ def start_backtest_job(
             if financial_restatement_cooldown_days is not None
             else None
         ),
+        "max_daily_amount_participation_pct": eff_cap_pct,
         "build_rust": bool(build_rust),
         "save": bool(save),
         "pid": None,
@@ -547,6 +552,8 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
         carry_pending_sells = bool(record.get("carry_pending_sells", True))
         raw_rcd = record.get("financial_restatement_cooldown_days")
         restatement_cd = int(raw_rcd) if raw_rcd is not None else None
+        raw_cap = record.get("max_daily_amount_participation_pct")
+        cap_pct = float(raw_cap) if raw_cap is not None else None
         save = bool(record.get("save", False))
         build_rust = bool(record.get("build_rust", False))
 
@@ -561,6 +568,7 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
                 rebalance_every_n_days=int(rebal_n) if rebal_n is not None else 1,
                 carry_pending_sells=carry_pending_sells,
                 financial_restatement_cooldown_days=restatement_cd,
+                max_daily_amount_participation_pct=cap_pct,
                 save=save,
                 progress_callback=_progress_cb,
                 cancel_check=_cancel_check,
@@ -579,6 +587,7 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
                 rebalance_every_n_days=int(rebal_n) if rebal_n is not None else None,
                 carry_pending_sells=carry_pending_sells,
                 financial_restatement_cooldown_days=restatement_cd,
+                max_daily_amount_participation_pct=cap_pct,
                 save=save,
                 progress_callback=_progress_cb,
                 cancel_check=_cancel_check,
