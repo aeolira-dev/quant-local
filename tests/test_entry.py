@@ -310,6 +310,18 @@ class SchedulerAndClaimsTests(unittest.TestCase):
             self.assertIn("[switch]$Unregister", script)
             self.assertIn("[switch]$WhatIf", script)
             self.assertIn("--scheduled --export-report", script)
+            self.assertIn("$env:QUANT_LOCAL_REPO_DIR", script)
+            self.assertIn("$env:QUANT_PRIVATE_DIR", script)
+            self.assertIn("$env:QUANT_UV_EXE", script)
+
+            home_repo = Path.home() / ".gemini" / "local-plugins" / "quant-local"
+            home_priv = Path.home() / "Documents" / "QuantPrivate"
+            portable_script = render_windows_schedule_script(
+                specs, repo_dir=home_repo, private_dir=home_priv
+            )
+            self.assertIn("Join-Path $HOME '.gemini\\local-plugins\\quant-local'", portable_script)
+            self.assertIn("Join-Path $HOME 'Documents\\QuantPrivate'", portable_script)
+            self.assertNotIn(str(Path.home().resolve()), portable_script)
 
             out_ps1 = write_schedule_script(script, Path(tmp) / "tasks.ps1")
             raw = out_ps1.read_bytes()

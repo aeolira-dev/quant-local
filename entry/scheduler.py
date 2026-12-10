@@ -245,15 +245,37 @@ def _ps_single_quote(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
+def _ps_portable_path_expr(path: Path) -> str:
+    """将位于当前用户主目录下的路径渲染为可移植的 `Join-Path $HOME '...'`，避免写死本机用户名。"""
+    resolved = path.resolve()
+    home = Path.home().resolve()
+    try:
+        rel = resolved.relative_to(home)
+    except ValueError:
+        return _ps_single_quote(str(resolved))
+    if not rel.parts:
+        return "$HOME"
+    rel_win = "\\".join(rel.parts)
+    return f"Join-Path $HOME {_ps_single_quote(rel_win)}"
+
+
 def render_windows_schedule_script(
     specs: list[ScheduledTaskSpec],
     *,
     repo_dir: Path | None = None,
     private_dir: Path | None = None,
 ) -> str:
-    """生成用于注册或注销 Windows 任务计划程序任务的 PowerShell 脚本（仅生成不自动执行）。"""
-    resolved_repo = str((repo_dir or SOURCE_ROOT).resolve())
-    resolved_priv = str(private_dir.resolve()) if private_dir is not None else ""
+    """生成用于注册或注销 Windows 任务计划程序任务的 PowerShell 脚本（仅生成不自动执行）。
+
+    路径按 显式脚本参数 > 环境变量（QUANT_LOCAL_REPO_DIR / QUANT_PRIVATE_DIR / QUANT_UV_EXE）>
+    可移植默认表达式（$HOME 相对路径）动态解析，不把本机用户名写死在脚本中。
+    """
+    resolved_repo = (repo_dir or SOURCE_ROOT).resolve()
+    default_repo_expr = _ps_portable_path_expr(resolved_repo)
+    if private_dir is not None:
+        default_priv_expr = _ps_portable_path_expr(private_dir)
+    else:
+        default_priv_expr = "Join-Path $HOME 'Documents\\QuantPrivate'"
 
     task_blocks: list[str] = []
     for t in specs:
@@ -274,30 +296,27 @@ def render_windows_schedule_script(
         )
 
     tasks_literal = "@(\n" + ",\n".join(task_blocks) + "\n)" if task_blocks else "@()"
-    default_priv_expr = (
-        _ps_single_quote(resolved_priv)
-        if resolved_priv
-        else 'if ($env:QUANT_PRIVATE_DIR) { $env:QUANT_PRIVATE_DIR } else { Join-Path $HOME "Documents\\QuantPrivate" }'
-    )
-    if resolved_priv:
-        priv_param_line = f"    [string]$PrivateDir = {_ps_single_quote(resolved_priv)},"
-    else:
-        priv_param_line = "    [string]$PrivateDir = '',"
 
     lines = [
         "# 自动生成的 Windows 任务计划程序注册脚本（仅供手动审核后执行）",
         "# 每个任务运行均带 --scheduled，由 ledger SQLite 原子防重认领并在非交易日自动跳过。",
         "param(",
-        f"    [string]$RepoDir = {_ps_single_quote(resolved_repo)},",
-        priv_param_line,
-        "    [string]$UvExe = 'uv',",
+        "    [string]$RepoDir = '',",
+        "    [string]$PrivateDir = '',",
+        "    [string]$UvExe = '',",
         "    [switch]$Unregister,",
         "    [switch]$WhatIf",
         ")",
         "",
         "$ErrorActionPreference = 'Stop'",
+        "if (-not $RepoDir) {",
+        f"    $RepoDir = if ($env:QUANT_LOCAL_REPO_DIR) {{ $env:QUANT_LOCAL_REPO_DIR }} else {{ {default_repo_expr} }}",
+        "}",
         "if (-not $PrivateDir) {",
-        f"    $PrivateDir = {default_priv_expr}",
+        f"    $PrivateDir = if ($env:QUANT_PRIVATE_DIR) {{ $env:QUANT_PRIVATE_DIR }} else {{ {default_priv_expr} }}",
+        "}",
+        "if (-not $UvExe) {",
+        "    $UvExe = if ($env:QUANT_UV_EXE) { $env:QUANT_UV_EXE } else { 'uv' }",
         "}",
         "",
         f"$tasks = {tasks_literal}",
