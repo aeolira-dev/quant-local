@@ -1847,14 +1847,13 @@ header.hero code{{background:rgba(255,255,255,.12);color:#fef3c7;border:1px soli
 .sr-k{{font-size:11.3px;color:var(--ink3);line-height:1.35}}
 .sr-v{{font-size:13.2px;font-weight:700;color:var(--ink);margin-top:2px;line-height:1.35}}
 .sr-sub{{font-size:11.2px;color:var(--ink3);margin-top:1px;line-height:1.35}}
-.jump-bar{{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 0 16px}}
-.jump-links{{display:flex;gap:7px;flex-wrap:wrap;flex:1 1 auto}}
-.jump-links a{{border:1px solid var(--line);background:#fff;color:var(--ink2);border-radius:7px;padding:5px 11px;font-size:12.3px;text-decoration:none;font-weight:600}}
-.jump-links a.primary-jump{{background:#0f172a;color:#fff;border-color:#0f172a}}
-.jump-links a:hover{{border-color:#94a3b8;color:var(--ink)}}
-.jump-links a.primary-jump:hover{{background:#1e293b;color:#fff}}
-.btn-toggle-audit{{flex:0 0 auto;font:inherit;font-size:12.4px;font-weight:700;padding:6px 13px;border-radius:7px;border:1px solid #94a3b8;background:#f8fafc;color:var(--ink);cursor:pointer;white-space:nowrap}}
-.btn-toggle-audit:hover{{background:#e2e8f0}}
+.jump-bar{{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 14px}}
+.jump-links{{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1 1 auto;min-width:0}}
+.jump-links a,.btn-toggle-audit{{display:inline-flex;align-items:center;justify-content:center;height:31px;padding:0 11px;border-radius:7px;font-family:inherit;font-size:12.3px;font-weight:600;line-height:1;white-space:nowrap;text-decoration:none;border:1px solid var(--line);background:#fff;color:var(--ink2);transition:background .12s,border-color .12s,color .12s}}
+.jump-links a:hover{{border-color:#94a3b8;background:#f8fafc;color:var(--ink)}}
+.btn-toggle-audit{{flex:0 0 auto;cursor:pointer;background:#f8fafc;border-color:#cbd5e1;color:var(--ink);font-weight:700}}
+.btn-toggle-audit:hover{{background:#e2e8f0;border-color:#94a3b8}}
+.btn-toggle-audit[data-expanded="true"]{{background:#0f172a;border-color:#0f172a;color:#fff}}
 .audit-group-title{{font-size:13px;font-weight:800;color:var(--ink3);letter-spacing:.6px;margin:22px 0 10px;padding-left:4px;display:flex;align-items:center;gap:8px}}
 .audit-group-title::after{{content:"";flex:1;height:1px;background:var(--line)}}
 details.audit-drawer{{border:1px solid var(--line);border-radius:10px;margin:0 0 10px;background:var(--card);box-shadow:0 1px 3px rgba(15,23,42,.03)}}
@@ -2051,6 +2050,35 @@ _BT_REPORT_SCRIPT = """
       resetBtn.addEventListener('click', () => { input.value = ''; if (stateSel) stateSel.value = ''; apply(); });
     }
     apply();
+  }
+
+  const openAndScroll = (hashId) => {
+    if (!hashId) return;
+    const target = document.getElementById(hashId);
+    if (!target) return;
+    if (target.tagName === 'DETAILS') target.open = true;
+    let cur = target.parentElement;
+    while (cur) {
+      if (cur.tagName === 'DETAILS') cur.open = true;
+      cur = cur.parentElement;
+    }
+    syncToggleLabel();
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+  for (const a of document.querySelectorAll('a[href^="#"]')) {
+    a.addEventListener('click', (ev) => {
+      const href = a.getAttribute('href') || '';
+      const id = href.slice(1);
+      if (!id) return;
+      const target = document.getElementById(id);
+      if (!target) return;
+      ev.preventDefault();
+      openAndScroll(id);
+      if (history.replaceState) history.replaceState(null, '', '#' + id);
+    });
+  }
+  if (window.location.hash && window.location.hash.length > 1) {
+    openAndScroll(decodeURIComponent(window.location.hash.slice(1)));
   }
 })();
 """.strip()
@@ -3297,27 +3325,21 @@ def render_backtest_report_html(
         "</div>\n"
         f"{flaws_html}\n"
         "</header>\n"
-        f"{kpis_html}\n"
-        f"{diag_card_html}\n"
         '<div class="jump-bar">'
         '<nav class="jump-links" aria-label="章节导航">'
-        '<a class="primary-jump" href="#sec-diagnosis">一页诊断</a>'
-        '<a class="primary-jump" href="#sec-summary">1. 收益风控总表</a>'
-        '<a class="primary-jump" href="#sec-curves">2. 净值与波段归因</a>'
-        '<a href="#sec-waves">回撤/主升浪</a>'
-        '<a href="#sec-classic-windows">经典历史关口</a>'
-        '<a class="primary-jump" href="#sec-calendar">3. 逐年与盈利来源</a>'
-        '<a href="#sec-attribution">三态/行业/集中度</a>'
-        '<a class="primary-jump" href="#sec-benchmarks">4. 宽基基准对比</a>'
-        f'<a class="primary-jump" href="#sec-category-analysis">5. {_esc(sec5_title)}</a>'
-        '<a class="primary-jump" href="#sec-trades-boundary">6. 交易费用与边界</a>'
-        '<a href="#audit-params">参数快照</a>'
-        '<a href="#audit-warnings">告警与缺口</a>'
-        '<a href="#audit-trades">脱敏流水</a>'
+        '<a href="#sec-diagnosis">一页诊断</a>'
+        '<a href="#sec-summary">1. 收益风控总表</a>'
+        '<a href="#sec-curves">2. 净值与波段归因</a>'
+        '<a href="#sec-calendar">3. 逐年与盈利来源</a>'
+        '<a href="#sec-benchmarks">4. 宽基基准对比</a>'
+        f'<a href="#sec-category-analysis">5. {_esc(sec5_title)}</a>'
+        '<a href="#sec-trades-boundary">6. 交易费用与边界</a>'
         '<a href="#sec-appendix">脱敏附录</a>'
         '</nav>'
         '<button type="button" class="btn-toggle-audit" id="btn-toggle-all-audit" data-expanded="false">展开全部审计细节</button>'
         '</div>\n'
+        f"{kpis_html}\n"
+        f"{diag_card_html}\n"
         f'<section id="sec-summary" data-report-section="1"><h2><span class="num">1</span>全周期与分阶段收益风控总表</h2>{sec1_html}</section>\n'
         f'<section id="sec-curves" data-report-section="2"><h2><span class="num">2</span>归一化净值曲线、动态回撤与波段因果归因</h2>{"".join(sec2_parts)}</section>\n'
         f'<section id="sec-calendar" data-report-section="3"><h2><span class="num">3</span>逐年盈亏、月度热力图与盈利来源拆解</h2>{"".join(sec3_parts)}</section>\n'

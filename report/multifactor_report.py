@@ -2170,14 +2170,13 @@ header.hero code{background:rgba(255,255,255,.12);color:#fef3c7;border:1px solid
 .sr-k{font-size:11.3px;color:var(--ink3);line-height:1.35}
 .sr-v{font-size:13.2px;font-weight:700;color:var(--ink);margin-top:2px;line-height:1.35;overflow-wrap:anywhere}
 .sr-sub{font-size:11.2px;color:var(--ink3);margin-top:1px;line-height:1.35;overflow-wrap:anywhere}
-.jump-bar{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 0 16px}
-.jump-links{display:flex;gap:7px;flex-wrap:wrap;flex:1 1 auto}
-.jump-links a{border:1px solid var(--line);background:#fff;color:var(--ink2);border-radius:7px;padding:5px 11px;font-size:12.3px;text-decoration:none;font-weight:600}
-.jump-links a.primary-jump{background:#0f172a;color:#fff;border-color:#0f172a}
-.jump-links a.primary-jump:hover{background:#1e293b;color:#fff}
-.jump-links a:hover{border-color:#94a3b8;color:var(--ink)}
-.btn-toggle-audit{flex:0 0 auto;font:inherit;font-size:12.4px;font-weight:700;padding:6px 13px;border-radius:7px;border:1px solid #94a3b8;background:#f8fafc;color:var(--ink);cursor:pointer;white-space:nowrap}
-.btn-toggle-audit:hover{background:#e2e8f0;border-color:#64748b}
+.jump-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 14px}
+.jump-links{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1 1 auto;min-width:0}
+.jump-links a,.btn-toggle-audit{display:inline-flex;align-items:center;justify-content:center;height:31px;padding:0 11px;border-radius:7px;font-family:inherit;font-size:12.3px;font-weight:600;line-height:1;white-space:nowrap;text-decoration:none;border:1px solid var(--line);background:#fff;color:var(--ink2);transition:background .12s,border-color .12s,color .12s}
+.jump-links a:hover{border-color:#94a3b8;background:#f8fafc;color:var(--ink)}
+.btn-toggle-audit{flex:0 0 auto;cursor:pointer;background:#f8fafc;border-color:#cbd5e1;color:var(--ink);font-weight:700}
+.btn-toggle-audit:hover{background:#e2e8f0;border-color:#94a3b8}
+.btn-toggle-audit[data-expanded="true"]{background:#0f172a;border-color:#0f172a;color:#fff}
 .audit-group-title{font-size:13px;font-weight:800;color:var(--ink3);letter-spacing:.6px;margin:22px 0 10px;padding-left:4px;display:flex;align-items:center;gap:8px}
 .audit-group-title::after{content:"";flex:1;height:1px;background:var(--line)}
 details.audit-drawer{border:1px solid var(--line);border-radius:10px;margin:0 0 10px;background:var(--card);box-shadow:0 1px 3px rgba(15,23,42,.03)}
@@ -2601,9 +2600,9 @@ def render_multifactor_report_html(view: MultiFactorReportView, *, include_site_
     )
 
     jump_links = (
-        "".join(f'<a class="primary-jump" href="#{cid}">{num}. {_esc(ctitle)}</a>' for cid, num, ctitle, _ in primary_sections)
-        + '<a class="primary-jump" href="#sec-3-matrix">多方案区间对比矩阵</a>'
-        + "".join(f'<a href="#{cid}">{_esc(tag)}</a>' for cid, _, tag, _ in audit_drawers)
+        "".join(f'<a href="#{cid}">{num}. {_esc(ctitle)}</a>' for cid, num, ctitle, _ in primary_sections)
+        + '<a href="#sec-3-matrix">多方案区间对比矩阵</a>'
+        + '<a href="#sec-audit-group">审计过程与门禁证据</a>'
         + '<a href="#sec-appendix">脱敏参数附录</a>'
     )
 
@@ -2694,13 +2693,13 @@ def render_multifactor_report_html(view: MultiFactorReportView, *, include_site_
         "  </div>\n"
         f"{flaws_html}\n"
         "</header>\n"
-        f"{kpis_html}\n"
         '<div class="jump-bar">'
         f'<nav class="jump-links" aria-label="章节导航">{jump_links}</nav>'
         '<button type="button" class="btn-toggle-audit" id="btn-toggle-all-audit" data-expanded="false">展开全部审计细节</button>'
         '</div>\n'
+        f"{kpis_html}\n"
         f"{primary_html}\n"
-        '<div class="audit-group-title">研究过程与审计证据（默认折叠 · 零数据删减 · 点击单项或右上角按钮展开）</div>\n'
+        '<div class="audit-group-title" id="sec-audit-group">研究过程与审计证据（默认折叠 · 零数据删减 · 点击单项或右上角按钮展开）</div>\n'
         f"{drawers_html}\n"
         '<details class="archive" id="sec-appendix">'
         f'<summary>完整脱敏研究参数与摘要附录（档案号 {_esc(view.study_id)} · 点击展开）</summary>'

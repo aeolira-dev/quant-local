@@ -784,6 +784,18 @@ class TestMultiFactorEndToEndReportMCPCLI(unittest.TestCase):
                 '<tr><th class="num">年份</th><th class="num">策略收益</th><th class="num">基准收益</th><th class="num">超额收益</th>',
             ):
                 self.assertIn(ux_marker, html_text, msg=f"多因子报告缺失新交互/架构标记: {ux_marker}")
+            # 导航条紧跟 Hero 位于 KPI 卡片之上，且按钮统一样式、精简为单行主锚点
+            pos_hero_end = html_text.index("</header>")
+            pos_jump = html_text.index('<div class="jump-bar">')
+            pos_kpi = html_text.index('id="sec-profit-overview"')
+            self.assertLess(pos_hero_end, pos_jump)
+            self.assertLess(pos_jump, pos_kpi)
+            jump_slice = html_text[pos_jump:pos_kpi]
+            self.assertNotIn("primary-jump", jump_slice)
+            self.assertIn('href="#sec-audit-group"', jump_slice)
+            self.assertNotIn('href="#sec-1-universe"', jump_slice)
+            self.assertIn(".jump-links a,.btn-toggle-audit{display:inline-flex;", html_text)
+
             # 决策主屏（sec-5 核心收益与横评 -> sec-1 合成配方与定性）必须早于折叠审计抽屉出现，且审计抽屉默认折叠
             pos_sec5 = html_text.index('<section id="sec-5">')
             pos_sec1 = html_text.index('<section id="sec-1">')

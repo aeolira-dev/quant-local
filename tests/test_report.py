@@ -1922,6 +1922,19 @@ class BacktestCausalDiagnosisAndAttributionTests(unittest.TestCase):
         self.assertIn("未覆盖内置 A 股经典历史关口", html_out)
         self.assertIn("3.5 个股盈利集中度体检", html_out)
         self.assertIn("600519.SH", html_out)
+        pos_hero_end = html_out.index("</header>")
+        pos_jump = html_out.index('<div class="jump-bar">')
+        pos_kpi = html_out.index('id="sec-overview"')
+        pos_diag = html_out.index('id="sec-diagnosis"')
+        self.assertLess(pos_hero_end, pos_jump)
+        self.assertLess(pos_jump, pos_kpi)
+        self.assertLess(pos_kpi, pos_diag)
+        jump_slice = html_out[pos_jump:pos_kpi]
+        self.assertNotIn("primary-jump", jump_slice)
+        for sub_href in ('href="#sec-waves"', 'href="#sec-classic-windows"', 'href="#sec-attribution"', 'href="#audit-params"'):
+            self.assertNotIn(sub_href, jump_slice)
+        self.assertIn(".jump-links a,.btn-toggle-audit{display:inline-flex;", html_out)
+        self.assertIn("const openAndScroll =", html_out)
 
 
 if __name__ == "__main__":

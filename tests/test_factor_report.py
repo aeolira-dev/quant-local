@@ -1993,6 +1993,18 @@ class TestFactorAttributionMigrationAndHeatmap(unittest.TestCase):
             self.assertIn("展开全部审计细节", html)
             self.assertIn("仅看收益与结论", html)
 
+            # 导航条紧跟 Hero 位于 KPI 卡片与决策主屏之上，且按钮统一样式、精简为单行主锚点
+            pos_hero_end = html.index("</header>")
+            pos_jump = html.index('<div class="jump-bar">')
+            pos_kpi = html.index('id="sec-profit-overview"')
+            self.assertLess(pos_hero_end, pos_jump)
+            self.assertLess(pos_jump, pos_kpi)
+            jump_slice = html[pos_jump:pos_kpi]
+            self.assertNotIn("primary-jump", jump_slice)
+            self.assertIn('href="#sec-audit-group"', jump_slice)
+            self.assertNotIn('href="#sec-1"', jump_slice)
+            self.assertIn(".jump-links a,.btn-toggle-audit{display:inline-flex;", html)
+
             # 决策主屏（第 1 节实战收益 + 第 2 节定性结论）必须早于折叠审计抽屉出现，且审计抽屉默认折叠（无 open 属性）
             pos_sec6 = html.index('<section id="sec-6">')
             pos_verdict = html.index('<section id="sec-verdict-summary">')
