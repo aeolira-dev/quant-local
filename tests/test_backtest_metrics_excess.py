@@ -1040,6 +1040,151 @@ class TestRiskSubMetricsMathAndEdges(unittest.TestCase):
             self.assertIsNone(listed["bt_legacy_unrecovered"]["max_drawdown_recovery_days"])
             self.assertEqual(listed["bt_legacy_unrecovered"]["max_underwater_days"], 4)
 
+    def test_list_backtest_results_summary_cache_hit_disk_reload_and_invalidation(self) -> None:
+        """验证 list_backtest_results 按 (name, size, mtime_ns) 校验的内存+落盘轻量缓存命中与新增/修改/删除/损坏失效。"""
+        import os
+        from unittest.mock import patch
+
+        from backtest import clear_backtest_summary_cache
+        from backtest.metrics import (
+            BacktestNavPoint,
+            BacktestResult,
+            _summary_index_path,
+            backtests_dir,
+            compute_backtest_metrics,
+            list_backtest_results,
+            save_backtest_result,
+        )
+        from core.config import load_settings
+        from entry.workspace import init_workspace
+
+        def _make_doc(bid: str, ann_ret: float, gen_at: str) -> dict:
+            return {
+                "backtest_id": bid,
+                "mode": "panel_vectorized",
+                "backend": "python",
+                "strategy_id": f"strat_{bid}",
+                "strategy_version": "1.0.0",
+                "strategy_name": f"策略 {bid}",
+                "start_date": "2025-01-02",
+                "end_date": "2025-01-10",
+                "initial_cash_cents": 100_000_000,
+                "fees": {"slippage_bps": 10.0},
+                "metrics": {
+                    "trading_days": 5,
+                    "total_return_pct": ann_ret / 10.0,
+                    "annualized_return_pct": ann_ret,
+                    "max_drawdown_pct": 4.2,
+                    "max_drawdown_start": "2025-01-03",
+                    "max_drawdown_end": "2025-01-06",
+                    "max_drawdown_recovery_days": 2,
+                    "max_underwater_days": 2,
+                    "sharpe_ratio": 1.35,
+                },
+                "benchmarks": [{"board_code": "H00852.CSI", "name": "中证1000全收益", "excess_annualized_return_pct": 5.0}],
+                "generated_at": gen_at,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_bt_cache"
+            init_workspace(root)
+            settings = load_settings(root)
+            bt_root = backtests_dir(settings)
+            bt_root.mkdir(parents=True, exist_ok=True)
+            clear_backtest_summary_cache()
+
+            p1 = bt_root / "bt_cache_01.json"
+            p2 = bt_root / "bt_cache_02.json"
+            p1.write_text(json.dumps(_make_doc("bt_cache_01", 12.5, "2026-01-01T16:00:00+08:00")), encoding="utf-8")
+            p2.write_text(json.dumps(_make_doc("bt_cache_02", 18.0, "2026-01-02T16:00:00+08:00")), encoding="utf-8")
+
+            # 1) 首次扫描解析两份回测并落盘轻量索引至 _cache/summary_index.json（不污染 data/backtests/*.json）
+            first = list_backtest_results(settings)
+            self.assertEqual([x["backtest_id"] for x in first], ["bt_cache_02", "bt_cache_01"])
+            self.assertEqual(sorted(p.name for p in bt_root.glob("*.json")), ["bt_cache_01.json", "bt_cache_02.json"])
+            idx_path = _summary_index_path(bt_root)
+            self.assertTrue(idx_path.is_file())
+
+            # 2) 二次读取命中内存缓存：零回测 JSON 解析且防御外部原地修改污染缓存
+            first[0]["annualized_return_pct"] = -999.0
+            first[0]["benchmarks"].append({"board_code": "EVIL"})
+            real_loads = json.loads
+            with patch("backtest.metrics.json.loads", side_effect=real_loads) as spy_loads:
+                second = list_backtest_results(settings)
+                self.assertEqual(spy_loads.call_count, 0)
+            self.assertEqual(second[0]["annualized_return_pct"], 18.0)
+            self.assertEqual(len(second[0]["benchmarks"]), 1)
+
+            # 3) 清空进程内存缓存模拟新进程启动：直接命中落盘索引，零 bt_*.json 文件读取
+            clear_backtest_summary_cache()
+            read_targets: list[str] = []
+            orig_read_text = Path.read_text
+
+            def _tracking_read(self_p: Path, *args, **kwargs):
+                read_targets.append(self_p.name)
+                return orig_read_text(self_p, *args, **kwargs)
+
+            with patch.object(Path, "read_text", _tracking_read):
+                from_disk = list_backtest_results(settings)
+            self.assertEqual([x["backtest_id"] for x in from_disk], ["bt_cache_02", "bt_cache_01"])
+            self.assertEqual(read_targets, ["summary_index.json"])
+
+            # 4) 原地修改单份回测文件（内容与 mtime_ns 变化）：仅增量重读该文件，严禁返回过期值
+            p1.write_text(json.dumps(_make_doc("bt_cache_01", 33.3, "2026-01-03T16:00:00+08:00")), encoding="utf-8")
+            st1 = p1.stat()
+            os.utime(p1, ns=(st1.st_atime_ns, st1.st_mtime_ns + 5_000_000))
+            read_targets.clear()
+            with patch.object(Path, "read_text", _tracking_read):
+                after_mod = {x["backtest_id"]: x for x in list_backtest_results(settings)}
+            self.assertEqual(after_mod["bt_cache_01"]["annualized_return_pct"], 33.3)
+            self.assertEqual(after_mod["bt_cache_02"]["annualized_return_pct"], 18.0)
+            self.assertEqual(read_targets, ["bt_cache_01.json"])
+
+            # 5) 通过 save_backtest_result 新增回测：立即可见且不重读旧文件
+            nav_pts = [
+                BacktestNavPoint("2025-01-02", 100_000_000, 100_000_000, 0, 0.0, 0.0, 0.0, 0),
+                BacktestNavPoint("2025-01-03", 105_000_000, 105_000_000, 0, 5.0, 5.0, 0.0, 0),
+            ]
+            bt_obj = BacktestResult(
+                backtest_id="bt_cache_03",
+                mode="panel_vectorized",
+                backend="python",
+                strategy_id="strat_bt_cache_03",
+                strategy_version="1.0.0",
+                strategy_name="新增缓存策略",
+                execution_price_mode="open",
+                start_date="2025-01-02",
+                end_date="2025-01-03",
+                generated_at=datetime(2026, 1, 5, 16, 0, tzinfo=SHANGHAI),
+                universe_count=10,
+                has_delisted_stocks=False,
+                delisted_symbol_count=0,
+                initial_cash_cents=100_000_000,
+                fees={"slippage_bps": 10.0},
+                params={},
+                metrics=compute_backtest_metrics(100_000_000, nav_pts, []),
+                nav_series=nav_pts,
+                trades=[],
+                benchmarks=[],
+            )
+            save_backtest_result(settings, bt_obj)
+            read_targets.clear()
+            with patch.object(Path, "read_text", _tracking_read):
+                after_add = [x["backtest_id"] for x in list_backtest_results(settings)]
+            self.assertEqual(after_add, ["bt_cache_03", "bt_cache_02", "bt_cache_01"])
+            self.assertEqual(read_targets, [])
+
+            # 6) 删除文件立即生效；损坏文件被跳过且不返回陈旧缓存
+            p2.unlink()
+            p1.write_text("{broken json", encoding="utf-8")
+            st1_bad = p1.stat()
+            os.utime(p1, ns=(st1_bad.st_atime_ns, st1_bad.st_mtime_ns + 5_000_000))
+            after_del_corrupt = [x["backtest_id"] for x in list_backtest_results(settings)]
+            self.assertEqual(after_del_corrupt, ["bt_cache_03"])
+
+            clear_backtest_summary_cache()
+            self.assertEqual([x["backtest_id"] for x in list_backtest_results(settings)], ["bt_cache_03"])
+
 
 if __name__ == "__main__":
     unittest.main()

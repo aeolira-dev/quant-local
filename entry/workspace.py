@@ -120,6 +120,7 @@ from report import (
     register_backtest_aux_provider,
     register_backtest_hub_provider,
     register_benchmark_bars_provider,
+    register_strategy_meta_provider,
     render_chat_summary,
     scan_backtest_report_files,
     scan_factor_report_files,
@@ -297,7 +298,12 @@ def _collect_strategy_meta_map(
     return out
 
 
-def _collect_backtest_hub_inputs(settings: Settings) -> dict[str, Any]:
+def _collect_backtest_hub_inputs(
+    settings: Settings,
+    *,
+    strategy_registry: StrategyRegistry | None = None,
+    include_factor_index_stats: bool = True,
+) -> dict[str, Any]:
     """只读收集主入口一「历史回测中心」所需的跨模块聚合数据，严守 report/ 单向依赖红线。"""
     try:
         backtests = list_backtest_results(settings)
@@ -307,20 +313,21 @@ def _collect_backtest_hub_inputs(settings: Settings) -> dict[str, Any]:
         mf_studies = list_multifactor_studies(settings, limit=None)
     except Exception:  # noqa: BLE001
         mf_studies = []
-    strategy_meta = _collect_strategy_meta_map(settings)
+    strategy_meta = _collect_strategy_meta_map(settings, strategy_registry=strategy_registry)
 
     factor_index_stats: dict[str, Any] = {}
-    try:
-        reg_factors, studies = collect_factor_index_inputs(settings)
-        tested_ids = {str(st.get("factor_id") or "") for st in studies if st.get("factor_id")}
-        rep_map = scan_factor_report_files(research_reports_dir(settings))
-        factor_index_stats = {
-            "total_factors": len(reg_factors),
-            "tested_count": len(tested_ids),
-            "with_report_count": len(rep_map),
-        }
-    except Exception:  # noqa: BLE001
-        pass
+    if include_factor_index_stats:
+        try:
+            reg_factors, studies = collect_factor_index_inputs(settings)
+            tested_ids = {str(st.get("factor_id") or "") for st in studies if st.get("factor_id")}
+            rep_map = scan_factor_report_files(research_reports_dir(settings))
+            factor_index_stats = {
+                "total_factors": len(reg_factors),
+                "tested_count": len(tested_ids),
+                "with_report_count": len(rep_map),
+            }
+        except Exception:  # noqa: BLE001
+            pass
 
     return {
         "backtests": backtests,
@@ -580,27 +587,103 @@ def _load_local_backtest_aux_for_report(settings: Settings) -> dict[str, Any]:
 
 
 register_backtest_hub_provider(_collect_backtest_hub_inputs)
+register_strategy_meta_provider(_collect_strategy_meta_map)
 register_benchmark_bars_provider(_load_local_benchmark_bars_for_report)
 register_backtest_aux_provider(_load_local_backtest_aux_for_report)
 
 
-def _refresh_paper_portal(settings: Settings, *, now: datetime | None = None) -> ExportedDashboard:
-    """增量刷新模拟盘中心（全策略单策略累计报告 + 总览看板）、确保回测中心就绪并刷新根入口。"""
-    dash = export_dashboard(settings, now=now, sync_account_reports=True)
+def _refresh_paper_portal(
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+    account_keys: Sequence[tuple[str, str]] | None = None,
+    strategy_registry: StrategyRegistry | None = None,
+) -> ExportedDashboard:
+    """增量刷新模拟盘中心（变更策略的单策略累计报告 + 总览看板）、确保回测中心就绪并刷新根入口。"""
     hub_file = default_backtests_dir(settings) / DEFAULT_BACKTEST_HUB_FILENAME
-    if not hub_file.is_file():
-        export_backtest_hub(settings, now=now)
-    export_root_portal(settings, now=now)
+    need_hub = not hub_file.is_file()
+    hub_inputs = _collect_backtest_hub_inputs(
+        settings,
+        strategy_registry=strategy_registry,
+        include_factor_index_stats=need_hub,
+    )
+    backtests = hub_inputs["backtests"]
+    mf_studies = hub_inputs["multifactor_studies"]
+    strategy_meta = hub_inputs["strategy_meta"]
+    factor_index_stats = hub_inputs["factor_index_stats"] if need_hub else None
+
+    dash = export_dashboard(
+        settings,
+        now=now,
+        sync_account_reports=True,
+        account_keys=account_keys,
+        strategy_meta=strategy_meta,
+        backtests=backtests,
+        multifactor_studies=mf_studies,
+    )
+    if need_hub:
+        export_backtest_hub(
+            settings,
+            backtests=backtests,
+            multifactor_studies=mf_studies,
+            strategy_meta=strategy_meta,
+            factor_index_stats=factor_index_stats,
+            now=now,
+        )
+    export_root_portal(
+        settings,
+        backtests=backtests,
+        multifactor_studies=mf_studies,
+        strategy_meta=strategy_meta,
+        factor_index_stats=factor_index_stats,
+        dashboard_data=dash.dashboard_data,
+        now=now,
+    )
     return dash
 
 
-def _refresh_backtest_portal(settings: Settings, *, now: datetime | None = None) -> ExportedBacktestHub:
+def _refresh_backtest_portal(
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+    strategy_registry: StrategyRegistry | None = None,
+) -> ExportedBacktestHub:
     """增量刷新主入口一「历史回测中心」与根入口（若模拟盘看板已存在则顺带同步其历史回测链接，绝不污染空白 reports/）。"""
-    hub = export_backtest_hub(settings, now=now)
+    hub_inputs = _collect_backtest_hub_inputs(settings, strategy_registry=strategy_registry)
+    backtests = hub_inputs["backtests"]
+    mf_studies = hub_inputs["multifactor_studies"]
+    strategy_meta = hub_inputs["strategy_meta"]
+    factor_index_stats = hub_inputs["factor_index_stats"]
+
+    hub = export_backtest_hub(
+        settings,
+        backtests=backtests,
+        multifactor_studies=mf_studies,
+        strategy_meta=strategy_meta,
+        factor_index_stats=factor_index_stats,
+        now=now,
+    )
     dash_file = settings.path("reports") / DEFAULT_DASHBOARD_FILENAME
+    dash_data: Mapping[str, Any] | None = None
     if dash_file.is_file():
-        export_dashboard(settings, now=now, sync_account_reports=True)
-    export_root_portal(settings, now=now)
+        dash = export_dashboard(
+            settings,
+            now=now,
+            sync_account_reports=True,
+            strategy_meta=strategy_meta,
+            backtests=backtests,
+            multifactor_studies=mf_studies,
+        )
+        dash_data = dash.dashboard_data
+    export_root_portal(
+        settings,
+        backtests=backtests,
+        multifactor_studies=mf_studies,
+        strategy_meta=strategy_meta,
+        factor_index_stats=factor_index_stats,
+        dashboard_data=dash_data,
+        now=now,
+    )
     return hub
 
 
@@ -940,6 +1023,7 @@ def execute_account_mark(
     as_of_date: str | date | None = None,
     *,
     strategy_version: str | None = None,
+    refresh_portal: bool = True,
     strategy_registry: StrategyRegistry | None = None,
     fetcher: Callable[..., DataResult] | None = None,
     now: datetime | None = None,
@@ -974,7 +1058,13 @@ def execute_account_mark(
         now=now_dt,
     )
     updated_state = load_account(settings, strategy_id, version)
-    _refresh_paper_portal(settings, now=now_dt)
+    if refresh_portal:
+        _refresh_paper_portal(
+            settings,
+            now=now_dt,
+            account_keys=[(strategy_id, version)],
+            strategy_registry=strategy_registry,
+        )
     return {
         "account_id": snap.account_id,
         "strategy_id": strategy_id,
@@ -1288,6 +1378,7 @@ def execute_apply_confirm_sim(
     settings: Settings,
     run_id: str,
     *,
+    refresh_portal: bool = True,
     strategy_registry: StrategyRegistry | None = None,
     fetcher: Callable[..., DataResult] | None = None,
     now: datetime | None = None,
@@ -1300,8 +1391,14 @@ def execute_apply_confirm_sim(
         fetcher=fetcher,
         now=now,
     )
-    if not payload.get("skipped"):
-        _refresh_paper_portal(settings, now=now)
+    if refresh_portal and not payload.get("skipped"):
+        arch = load_run(settings, run_id)
+        _refresh_paper_portal(
+            settings,
+            now=now,
+            account_keys=[(arch.strategy_id, arch.strategy_version)],
+            strategy_registry=strategy_registry,
+        )
     return payload
 
 
@@ -1453,6 +1550,7 @@ def execute_draft(
     check_calendar: bool = True,
     mark_account: bool = True,
     export_html: bool = False,
+    refresh_portal: bool = True,
     strategy_registry: StrategyRegistry | None = None,
     factor_registry: FactorRegistry | None = None,
     fetcher: Callable[..., DataResult] | None = None,
@@ -1540,6 +1638,7 @@ def execute_draft(
                     spec.id,
                     as_of_iso,
                     strategy_version=spec.version,
+                    refresh_portal=False,
                     strategy_registry=reg,
                     fetcher=fetcher,
                     now=now_dt,
@@ -1586,8 +1685,15 @@ def execute_draft(
     if export_html:
         exported = export_report(settings, archived.run_id, now=now_dt)
         out["report"] = _format_report_info(exported)
-    if export_html or (account_mark_info is not None and not account_mark_info.get("skipped")):
-        _refresh_paper_portal(settings, now=now_dt)
+    if refresh_portal and (
+        export_html or (account_mark_info is not None and not account_mark_info.get("skipped"))
+    ):
+        _refresh_paper_portal(
+            settings,
+            now=now_dt,
+            account_keys=[(archived.strategy_id, archived.strategy_version)],
+            strategy_registry=reg,
+        )
     return out
 
 
@@ -1603,6 +1709,7 @@ def execute_confirm(
     check_calendar: bool = True,
     auto_sim: bool = False,
     export_html: bool = False,
+    refresh_portal: bool = True,
     strategy_registry: StrategyRegistry | None = None,
     fetcher: Callable[..., DataResult] | None = None,
     now: datetime | None = None,
@@ -1758,8 +1865,13 @@ def execute_confirm(
             now=now_dt,
         )
         out["report"] = _format_report_info(exported)
-    if export_html or auto_sim:
-        _refresh_paper_portal(settings, now=now_dt)
+    if refresh_portal and (export_html or auto_sim):
+        _refresh_paper_portal(
+            settings,
+            now=now_dt,
+            account_keys=[(archived.strategy_id, archived.strategy_version)],
+            strategy_registry=reg,
+        )
     return out
 
 
@@ -1789,7 +1901,12 @@ def execute_review(
         fetcher=fetcher,
         now=now_dt,
     )
-    _refresh_paper_portal(settings, now=now_dt)
+    try:
+        reviewed_arch = load_run(settings, run_id)
+        acc_keys: Sequence[tuple[str, str]] | None = [(reviewed_arch.strategy_id, reviewed_arch.strategy_version)]
+    except Exception:  # noqa: BLE001
+        acc_keys = None
+    _refresh_paper_portal(settings, now=now_dt, account_keys=acc_keys)
     return report.to_dict()
 
 
@@ -1815,7 +1932,11 @@ def execute_export_report(
         include_account_amounts=include_account_amounts,
         now=now,
     )
-    _refresh_paper_portal(settings, now=now)
+    _refresh_paper_portal(
+        settings,
+        now=now,
+        account_keys=[(exported.bundle.run.strategy_id, exported.bundle.run.strategy_version)],
+    )
     return exported
 
 
@@ -1827,17 +1948,49 @@ def execute_export_dashboard(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """生成或刷新本机私人多策略单文件 HTML 总览看板（默认路径同步刷新单策略累计模拟报告与全站根入口）。"""
-    exported: ExportedDashboard = export_dashboard(
+    if output_path is None:
+        hub_file = default_backtests_dir(settings) / DEFAULT_BACKTEST_HUB_FILENAME
+        need_hub = not hub_file.is_file()
+        hub_inputs = _collect_backtest_hub_inputs(settings, include_factor_index_stats=need_hub)
+        backtests = hub_inputs["backtests"]
+        mf_studies = hub_inputs["multifactor_studies"]
+        strategy_meta = hub_inputs["strategy_meta"]
+        factor_index_stats = hub_inputs["factor_index_stats"] if need_hub else None
+        exported: ExportedDashboard = export_dashboard(
+            settings,
+            output_path=None,
+            title=title,
+            now=now,
+            strategy_meta=strategy_meta,
+            backtests=backtests,
+            multifactor_studies=mf_studies,
+        )
+        if need_hub:
+            export_backtest_hub(
+                settings,
+                backtests=backtests,
+                multifactor_studies=mf_studies,
+                strategy_meta=strategy_meta,
+                factor_index_stats=factor_index_stats,
+                now=now,
+            )
+        export_root_portal(
+            settings,
+            backtests=backtests,
+            multifactor_studies=mf_studies,
+            strategy_meta=strategy_meta,
+            factor_index_stats=factor_index_stats,
+            dashboard_data=exported.dashboard_data,
+            now=now,
+        )
+        return exported.to_dict()
+
+    exported = export_dashboard(
         settings,
         output_path=output_path,
         title=title,
         now=now,
     )
-    if output_path is None:
-        hub_file = default_backtests_dir(settings) / DEFAULT_BACKTEST_HUB_FILENAME
-        if not hub_file.is_file():
-            export_backtest_hub(settings, now=now)
-        export_root_portal(settings, now=now)
     return exported.to_dict()
 
 
@@ -2670,9 +2823,20 @@ def execute_refresh_portal(
 ) -> dict[str, Any]:
     """零重算一键重建全站双主入口报告体系（补导 bt_*.json、刷新研究子索引、全部单策略累计模拟报告、两大主入口与根门户）。"""
     now_dt = _ensure_shanghai_now(now)
+    hub_inputs = _collect_backtest_hub_inputs(settings)
+    backtests = hub_inputs["backtests"]
+    mf_studies = hub_inputs["multifactor_studies"]
+    strategy_meta = hub_inputs["strategy_meta"]
+    factor_index_stats = hub_inputs["factor_index_stats"]
 
-    # 1) 先刷新一次现役单策略累计模拟报告，使后续补导的策略回测报告即可自动探测到模拟盘链接
-    account_reports = export_all_account_reports(settings, now=now_dt)
+    # 1) 先刷新一次现役单策略累计模拟报告（全量），使后续补导的策略回测报告即可自动探测到模拟盘链接
+    account_reports = export_all_account_reports(
+        settings,
+        now=now_dt,
+        strategy_meta_map=strategy_meta,
+        backtests=backtests,
+        multifactor_studies=mf_studies,
+    )
 
     # 2) 按需零重算补导/重导历史 bt_*.json 离线报告
     backfilled_bt_ids: list[str] = []
@@ -2684,7 +2848,13 @@ def execute_refresh_portal(
         )
         if backfilled_bt_ids and account_reports:
             # 补导完成后回刷一次单策略累计模拟报告，确保双向直达最新历史回测
-            account_reports = export_all_account_reports(settings, now=now_dt)
+            account_reports = export_all_account_reports(
+                settings,
+                now=now_dt,
+                strategy_meta_map=strategy_meta,
+                backtests=backtests,
+                multifactor_studies=mf_studies,
+            )
 
     # 3) 按需刷新多因子分类下挂的单因子体检与多因子研究子索引（保留既有路径并补齐共享顶栏）
     factor_idx: ExportedFactorIndex | None = None
@@ -2693,10 +2863,32 @@ def execute_refresh_portal(
         factor_idx = export_factor_index(settings, now=now_dt)
         multifactor_idx = export_multifactor_index(settings, now=now_dt)
 
-    # 4) 刷新主入口二（模拟盘中心）、主入口一（历史回测中心）与根入口 <private>/index.html
-    dashboard: ExportedDashboard = export_dashboard(settings, now=now_dt, sync_account_reports=False)
-    backtest_hub: ExportedBacktestHub = export_backtest_hub(settings, now=now_dt)
-    root_portal: ExportedRootPortal = export_root_portal(settings, now=now_dt)
+    # 4) 刷新主入口二（模拟盘中心）、主入口一（历史回测中心）与根入口 <private>/index.html（复用同轮聚合数据）
+    dashboard: ExportedDashboard = export_dashboard(
+        settings,
+        now=now_dt,
+        sync_account_reports=False,
+        strategy_meta=strategy_meta,
+        backtests=backtests,
+        multifactor_studies=mf_studies,
+    )
+    backtest_hub: ExportedBacktestHub = export_backtest_hub(
+        settings,
+        backtests=backtests,
+        multifactor_studies=mf_studies,
+        strategy_meta=strategy_meta,
+        factor_index_stats=factor_index_stats,
+        now=now_dt,
+    )
+    root_portal: ExportedRootPortal = export_root_portal(
+        settings,
+        backtests=backtests,
+        multifactor_studies=mf_studies,
+        strategy_meta=strategy_meta,
+        factor_index_stats=factor_index_stats,
+        dashboard_data=dashboard.dashboard_data,
+        now=now_dt,
+    )
 
     lines = [
         f"【全站双主入口统一门户已刷新】根入口 {root_portal.html_filename}",

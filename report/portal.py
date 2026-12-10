@@ -27,6 +27,7 @@ from report.backtest_report import (
     default_backtests_dir,
     export_backtest_hub,
     get_backtest_hub_provider,
+    get_strategy_meta_from_provider,
 )
 from report.dashboard import (
     DEFAULT_DASHBOARD_FILENAME,
@@ -125,6 +126,7 @@ def build_root_portal_data(
     multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
     strategy_meta: Mapping[str, Mapping[str, Any]] | None = None,
     factor_index_stats: Mapping[str, Any] | None = None,
+    dashboard_data: Mapping[str, Any] | None = None,
     portal_dir: Path | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -138,7 +140,7 @@ def build_root_portal_data(
     eff_meta = strategy_meta
     eff_sf = factor_index_stats
     prov_fn = get_backtest_hub_provider()
-    if (eff_bt is None or eff_mf is None or eff_meta is None) and prov_fn is not None:
+    if (eff_bt is None or eff_mf is None) and prov_fn is not None:
         try:
             prov = prov_fn(settings)
         except Exception:  # noqa: BLE001
@@ -152,6 +154,8 @@ def build_root_portal_data(
                 eff_meta = prov.get("strategy_meta") or {}
             if eff_sf is None:
                 eff_sf = prov.get("factor_index_stats")
+    if eff_meta is None:
+        eff_meta = get_strategy_meta_from_provider(settings)
 
     hub_dir = default_backtests_dir(settings)
     bt_rep_dir = default_backtest_reports_dir(settings)
@@ -207,7 +211,17 @@ def build_root_portal_data(
         for tab in hub_view.category_tabs
     ]
 
-    dash_data = build_dashboard_data(settings, now=now_dt)
+    dash_data = (
+        dashboard_data
+        if dashboard_data is not None
+        else build_dashboard_data(
+            settings,
+            now=now_dt,
+            strategy_meta=eff_meta,
+            backtests=eff_bt,
+            multifactor_studies=eff_mf,
+        )
+    )
     dash_sum = dash_data["summary"]
     acc_dir = default_account_reports_dir(settings)
     paper_highlights: list[dict[str, Any]] = []
@@ -454,6 +468,7 @@ def export_root_portal(
     multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
     strategy_meta: Mapping[str, Mapping[str, Any]] | None = None,
     factor_index_stats: Mapping[str, Any] | None = None,
+    dashboard_data: Mapping[str, Any] | None = None,
     now: datetime | None = None,
 ) -> ExportedRootPortal:
     """渲染、执行零泄漏自检并原子落盘根目录总入口 `<private>/index.html`。"""
@@ -477,6 +492,7 @@ def export_root_portal(
         multifactor_studies=multifactor_studies,
         strategy_meta=strategy_meta,
         factor_index_stats=factor_index_stats,
+        dashboard_data=dashboard_data,
         portal_dir=dest.parent,
         now=now_dt,
     )
@@ -504,20 +520,74 @@ def refresh_portal_pages(
     refresh_backtest_hub: bool = True,
     refresh_paper: bool = True,
     refresh_root: bool = True,
+    account_keys: Sequence[tuple[str, str]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """按需只读刷新历史回测中心、模拟盘单策略报告+总览与根目录总入口（严守 report/ 单向依赖）。"""
+    """按需只读刷新历史回测中心、模拟盘单策略报告+总览与根目录总入口（单轮复用 hub_inputs 与 dashboard_data，严守 report/ 单向依赖）。"""
     now_dt = _ensure_tz(now)
     out: dict[str, Any] = {}
+
+    eff_bt: Sequence[Mapping[str, Any]] | None = None
+    eff_mf: Sequence[Mapping[str, Any]] | None = None
+    eff_meta: Mapping[str, Mapping[str, Any]] | None = None
+    eff_sf: Mapping[str, Any] | None = None
+    if refresh_backtest_hub or refresh_paper or refresh_root:
+        prov_fn = get_backtest_hub_provider()
+        if prov_fn is not None:
+            try:
+                prov = prov_fn(settings)
+            except Exception:  # noqa: BLE001
+                prov = {}
+            if isinstance(prov, Mapping):
+                eff_bt = prov.get("backtests") or ()
+                eff_mf = prov.get("multifactor_studies") or ()
+                if isinstance(prov.get("strategy_meta"), Mapping):
+                    eff_meta = prov.get("strategy_meta")
+                eff_sf = prov.get("factor_index_stats")
+        if eff_meta is None:
+            eff_meta = get_strategy_meta_from_provider(settings)
+
     if refresh_backtest_hub:
-        hub: ExportedBacktestHub = export_backtest_hub(settings, now=now_dt)
+        hub: ExportedBacktestHub = export_backtest_hub(
+            settings,
+            backtests=eff_bt,
+            multifactor_studies=eff_mf,
+            strategy_meta=eff_meta,
+            factor_index_stats=eff_sf,
+            now=now_dt,
+        )
         out["backtest_hub"] = hub.to_dict()
+
+    dash_data: Mapping[str, Any] | None = None
     if refresh_paper:
-        accs = export_all_account_reports(settings, now=now_dt)
-        dash: ExportedDashboard = export_dashboard(settings, now=now_dt, sync_account_reports=False)
+        accs = export_all_account_reports(
+            settings,
+            now=now_dt,
+            strategy_meta_map=eff_meta,
+            backtests=eff_bt,
+            multifactor_studies=eff_mf,
+            account_keys=account_keys,
+        )
+        dash: ExportedDashboard = export_dashboard(
+            settings,
+            now=now_dt,
+            sync_account_reports=False,
+            strategy_meta=eff_meta,
+            backtests=eff_bt,
+            multifactor_studies=eff_mf,
+        )
+        dash_data = dash.dashboard_data
         out["account_reports_count"] = len(accs)
         out["dashboard"] = dash.to_dict()
     if refresh_root:
-        root_exp: ExportedRootPortal = export_root_portal(settings, now=now_dt)
+        root_exp: ExportedRootPortal = export_root_portal(
+            settings,
+            backtests=eff_bt,
+            multifactor_studies=eff_mf,
+            strategy_meta=eff_meta,
+            factor_index_stats=eff_sf,
+            dashboard_data=dash_data,
+            now=now_dt,
+        )
         out["root_portal"] = root_exp.to_dict()
     return out

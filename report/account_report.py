@@ -13,7 +13,7 @@ from datetime import datetime
 import html
 from pathlib import Path
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from core.config import SOURCE_ROOT, Settings
 from core.market import SHANGHAI, now_shanghai
@@ -24,7 +24,7 @@ from ledger import (
     LedgerEvent,
     ObservationRecord,
     account_id_for,
-    get_observations,
+    get_all_latest_observations,
     list_accounts,
     list_runs,
     load_account,
@@ -182,6 +182,10 @@ def build_account_report_data(
     now: datetime | None = None,
     strategy_meta: Mapping[str, Any] | None = None,
     latest_backtest: Mapping[str, Any] | None = None,
+    latest_backtest_resolved: bool = False,
+    backtests: Sequence[Mapping[str, Any]] | None = None,
+    multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
+    run_report_map: Mapping[str, str] | None = None,
     report_dir: Path | None = None,
 ) -> dict[str, Any]:
     """只读聚合单个策略版本自上线以来的完整前向模拟档案、持仓、成交、观察复盘与历史操作单。"""
@@ -196,13 +200,21 @@ def build_account_report_data(
 
     reports_dir = settings.path("reports").expanduser().resolve()
     eff_acc_dir = (report_dir or default_account_reports_dir(settings)).expanduser().resolve()
-    run_report_map = _scan_run_report_filenames(reports_dir)
+    eff_run_report_map = (
+        run_report_map
+        if run_report_map is not None
+        else _scan_run_report_filenames(reports_dir)
+    )
 
     all_runs = [
         r
         for r in list_runs(settings, strategy_id=strategy_id)
         if str(r.get("strategy_version") or "") == str(strategy_version)
     ]
+    obs_by_run = get_all_latest_observations(
+        settings,
+        run_ids=[str(r["run_id"]) for r in all_runs],
+    )
 
     prov_meta = strategy_meta
     if prov_meta is None:
@@ -219,7 +231,7 @@ def build_account_report_data(
     for row in all_runs:
         rid = str(row["run_id"])
         stage = str(row["stage"])
-        obs_recs = get_observations(settings, rid, latest_only=True)
+        obs_recs = obs_by_run.get(rid, ())
         if obs_recs:
             obs_all.extend(obs_recs)
             obs_run_ids.add(rid)
@@ -235,7 +247,7 @@ def build_account_report_data(
                 if cand.name and cand.symbol not in stock_names:
                     stock_names[cand.symbol] = sanitize_text(cand.name, ctx)
         cands = plan_loaded.candidates if plan_loaded is not None else []
-        rep_fn = run_report_map.get(rid)
+        rep_fn = eff_run_report_map.get(rid)
         rep_href = rel_href(eff_acc_dir, reports_dir / rep_fn) if rep_fn else None
         run_rows.append(
             {
@@ -263,8 +275,13 @@ def build_account_report_data(
     cat_label = sanitize_text(cat_label, ctx)
 
     bt_info = latest_backtest
-    if bt_info is None:
-        bt_links = find_latest_backtest_links_by_strategy(settings, from_dir=eff_acc_dir)
+    if bt_info is None and not latest_backtest_resolved:
+        bt_links = find_latest_backtest_links_by_strategy(
+            settings,
+            from_dir=eff_acc_dir,
+            backtests=backtests,
+            multifactor_studies=multifactor_studies,
+        )
         bt_info = bt_links.get(strategy_id)
 
     total_comm_cents = sum(ev.commission_cents for ev in events)
@@ -322,7 +339,7 @@ def build_account_report_data(
         fees_cents = ev.commission_cents + ev.stamp_tax_cents + ev.slippage_cents
         raw_detail = ev.reject_reason if ev.event_type == "order_rejected" else ev.note
         detail = sanitize_account_event_text(ev.event_type, ev.reject_code, raw_detail, ctx) or ""
-        rep_fn = run_report_map.get(ev.run_id) if ev.run_id else None
+        rep_fn = eff_run_report_map.get(ev.run_id) if ev.run_id else None
         rep_href = rel_href(eff_acc_dir, reports_dir / rep_fn) if rep_fn else None
         trade_rows.append(
             {
@@ -823,6 +840,10 @@ def export_account_report(
     now: datetime | None = None,
     strategy_meta: Mapping[str, Any] | None = None,
     latest_backtest: Mapping[str, Any] | None = None,
+    latest_backtest_resolved: bool = False,
+    backtests: Sequence[Mapping[str, Any]] | None = None,
+    multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
+    run_report_map: Mapping[str, str] | None = None,
 ) -> ExportedAccountReport:
     """生成并原子落盘单策略累计模拟盘离线 HTML 报告（`<private>/reports/accounts/<account_id>.html`）。"""
     now_dt = _ensure_tz(now)
@@ -843,6 +864,10 @@ def export_account_report(
         now=now_dt,
         strategy_meta=strategy_meta,
         latest_backtest=latest_backtest,
+        latest_backtest_resolved=latest_backtest_resolved,
+        backtests=backtests,
+        multifactor_studies=multifactor_studies,
+        run_report_map=run_report_map,
         report_dir=dest.parent,
     )
     html_text = render_account_report_html(data, include_site_nav=is_default_dir)
@@ -871,17 +896,45 @@ def export_all_account_reports(
     *,
     now: datetime | None = None,
     strategy_meta_map: Mapping[str, Mapping[str, Any]] | None = None,
+    backtests: Sequence[Mapping[str, Any]] | None = None,
+    multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
+    account_keys: Sequence[tuple[str, str]] | None = None,
 ) -> list[ExportedAccountReport]:
-    """批量只读刷新当前工作区全部现役前向模拟账户的单策略累计模拟盘报告。"""
+    """批量或增量只读刷新前向模拟账户的单策略累计模拟盘报告（account_keys 非空时仅重绘命中账户及缺失 HTML）。"""
     now_dt = _ensure_tz(now)
-    eff_meta = strategy_meta_map if strategy_meta_map is not None else get_strategy_meta_from_provider(settings)
     acc_dir = default_account_reports_dir(settings)
-    bt_links = find_latest_backtest_links_by_strategy(settings, from_dir=acc_dir)
+    raw_accounts = list_accounts(settings)
+    if account_keys is None:
+        targets = raw_accounts
+    else:
+        key_set = {(str(s), str(v)) for s, v in account_keys}
+        targets = [
+            item
+            for item in raw_accounts
+            if (str(item["strategy_id"]), str(item["strategy_version"])) in key_set
+            or not (
+                acc_dir
+                / f"{account_id_for(str(item['strategy_id']), str(item['strategy_version']))}.html"
+            ).is_file()
+        ]
+    if not targets:
+        return []
+
+    eff_meta = strategy_meta_map if strategy_meta_map is not None else get_strategy_meta_from_provider(settings)
+    bt_links = find_latest_backtest_links_by_strategy(
+        settings,
+        from_dir=acc_dir,
+        backtests=backtests,
+        multifactor_studies=multifactor_studies,
+    )
+    run_report_map = _scan_run_report_filenames(settings.path("reports").expanduser().resolve())
+
     exported: list[ExportedAccountReport] = []
-    for item in list_accounts(settings):
+    for item in targets:
         sid = str(item["strategy_id"])
         sver = str(item["strategy_version"])
-        smeta = eff_meta.get(sid) if isinstance(eff_meta, Mapping) else None
+        raw_meta = eff_meta.get(sid) if isinstance(eff_meta, Mapping) else None
+        smeta = raw_meta if isinstance(raw_meta, Mapping) else {}
         exported.append(
             export_account_report(
                 settings,
@@ -890,6 +943,8 @@ def export_all_account_reports(
                 now=now_dt,
                 strategy_meta=smeta,
                 latest_backtest=bt_links.get(sid),
+                latest_backtest_resolved=True,
+                run_report_map=run_report_map,
             )
         )
     return exported

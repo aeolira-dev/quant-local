@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any
+from typing import Any, Sequence
 import uuid
 
 from core.config import Settings
@@ -612,3 +612,69 @@ def get_observations(
         )
         for r in rows
     ]
+
+
+def get_all_latest_observations(
+    settings: Settings,
+    *,
+    run_ids: Sequence[str] | None = None,
+) -> dict[str, list[ObservationRecord]]:
+    """单连接批量查询多条运行档案各自最新修订版的原名单观察记录（只读，避免 N+1 SQLite 建连）。"""
+    db_file = settings.path("runs") / "ledger.sqlite"
+    if not db_file.is_file():
+        return {}
+    if run_ids is not None:
+        uniq_ids = list(dict.fromkeys(_validate_run_id(rid) for rid in run_ids))
+        if not uniq_ids:
+            return {}
+    else:
+        uniq_ids = None
+
+    grouped: dict[str, list[ObservationRecord]] = {}
+    with closing(_connect(settings)) as conn:
+        if uniq_ids is None:
+            rows = conn.execute(
+                "SELECT o.* FROM observations o "
+                "INNER JOIN ("
+                "  SELECT run_id, MAX(revision) AS max_rev FROM observations GROUP BY run_id"
+                ") m ON o.run_id = m.run_id AND o.revision = m.max_rev "
+                "ORDER BY o.run_id ASC, o.horizon ASC, o.symbol ASC"
+            ).fetchall()
+        else:
+            rows = []
+            chunk_size = 400
+            for idx in range(0, len(uniq_ids), chunk_size):
+                chunk = uniq_ids[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"SELECT o.* FROM observations o "
+                        f"INNER JOIN ("
+                        f"  SELECT run_id, MAX(revision) AS max_rev FROM observations "
+                        f"  WHERE run_id IN ({placeholders}) GROUP BY run_id"
+                        f") m ON o.run_id = m.run_id AND o.revision = m.max_rev "
+                        f"ORDER BY o.run_id ASC, o.horizon ASC, o.symbol ASC",
+                        tuple(chunk),
+                    ).fetchall()
+                )
+    for r in rows:
+        rid = str(r["run_id"])
+        grouped.setdefault(rid, []).append(
+            ObservationRecord(
+                run_id=rid,
+                symbol=str(r["symbol"]),
+                horizon=int(r["horizon"]),
+                revision=int(r["revision"]),
+                target_date=r["target_date"],
+                status=str(r["status"]),
+                base_price=r["base_price"],
+                target_price=r["target_price"],
+                return_pct=r["return_pct"],
+                entry_triggered=None if r["entry_triggered"] is None else bool(r["entry_triggered"]),
+                trigger_detail=r["trigger_detail"],
+                missing_reason=r["missing_reason"],
+                source=r["source"],
+                checked_at=datetime.fromisoformat(str(r["checked_at"])),
+            )
+        )
+    return grouped

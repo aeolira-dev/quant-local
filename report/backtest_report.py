@@ -230,6 +230,9 @@ _MF_VERDICT_BADGES: dict[str, tuple[str, str]] = {
 BacktestHubDataProvider = Callable[[Settings], Mapping[str, Any]]
 _BACKTEST_HUB_PROVIDER: BacktestHubDataProvider | None = None
 
+StrategyMetaProvider = Callable[[Settings], Mapping[str, Mapping[str, Any]]]
+_STRATEGY_META_PROVIDER: StrategyMetaProvider | None = None
+
 BenchmarkBarsProvider = Callable[
     [Settings, Sequence[str], str, str],
     Mapping[str, Sequence[Mapping[str, Any]]],
@@ -249,6 +252,17 @@ def register_backtest_hub_provider(provider: BacktestHubDataProvider) -> None:
 def get_backtest_hub_provider() -> BacktestHubDataProvider | None:
     """返回已注册的只读历史回测中心数据提供者（未注册返回 None）。"""
     return _BACKTEST_HUB_PROVIDER
+
+
+def register_strategy_meta_provider(provider: StrategyMetaProvider) -> None:
+    """由上层入口装配注册独立的只读策略元信息提供者（不触发回测与研究目录扫描），严守 report/ 单向依赖红线。"""
+    global _STRATEGY_META_PROVIDER
+    _STRATEGY_META_PROVIDER = provider
+
+
+def get_strategy_meta_provider() -> StrategyMetaProvider | None:
+    """返回已注册的独立只读策略元信息提供者（未注册返回 None）。"""
+    return _STRATEGY_META_PROVIDER
 
 
 def register_benchmark_bars_provider(provider: BenchmarkBarsProvider) -> None:
@@ -5002,7 +5016,7 @@ def export_backtest_hub(
     eff_mf = multifactor_studies
     eff_meta = strategy_meta
     eff_sf = factor_index_stats
-    if (eff_bt is None or eff_mf is None or eff_meta is None) and _BACKTEST_HUB_PROVIDER is not None:
+    if (eff_bt is None or eff_mf is None) and _BACKTEST_HUB_PROVIDER is not None:
         prov = _BACKTEST_HUB_PROVIDER(settings)
         if isinstance(prov, Mapping):
             if eff_bt is None:
@@ -5013,6 +5027,8 @@ def export_backtest_hub(
                 eff_meta = prov.get("strategy_meta") or {}
             if eff_sf is None:
                 eff_sf = prov.get("factor_index_stats")
+    if eff_meta is None:
+        eff_meta = get_strategy_meta_from_provider(settings)
 
     ctx = build_sanitize_context(settings, include_account_amounts=False)
     is_default_dir = dest.parent.resolve() == default_dir.resolve()
@@ -5048,7 +5064,15 @@ def export_backtest_hub(
 
 
 def get_strategy_meta_from_provider(settings: Settings) -> dict[str, dict[str, Any]]:
-    """通过已注册的只读回测中心提供者读取策略元信息映射（无提供者时返回空字典）。"""
+    """优先通过独立的只读策略元信息提供者读取策略元信息映射（不触发回测扫描；未单独注册时回退至回测中心提供者）。"""
+    if _STRATEGY_META_PROVIDER is not None:
+        try:
+            raw = _STRATEGY_META_PROVIDER(settings)
+        except Exception:  # noqa: BLE001
+            return {}
+        if not isinstance(raw, Mapping):
+            return {}
+        return {str(k): dict(v) for k, v in raw.items() if isinstance(v, Mapping)}
     if _BACKTEST_HUB_PROVIDER is None:
         return {}
     try:

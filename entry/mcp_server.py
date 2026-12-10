@@ -536,6 +536,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "scheduled": {"type": "boolean", "default": False, "description": "是否启用交易日历检查与定时防重认领。"},
                     "mark_account": {"type": "boolean", "default": True, "description": "若该策略版本已建前向模拟账户，是否用当日收盘日线执行盘后日切盯市。"},
                     "export_report": {"type": "boolean", "default": True, "description": "是否同时导出脱敏 HTML 研报与对话摘要。"},
+                    "refresh_portal": {"type": "boolean", "default": True, "description": "完成后是否刷新模拟盘中心与全站根入口（默认 true；批量串行跑多策略时可传 false，全部结束后统一调用 quant_refresh_portal）。"},
                 },
                 "required": ["strategy_id"],
                 "additionalProperties": False,
@@ -555,6 +556,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "scheduled": {"type": "boolean", "default": False, "description": "是否启用交易日历检查与定时防重认领。"},
                     "auto_sim": {"type": "boolean", "default": False, "description": "是否自动按策略退出检查卖出并按复核结果买入推进前向模拟账户（同 run_id 防重）。"},
                     "export_report": {"type": "boolean", "default": True, "description": "是否同时导出脱敏 HTML 研报与对话摘要。"},
+                    "refresh_portal": {"type": "boolean", "default": True, "description": "完成后是否刷新模拟盘中心与全站根入口（默认 true；批量串行跑多策略时可传 false，全部结束后统一调用 quant_refresh_portal）。"},
                 },
                 "required": ["strategy_id"],
                 "additionalProperties": False,
@@ -633,6 +635,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "strategy_id": {"type": "string", "description": "策略编号。"},
                     "strategy_version": {"type": "string", "description": "可选策略版本（默认取当前版本）。"},
                     "as_of_date": {"type": "string", "description": "盯市交易日 YYYY-MM-DD（默认当日）。"},
+                    "refresh_portal": {"type": "boolean", "default": True, "description": "盯市后是否刷新模拟盘中心与全站根入口（默认 true）。"},
                 },
                 "required": ["strategy_id"],
                 "additionalProperties": False,
@@ -1254,6 +1257,7 @@ class QuantMCPServer:
         scheduled = _optional_bool(args, "scheduled", False)
         mark_account = _optional_bool(args, "mark_account", True)
         do_export = _optional_bool(args, "export_report", True)
+        refresh_portal = _optional_bool(args, "refresh_portal", True)
         res = execute_draft(
             settings,
             strategy_id,
@@ -1263,6 +1267,7 @@ class QuantMCPServer:
             scheduled=scheduled,
             mark_account=mark_account,
             export_html=do_export,
+            refresh_portal=refresh_portal,
             strategy_registry=self._strategy_registry,
             fetcher=self._fetcher,
             now=self._current_now(),
@@ -1279,6 +1284,7 @@ class QuantMCPServer:
         scheduled = _optional_bool(args, "scheduled", False)
         auto_sim = _optional_bool(args, "auto_sim", False)
         do_export = _optional_bool(args, "export_report", True)
+        refresh_portal = _optional_bool(args, "refresh_portal", True)
         res = execute_confirm(
             settings,
             strategy_id,
@@ -1289,6 +1295,7 @@ class QuantMCPServer:
             scheduled=scheduled,
             auto_sim=auto_sim,
             export_html=do_export,
+            refresh_portal=refresh_portal,
             strategy_registry=self._strategy_registry,
             fetcher=self._fetcher,
             now=self._current_now(),
@@ -1363,11 +1370,13 @@ class QuantMCPServer:
         strategy_id = _require_str(args, "strategy_id")
         strategy_version = _optional_str(args, "strategy_version")
         as_of_date = _optional_iso_date(args, "as_of_date")
+        refresh_portal = _optional_bool(args, "refresh_portal", True)
         res = execute_account_mark(
             settings,
             strategy_id,
             as_of_date,
             strategy_version=strategy_version,
+            refresh_portal=refresh_portal,
             strategy_registry=self._strategy_registry,
             fetcher=self._fetcher,
             now=self._current_now(),

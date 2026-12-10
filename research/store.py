@@ -1130,6 +1130,7 @@ def list_factor_studies(
     cap = None if limit is None else max(1, min(int(limit), 200))
     by_id: dict[str, dict[str, Any]] = {}
 
+    indexed_rel_paths: set[str] = set()
     db_file = experiments_db_path(settings)
     if db_file.is_file():
         clauses: list[str] = []
@@ -1146,9 +1147,17 @@ def list_factor_studies(
                 f"SELECT * FROM factor_studies {where_sql} ORDER BY created_at DESC, study_id DESC",
                 tuple(args),
             ).fetchall()
+            if clauses:
+                indexed_rel_paths = {
+                    str(ir[0])
+                    for ir in conn.execute("SELECT artifact_rel_path FROM factor_studies").fetchall()
+                    if ir[0]
+                }
         for r in rows:
             sid = str(r["study_id"])
             rel_p = str(r["artifact_rel_path"])
+            if not clauses:
+                indexed_rel_paths.add(rel_p)
             r_keys = set(r.keys())
             oos_2x_ir_val = r["oos_2x_ir"] if "oos_2x_ir" in r_keys else None
             oos_1x_sharpe = r["oos_1x_sharpe"] if "oos_1x_sharpe" in r_keys else None
@@ -1247,12 +1256,15 @@ def list_factor_studies(
         for path in sorted(s_dir.glob("*.json"), reverse=True):
             if path.name.startswith("."):
                 continue
+            rel_p = f"factor_studies/{path.name}"
+            if rel_p in indexed_rel_paths or path.stem in by_id:
+                continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 sid = str(data.get("study_id") or "")
                 if not sid or sid in by_id:
                     continue
-                idx = _extract_study_index_fields(data, f"factor_studies/{path.name}")
+                idx = _extract_study_index_fields(data, rel_p)
                 if factor_id is not None and idx["factor_id"] != factor_id:
                     continue
                 if verdict is not None and idx["verdict"] != verdict:
@@ -1601,6 +1613,7 @@ def list_multifactor_studies(
     cap = None if limit is None else max(1, min(int(limit), 200))
     by_id: dict[str, dict[str, Any]] = {}
 
+    indexed_rel_paths: set[str] = set()
     db_file = experiments_db_path(settings)
     if db_file.is_file():
         clauses: list[str] = []
@@ -1620,9 +1633,17 @@ def list_multifactor_studies(
                 f"SELECT * FROM multifactor_studies {where_sql} ORDER BY created_at DESC, study_id DESC",
                 tuple(args),
             ).fetchall()
+            if clauses:
+                indexed_rel_paths = {
+                    str(ir[0])
+                    for ir in conn.execute("SELECT artifact_rel_path FROM multifactor_studies").fetchall()
+                    if ir[0]
+                }
         for r in rows:
             sid = str(r["study_id"])
             rel_p = str(r["artifact_rel_path"])
+            if not clauses:
+                indexed_rel_paths.add(rel_p)
             r_keys = set(r.keys())
             oos_2x_ir_val = r["oos_2x_ir"] if "oos_2x_ir" in r_keys else None
             oos_1x_sharpe = r["oos_1x_sharpe"] if "oos_1x_sharpe" in r_keys else None
@@ -1731,12 +1752,15 @@ def list_multifactor_studies(
         for path in sorted(mf_dir.glob("*.json"), reverse=True):
             if path.name.startswith("."):
                 continue
+            rel_p = f"multifactor_studies/{path.name}"
+            if rel_p in indexed_rel_paths or path.stem in by_id:
+                continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 sid = str(data.get("study_id") or "")
                 if not sid or sid in by_id:
                     continue
-                idx = _extract_multifactor_study_index_fields(data, f"multifactor_studies/{path.name}")
+                idx = _extract_multifactor_study_index_fields(data, rel_p)
                 if scheme_id is not None and idx["scheme_id"] != scheme_id:
                     continue
                 if stage is not None and idx["stage"] != stage:

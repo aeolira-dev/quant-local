@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 from typing import Any, Iterable
@@ -64,6 +64,20 @@ class SanitizeContext:
     secret_values: tuple[str, ...] = ()
     local_paths: tuple[str, ...] = ()
     include_account_amounts: bool = False
+    _local_paths_re: re.Pattern[str] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        if self.local_paths:
+            ordered = sorted(
+                (p for p in self.local_paths if p),
+                key=lambda s: (-len(s), s),
+            )
+            if ordered:
+                joined = "|".join(re.escape(p) for p in ordered)
+                compiled = re.compile(f"(?:{joined}){_PATH_SUFFIX_PATTERN}", re.IGNORECASE)
+                object.__setattr__(self, "_local_paths_re", compiled)
 
 
 def _is_valid_path_literal(candidate: str) -> bool:
@@ -160,9 +174,8 @@ def sanitize_text(text: str, ctx: SanitizeContext) -> str:
         if secret in out:
             out = out.replace(secret, "[密钥已脱敏]")
 
-    for path_lit in ctx.local_paths:
-        pattern = re.compile(re.escape(path_lit) + _PATH_SUFFIX_PATTERN, re.IGNORECASE)
-        out = pattern.sub("[本地路径已脱敏]", out)
+    if ctx._local_paths_re is not None:
+        out = ctx._local_paths_re.sub("[本地路径已脱敏]", out)
 
     out = _BEARER_RE.sub("Bearer [密钥已脱敏]", out)
     out = _ASSIGNED_SECRET_RE.sub(r"\1\2[密钥已脱敏]", out)

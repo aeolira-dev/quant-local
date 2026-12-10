@@ -627,6 +627,65 @@ class ForwardAccountTests(unittest.TestCase):
 
 
 class LedgerIsolationTests(unittest.TestCase):
+    def test_get_all_latest_observations_matches_per_run_queries(self) -> None:
+        from ledger import ObservationRecord, get_all_latest_observations, get_observations, save_observations
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _make_settings(Path(tmp))
+            self.assertEqual(get_all_latest_observations(settings), {})
+            now_dt = datetime(2026, 11, 26, 16, 0, tzinfo=SHANGHAI)
+            for rid, sid in (("run_batch_a", "strat_a"), ("run_batch_b", "strat_b")):
+                archive_plan(
+                    settings,
+                    PlanResult(
+                        strategy_id=sid,
+                        strategy_name=sid,
+                        strategy_version="1.0.0",
+                        strategy_sha256=None,
+                        stage="draft",
+                        as_of_date="2026-11-25",
+                        generated_at=now_dt,
+                        params={},
+                        universe_count=1,
+                        candidates=[],
+                        rejected_summary=[],
+                        data_sources={},
+                    ),
+                    run_id=rid,
+                    now=now_dt,
+                )
+            save_observations(
+                settings,
+                "run_batch_a",
+                [
+                    ObservationRecord("run_batch_a", "600000.SH", 1, 1, "2026-11-26", "observed", 10.0, 10.2, 2.0, True, "hit", None, "mock", now_dt),
+                ],
+            )
+            save_observations(
+                settings,
+                "run_batch_a",
+                [
+                    ObservationRecord("run_batch_a", "600000.SH", 1, 2, "2026-11-26", "observed", 10.0, 10.5, 5.0, True, "rev2", None, "mock", now_dt),
+                ],
+            )
+            save_observations(
+                settings,
+                "run_batch_b",
+                [
+                    ObservationRecord("run_batch_b", "000001.SZ", 3, 1, "2026-11-30", "pending", 12.0, None, None, None, None, "wait", None, now_dt),
+                ],
+            )
+
+            all_map = get_all_latest_observations(settings)
+            self.assertEqual(set(all_map.keys()), {"run_batch_a", "run_batch_b"})
+            self.assertEqual(all_map["run_batch_a"], get_observations(settings, "run_batch_a", latest_only=True))
+            self.assertEqual(all_map["run_batch_b"], get_observations(settings, "run_batch_b", latest_only=True))
+            self.assertEqual(all_map["run_batch_a"][0].revision, 2)
+
+            filtered = get_all_latest_observations(settings, run_ids=["run_batch_b", "run_missing"])
+            self.assertEqual(set(filtered.keys()), {"run_batch_b"})
+            self.assertEqual(filtered["run_batch_b"], all_map["run_batch_b"])
+
     def test_ledger_does_not_import_polars_strategies_or_factors(self) -> None:
         proc = subprocess.run(
             [

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import html
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from core.config import Settings
 from core.market import SHANGHAI, now_shanghai
@@ -19,7 +19,7 @@ from ledger import (
     AccountState,
     LedgerEvent,
     ObservationRecord,
-    get_observations,
+    get_all_latest_observations,
     list_accounts,
     list_runs,
     load_account,
@@ -34,6 +34,7 @@ from report.account_report import (
 )
 from report.backtest_report import (
     find_latest_backtest_links_by_strategy,
+    get_backtest_hub_provider,
     get_strategy_meta_from_provider,
 )
 from report.builder import ACCOUNT_DISCLAIMER, STAGE_LABELS
@@ -95,6 +96,7 @@ class ExportedDashboard:
     trades_count: int
     runs_count: int
     reports_linked_count: int
+    dashboard_data: Mapping[str, Any] | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典（供 CLI 与工作区调用方消费）。"""
@@ -260,6 +262,9 @@ def build_dashboard_data(
     recent_trades_limit: int = 120,
     recent_runs_limit: int = 80,
     featured_strategy_id: str | None = None,
+    strategy_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    backtests: Sequence[Mapping[str, Any]] | None = None,
+    multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """仅从 ledger 公开只读接口与 reports/ 目录聚合本机私人多策略看板数据。"""
     now_dt = _ensure_tz(now)
@@ -268,14 +273,24 @@ def build_dashboard_data(
     reports_dir = settings.path("reports").expanduser().resolve()
     report_index = _scan_report_html_index(reports_dir)
     account_report_files = scan_account_report_files(default_account_reports_dir(settings))
-    strategy_meta_map = get_strategy_meta_from_provider(settings)
+    strategy_meta_map = (
+        strategy_meta
+        if strategy_meta is not None
+        else get_strategy_meta_from_provider(settings)
+    )
     custom_cat_labels = settings.strategy_category_labels()
-    backtest_links = find_latest_backtest_links_by_strategy(settings, from_dir=reports_dir)
+    backtest_links = find_latest_backtest_links_by_strategy(
+        settings,
+        from_dir=reports_dir,
+        backtests=backtests,
+        multifactor_studies=multifactor_studies,
+    )
 
     all_run_rows = list_runs(settings)
+    obs_by_run = get_all_latest_observations(settings) if all_run_rows else {}
     strategy_names: dict[str, str] = {}
     for sid_k, sm in strategy_meta_map.items():
-        if isinstance(sm, dict) and sm.get("name"):
+        if isinstance(sm, Mapping) and sm.get("name"):
             strategy_names[sid_k] = sanitize_text(str(sm["name"]), ctx)
     stock_names: dict[str, str] = {}
     latest_report_by_strategy_ver: dict[tuple[str, str], str] = {}
@@ -298,7 +313,7 @@ def build_dashboard_data(
         if rep_fname and (sid, sver) not in latest_report_by_strategy_ver:
             latest_report_by_strategy_ver[(sid, sver)] = rep_fname
 
-        obs_recs = get_observations(settings, run_id, latest_only=True)
+        obs_recs = obs_by_run.get(run_id, ())
         if obs_recs:
             obs_all.extend(obs_recs)
             obs_by_strategy[sid].extend(obs_recs)
@@ -361,7 +376,8 @@ def build_dashboard_data(
         nav_snaps = load_nav_history(settings, sid, sver)
         events = load_account_events(settings, sid, sver)
         sname = strategy_names.get(sid, sid)
-        smeta = strategy_meta_map.get(sid) if isinstance(strategy_meta_map.get(sid), dict) else {}
+        raw_smeta = strategy_meta_map.get(sid)
+        smeta = raw_smeta if isinstance(raw_smeta, Mapping) else {}
         cat_code, cat_label, _ = resolve_category_display(
             smeta.get("category"),
             custom_labels=custom_cat_labels,
@@ -1137,6 +1153,11 @@ def export_dashboard(
     recent_runs_limit: int = 80,
     featured_strategy_id: str | None = None,
     sync_account_reports: bool = True,
+    account_keys: Sequence[tuple[str, str]] | None = None,
+    strategy_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    backtests: Sequence[Mapping[str, Any]] | None = None,
+    multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
+    dashboard_data: Mapping[str, Any] | None = None,
 ) -> ExportedDashboard:
     """聚合全部前向模拟账户、持仓、成交、观察复盘与研报索引，原子导出单文件离线看板 HTML。"""
     now_dt = _ensure_tz(now)
@@ -1144,16 +1165,51 @@ def export_dashboard(
     dest = Path(output_path).expanduser().resolve() if output_path is not None else (reports_dir / DEFAULT_DASHBOARD_FILENAME)
     allow_links = dest.parent.resolve() == reports_dir.resolve()
 
-    if allow_links and sync_account_reports:
-        export_all_account_reports(settings, now=now_dt)
+    eff_meta = strategy_meta
+    eff_bt = backtests
+    eff_mf = multifactor_studies
+    need_sync_accounts = allow_links and sync_account_reports
+    if (need_sync_accounts or dashboard_data is None) and (eff_bt is None or eff_mf is None):
+        prov_fn = get_backtest_hub_provider()
+        if prov_fn is not None:
+            try:
+                prov = prov_fn(settings)
+            except Exception:  # noqa: BLE001
+                prov = {}
+            if isinstance(prov, Mapping):
+                if eff_bt is None:
+                    eff_bt = prov.get("backtests") or ()
+                if eff_mf is None:
+                    eff_mf = prov.get("multifactor_studies") or ()
+                if eff_meta is None and isinstance(prov.get("strategy_meta"), Mapping):
+                    eff_meta = prov.get("strategy_meta")
+    if (need_sync_accounts or dashboard_data is None) and eff_meta is None:
+        eff_meta = get_strategy_meta_from_provider(settings)
 
-    data = build_dashboard_data(
-        settings,
-        title=title,
-        now=now_dt,
-        recent_trades_limit=recent_trades_limit,
-        recent_runs_limit=recent_runs_limit,
-        featured_strategy_id=featured_strategy_id,
+    if need_sync_accounts:
+        export_all_account_reports(
+            settings,
+            now=now_dt,
+            strategy_meta_map=eff_meta,
+            backtests=eff_bt,
+            multifactor_studies=eff_mf,
+            account_keys=account_keys,
+        )
+
+    data = (
+        dict(dashboard_data)
+        if dashboard_data is not None
+        else build_dashboard_data(
+            settings,
+            title=title,
+            now=now_dt,
+            recent_trades_limit=recent_trades_limit,
+            recent_runs_limit=recent_runs_limit,
+            featured_strategy_id=featured_strategy_id,
+            strategy_meta=eff_meta,
+            backtests=eff_bt,
+            multifactor_studies=eff_mf,
+        )
     )
     html_text = render_dashboard_html(data, allow_report_links=allow_links)
 
@@ -1173,4 +1229,5 @@ def export_dashboard(
         trades_count=int(summary["total_trades_count"]),
         runs_count=int(summary["total_runs_count"]),
         reports_linked_count=int(summary["reports_linked_count"]),
+        dashboard_data=data,
     )

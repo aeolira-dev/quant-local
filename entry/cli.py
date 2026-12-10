@@ -282,6 +282,7 @@ def _cmd_run_draft(args: argparse.Namespace, *, fetcher: Callable[..., DataResul
         check_calendar=not args.no_check_calendar,
         mark_account=not args.no_mark_account,
         export_html=args.export_report,
+        refresh_portal=not args.no_refresh_portal,
         fetcher=fetcher,
     )
     if args.json:
@@ -325,6 +326,7 @@ def _cmd_run_confirm(args: argparse.Namespace, *, fetcher: Callable[..., DataRes
         check_calendar=not args.no_check_calendar,
         auto_sim=args.auto_sim,
         export_html=args.export_report,
+        refresh_portal=not args.no_refresh_portal,
         fetcher=fetcher,
     )
     if args.json:
@@ -475,6 +477,7 @@ def _cmd_account_mark(args: argparse.Namespace, *, fetcher: Callable[..., DataRe
         args.strategy_id,
         args.date,
         strategy_version=args.version,
+        refresh_portal=not args.no_refresh_portal,
         fetcher=fetcher,
     )
     if args.json:
@@ -1656,6 +1659,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_draft.add_argument("--no-mark-account", action="store_true", help="关闭对已建账模拟账户的盘后自动盯市")
     p_draft.add_argument("--retrospective", action="store_true", default=None, help="显式标记为事后补查")
     p_draft.add_argument("--export-report", action="store_true", help="归档后立即导出离线 HTML 研报")
+    p_draft.add_argument("--no-refresh-portal", action="store_true", help="跳过模拟盘中心与全站根入口自动刷新（批量跑多策略后可统一执行 report portal）")
     p_draft.set_defaults(handler=_cmd_run_draft)
 
     p_confirm = p_run_sub.add_parser("confirm", parents=[common_flags], help="执行交易前实时复核并归档")
@@ -1668,6 +1672,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_confirm.add_argument("--auto-sim", action="store_true", help="复核归档后自动按策略规则先退出检查卖出再买入推进前向模拟账户")
     p_confirm.add_argument("--retrospective", action="store_true", default=None, help="显式标记为事后补查")
     p_confirm.add_argument("--export-report", action="store_true", help="归档后立即导出离线 HTML 研报")
+    p_confirm.add_argument("--no-refresh-portal", action="store_true", help="跳过模拟盘中心与全站根入口自动刷新（批量跑多策略后可统一执行 report portal）")
     p_confirm.set_defaults(handler=_cmd_run_confirm)
 
     p_exit = p_run_sub.add_parser("check-exit", parents=[common_flags], help="针对策略模拟持仓执行退出与 T+1 检查（只读）")
@@ -1706,6 +1711,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_acc_mark.add_argument("strategy_id", help="策略编号")
     p_acc_mark.add_argument("--version", default=None, help="策略版本（默认取当前版本）")
     p_acc_mark.add_argument("--date", default=None, help="盯市交易日 YYYY-MM-DD（默认今日）")
+    p_acc_mark.add_argument("--no-refresh-portal", action="store_true", help="跳过模拟盘中心与全站根入口自动刷新")
     p_acc_mark.set_defaults(handler=_cmd_account_mark)
 
     p_acc_apply = p_acc_sub.add_parser("apply-confirm", parents=[common_flags], help="按已有 confirm 归档 run_id 执行一次防重模拟推进")

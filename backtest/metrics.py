@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import json
@@ -9,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import threading
 import time as time_mod
 from typing import Any, Mapping, Sequence
 
@@ -1266,12 +1268,249 @@ def backtests_dir(settings: Settings) -> Path:
     return settings.path("data") / "backtests"
 
 
+_SUMMARY_INDEX_SCHEMA_VERSION = 1
+_SUMMARY_INDEX_SUBDIR = "_cache"
+_SUMMARY_INDEX_FILENAME = "summary_index.json"
+_SUMMARY_MEM_CACHE_MAX_ROOTS = 16
+_SUMMARY_CACHE_LOCK = threading.Lock()
+_BACKTEST_SUMMARY_MEM_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+
+def _summary_index_path(root: Path) -> Path:
+    return root / _SUMMARY_INDEX_SUBDIR / _SUMMARY_INDEX_FILENAME
+
+
+def clear_backtest_summary_cache() -> None:
+    """清空 list_backtest_results 的进程内内存摘要缓存（不影响磁盘轻量索引文件）。"""
+    with _SUMMARY_CACHE_LOCK:
+        _BACKTEST_SUMMARY_MEM_CACHE.clear()
+
+
+def _clone_backtest_summary(item: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(item)
+    bms = item.get("benchmarks")
+    if isinstance(bms, list):
+        out["benchmarks"] = [dict(b) if isinstance(b, Mapping) else b for b in bms]
+    return out
+
+
+def _extract_backtest_summary_from_dict(data: Mapping[str, Any], default_id: str) -> dict[str, Any]:
+    metrics = data.get("metrics") or {}
+    fees = data.get("fees") or {}
+
+    dd_start = metrics.get("max_drawdown_start")
+    dd_end = metrics.get("max_drawdown_end")
+    raw_rec = metrics.get("max_drawdown_recovery_days")
+    dd_rec = (
+        int(raw_rec)
+        if raw_rec is not None and not isinstance(raw_rec, bool)
+        else None
+    )
+    max_uw = metrics.get("max_underwater_days")
+
+    need_derive = (
+        dd_rec is None
+        or max_uw is None
+        or (
+            metrics.get("max_drawdown_pct") is not None
+            and not isinstance(metrics.get("max_drawdown_pct"), bool)
+            and float(metrics.get("max_drawdown_pct") or 0.0) > 1e-9
+            and (dd_start is None or dd_end is None)
+        )
+    )
+    if need_derive:
+        raw_nav = data.get("nav_series")
+        if isinstance(raw_nav, list) and raw_nav:
+            init_cash = data.get("initial_cash_cents")
+            if init_cash is None:
+                init_cash = metrics.get("initial_cash_cents")
+            d_start, d_end, d_rec, d_uw = compute_drawdown_stats_from_nav_dicts(
+                raw_nav,
+                initial_cash_cents=init_cash,
+            )
+            if dd_start is None:
+                dd_start = d_start
+            if dd_end is None:
+                dd_end = d_end
+            if dd_rec is None:
+                dd_rec = d_rec
+            if max_uw is None:
+                max_uw = d_uw
+
+    raw_vorder = data.get("variant_order")
+    vorder = (
+        int(raw_vorder)
+        if raw_vorder is not None and not isinstance(raw_vorder, bool)
+        else None
+    )
+    return {
+        "backtest_id": data.get("backtest_id", default_id),
+        "mode": data.get("mode"),
+        "backend": data.get("backend"),
+        "strategy_id": data.get("strategy_id"),
+        "strategy_version": data.get("strategy_version"),
+        "strategy_name": data.get("strategy_name"),
+        "strategy_category": data.get("strategy_category"),
+        "family_id": data.get("family_id"),
+        "family_name": data.get("family_name"),
+        "family_desc": data.get("family_desc"),
+        "variant_label": data.get("variant_label"),
+        "is_extension": (
+            bool(data["is_extension"]) if "is_extension" in data and data["is_extension"] is not None else None
+        ),
+        "variant_order": vorder,
+        "execution_price_mode": data.get("execution_price_mode"),
+        "start_date": data.get("start_date"),
+        "end_date": data.get("end_date"),
+        "trading_days": metrics.get("trading_days"),
+        "total_return_pct": metrics.get("total_return_pct"),
+        "annualized_return_pct": metrics.get("annualized_return_pct"),
+        "max_drawdown_pct": metrics.get("max_drawdown_pct"),
+        "max_drawdown_start": dd_start,
+        "max_drawdown_end": dd_end,
+        "max_drawdown_recovery_days": dd_rec,
+        "sharpe_ratio": metrics.get("sharpe_ratio"),
+        "sortino_ratio": metrics.get("sortino_ratio"),
+        "calmar_ratio": metrics.get("calmar_ratio"),
+        "max_underwater_days": max_uw,
+        "bilateral_annualized_turnover_pct": metrics.get("bilateral_annualized_turnover_pct"),
+        "filled_orders_count": metrics.get("filled_orders_count"),
+        "rejected_orders_count": metrics.get("rejected_orders_count"),
+        "slippage_bps": fees.get("slippage_bps"),
+        "has_delisted_stocks": data.get("has_delisted_stocks"),
+        "benchmarks": [
+            {
+                "board_code": b.get("board_code"),
+                "name": b.get("name"),
+                "total_return_pct": b.get("total_return_pct"),
+                "annualized_return_pct": b.get("annualized_return_pct"),
+                "excess_return_pct": b.get("excess_return_pct"),
+                "excess_annualized_return_pct": b.get("excess_annualized_return_pct"),
+                "information_ratio": b.get("information_ratio"),
+                "excess_max_drawdown_pct": b.get("excess_max_drawdown_pct"),
+                "is_price_index": b.get("is_price_index"),
+                "missing_reason": b.get("missing_reason"),
+            }
+            for b in (data.get("benchmarks") or [])
+        ],
+        "generated_at": data.get("generated_at"),
+    }
+
+
+def _stat_pair(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (int(st.st_size), int(st.st_mtime_ns))
+
+
+def _load_disk_summary_index(
+    index_path: Path,
+) -> tuple[tuple[int, int] | None, dict[str, tuple[tuple[str, int, int], dict[str, Any]]]]:
+    st_pair = _stat_pair(index_path)
+    if st_pair is None:
+        return None, {}
+    try:
+        doc = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return st_pair, {}
+    if not isinstance(doc, dict) or doc.get("schema_version") != _SUMMARY_INDEX_SCHEMA_VERSION:
+        return st_pair, {}
+    raw_entries = doc.get("entries")
+    if not isinstance(raw_entries, dict):
+        return st_pair, {}
+    entries: dict[str, tuple[tuple[str, int, int], dict[str, Any]]] = {}
+    for name, rec in raw_entries.items():
+        if not isinstance(name, str) or not isinstance(rec, dict):
+            continue
+        sz = rec.get("size")
+        mt = rec.get("mtime_ns")
+        summary = rec.get("summary")
+        if (
+            isinstance(sz, int)
+            and not isinstance(sz, bool)
+            and isinstance(mt, int)
+            and not isinstance(mt, bool)
+            and isinstance(summary, dict)
+        ):
+            entries[name] = ((name, sz, mt), summary)
+    return st_pair, entries
+
+
+def _save_disk_summary_index(
+    index_path: Path,
+    entries: Mapping[str, tuple[tuple[str, int, int], dict[str, Any]]],
+) -> tuple[int, int] | None:
+    if not entries and not index_path.exists():
+        return None
+    payload = {
+        "schema_version": _SUMMARY_INDEX_SCHEMA_VERSION,
+        "entries": {
+            name: {
+                "size": fp[1],
+                "mtime_ns": fp[2],
+                "summary": summary,
+            }
+            for name, (fp, summary) in entries.items()
+        },
+    }
+    try:
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = index_path.with_name(f".{index_path.name}.{os.getpid()}.{time_mod.time_ns()}.tmp")
+        try:
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(tmp, index_path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        return None
+    return _stat_pair(index_path)
+
+
+def _update_summary_cache_after_save(dest: Path, payload: Mapping[str, Any]) -> None:
+    try:
+        st = dest.stat()
+    except OSError:
+        return
+    fp = (dest.name, int(st.st_size), int(st.st_mtime_ns))
+    summary = _extract_backtest_summary_from_dict(payload, dest.stem)
+    root = dest.parent
+    root_key = str(root.resolve())
+    index_path = _summary_index_path(root)
+
+    disk_entries: dict[str, tuple[tuple[str, int, int], dict[str, Any]]] | None = None
+    if index_path.is_file():
+        _, disk_entries = _load_disk_summary_index(index_path)
+        disk_entries[dest.name] = (fp, summary)
+        new_disk_stat = _save_disk_summary_index(index_path, disk_entries)
+    else:
+        new_disk_stat = None
+
+    with _SUMMARY_CACHE_LOCK:
+        cached = _BACKTEST_SUMMARY_MEM_CACHE.get(root_key)
+        if cached is not None:
+            cached["entries"][dest.name] = (fp, summary)
+            if new_disk_stat is not None:
+                cached["disk_stat"] = new_disk_stat
+            _BACKTEST_SUMMARY_MEM_CACHE.move_to_end(root_key)
+
+
 def save_backtest_result(settings: Settings, result: BacktestResult) -> Path:
     """将 BacktestResult 原子写入 <private>/data/backtests/<backtest_id>.json。"""
     if not result.backtest_id or not _SAFE_ID_RE.match(result.backtest_id):
         raise ValueError(f"非法 backtest_id: {result.backtest_id!r}")
     dest = backtests_dir(settings) / f"{result.backtest_id}.json"
-    _atomic_write_json(dest, result.to_dict())
+    payload = result.to_dict()
+    _atomic_write_json(dest, payload)
+    _update_summary_cache_after_save(dest, payload)
     return dest
 
 
@@ -1287,116 +1526,107 @@ def load_backtest_result(settings: Settings, backtest_id: str) -> BacktestResult
 
 
 def list_backtest_results(settings: Settings) -> list[dict[str, Any]]:
-    """列举 <private>/data/backtests/ 下全部回测归档摘要（对缺少或为空的回撤修复天数直接从 nav_series 兼容推导）。"""
+    """列举 <private>/data/backtests/ 下全部回测归档摘要（按 (name, size, mtime_ns) 增量校验的内存+落盘轻量缓存）。"""
     root = backtests_dir(settings)
     if not root.is_dir():
         return []
-    out: list[dict[str, Any]] = []
-    for path in sorted(root.glob("*.json"), reverse=True):
+
+    live_files: list[tuple[str, Path, tuple[str, int, int]]] = []
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith(".") or not name.endswith(".json"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                live_files.append((name, Path(entry.path), (name, int(st.st_size), int(st.st_mtime_ns))))
+    except OSError:
+        return []
+
+    live_files.sort(key=lambda item: item[0], reverse=True)
+    root_key = str(root.resolve())
+    index_path = _summary_index_path(root)
+
+    with _SUMMARY_CACHE_LOCK:
+        cached_bucket = _BACKTEST_SUMMARY_MEM_CACHE.get(root_key)
+        if cached_bucket is not None:
+            _BACKTEST_SUMMARY_MEM_CACHE.move_to_end(root_key)
+            mem_entries: dict[str, tuple[tuple[str, int, int], dict[str, Any]]] = dict(cached_bucket["entries"])
+            cached_disk_stat: tuple[int, int] | None = cached_bucket["disk_stat"]
+            mem_loaded = True
+        else:
+            mem_entries = {}
+            cached_disk_stat = None
+            mem_loaded = False
+
+    disk_loaded = False
+    disk_entries: dict[str, tuple[tuple[str, int, int], dict[str, Any]]] = {}
+    disk_stat: tuple[int, int] | None = cached_disk_stat
+
+    if not mem_loaded:
+        disk_stat, disk_entries = _load_disk_summary_index(index_path)
+        disk_loaded = True
+        mem_entries = dict(disk_entries)
+
+    live_names = {name for name, _, _ in live_files}
+    new_entries: dict[str, tuple[tuple[str, int, int], dict[str, Any]]] = {}
+    ordered_summaries: list[dict[str, Any]] = []
+    disk_dirty = bool(set(mem_entries.keys()) - live_names)
+
+    for name, path, fp in live_files:
+        hit = mem_entries.get(name)
+        if hit is not None and hit[0] == fp:
+            new_entries[name] = hit
+            ordered_summaries.append(hit[1])
+            continue
+
+        # 内存未命中或文件变更：若落盘索引已被其他进程刷新，先轻量尝试命中落盘索引
+        if not disk_loaded:
+            cur_disk_stat = _stat_pair(index_path)
+            if cur_disk_stat is not None and cur_disk_stat != cached_disk_stat:
+                disk_stat, disk_entries = _load_disk_summary_index(index_path)
+            else:
+                disk_stat = cur_disk_stat
+            disk_loaded = True
+
+        disk_hit = disk_entries.get(name)
+        if disk_hit is not None and disk_hit[0] == fp:
+            new_entries[name] = disk_hit
+            ordered_summaries.append(disk_hit[1])
+            continue
+
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            metrics = data.get("metrics") or {}
-            fees = data.get("fees") or {}
-
-            dd_start = metrics.get("max_drawdown_start")
-            dd_end = metrics.get("max_drawdown_end")
-            raw_rec = metrics.get("max_drawdown_recovery_days")
-            dd_rec = (
-                int(raw_rec)
-                if raw_rec is not None and not isinstance(raw_rec, bool)
-                else None
-            )
-            max_uw = metrics.get("max_underwater_days")
-
-            need_derive = (
-                dd_rec is None
-                or max_uw is None
-                or (
-                    metrics.get("max_drawdown_pct") is not None
-                    and not isinstance(metrics.get("max_drawdown_pct"), bool)
-                    and float(metrics.get("max_drawdown_pct") or 0.0) > 1e-9
-                    and (dd_start is None or dd_end is None)
-                )
-            )
-            if need_derive:
-                raw_nav = data.get("nav_series")
-                if isinstance(raw_nav, list) and raw_nav:
-                    init_cash = data.get("initial_cash_cents")
-                    if init_cash is None:
-                        init_cash = metrics.get("initial_cash_cents")
-                    d_start, d_end, d_rec, d_uw = compute_drawdown_stats_from_nav_dicts(
-                        raw_nav,
-                        initial_cash_cents=init_cash,
-                    )
-                    if dd_start is None:
-                        dd_start = d_start
-                    if dd_end is None:
-                        dd_end = d_end
-                    if dd_rec is None:
-                        dd_rec = d_rec
-                    if max_uw is None:
-                        max_uw = d_uw
-
-            raw_vorder = data.get("variant_order")
-            vorder = (
-                int(raw_vorder)
-                if raw_vorder is not None and not isinstance(raw_vorder, bool)
-                else None
-            )
-            out.append(
-                {
-                    "backtest_id": data.get("backtest_id", path.stem),
-                    "mode": data.get("mode"),
-                    "backend": data.get("backend"),
-                    "strategy_id": data.get("strategy_id"),
-                    "strategy_version": data.get("strategy_version"),
-                    "strategy_name": data.get("strategy_name"),
-                    "strategy_category": data.get("strategy_category"),
-                    "family_id": data.get("family_id"),
-                    "family_name": data.get("family_name"),
-                    "family_desc": data.get("family_desc"),
-                    "variant_label": data.get("variant_label"),
-                    "is_extension": (
-                        bool(data["is_extension"]) if "is_extension" in data and data["is_extension"] is not None else None
-                    ),
-                    "variant_order": vorder,
-                    "execution_price_mode": data.get("execution_price_mode"),
-                    "start_date": data.get("start_date"),
-                    "end_date": data.get("end_date"),
-                    "trading_days": metrics.get("trading_days"),
-                    "total_return_pct": metrics.get("total_return_pct"),
-                    "annualized_return_pct": metrics.get("annualized_return_pct"),
-                    "max_drawdown_pct": metrics.get("max_drawdown_pct"),
-                    "max_drawdown_start": dd_start,
-                    "max_drawdown_end": dd_end,
-                    "max_drawdown_recovery_days": dd_rec,
-                    "sharpe_ratio": metrics.get("sharpe_ratio"),
-                    "sortino_ratio": metrics.get("sortino_ratio"),
-                    "calmar_ratio": metrics.get("calmar_ratio"),
-                    "max_underwater_days": max_uw,
-                    "bilateral_annualized_turnover_pct": metrics.get("bilateral_annualized_turnover_pct"),
-                    "filled_orders_count": metrics.get("filled_orders_count"),
-                    "rejected_orders_count": metrics.get("rejected_orders_count"),
-                    "slippage_bps": fees.get("slippage_bps"),
-                    "has_delisted_stocks": data.get("has_delisted_stocks"),
-                    "benchmarks": [
-                        {
-                            "board_code": b.get("board_code"),
-                            "name": b.get("name"),
-                            "total_return_pct": b.get("total_return_pct"),
-                            "annualized_return_pct": b.get("annualized_return_pct"),
-                            "excess_return_pct": b.get("excess_return_pct"),
-                            "excess_annualized_return_pct": b.get("excess_annualized_return_pct"),
-                            "information_ratio": b.get("information_ratio"),
-                            "excess_max_drawdown_pct": b.get("excess_max_drawdown_pct"),
-                            "is_price_index": b.get("is_price_index"),
-                            "missing_reason": b.get("missing_reason"),
-                        }
-                        for b in (data.get("benchmarks") or [])
-                    ],
-                    "generated_at": data.get("generated_at"),
-                }
-            )
+            summary = _extract_backtest_summary_from_dict(data, path.stem)
         except (OSError, ValueError):
+            if name in mem_entries:
+                disk_dirty = True
             continue
-    return out
+        new_entries[name] = (fp, summary)
+        ordered_summaries.append(summary)
+        disk_dirty = True
+
+    if new_entries and disk_stat is None and not index_path.exists():
+        disk_dirty = True
+
+    final_disk_stat = disk_stat
+    if disk_dirty:
+        saved_stat = _save_disk_summary_index(index_path, new_entries)
+        if saved_stat is not None:
+            final_disk_stat = saved_stat
+
+    with _SUMMARY_CACHE_LOCK:
+        _BACKTEST_SUMMARY_MEM_CACHE[root_key] = {
+            "disk_stat": final_disk_stat,
+            "entries": new_entries,
+        }
+        _BACKTEST_SUMMARY_MEM_CACHE.move_to_end(root_key)
+        while len(_BACKTEST_SUMMARY_MEM_CACHE) > _SUMMARY_MEM_CACHE_MAX_ROOTS:
+            _BACKTEST_SUMMARY_MEM_CACHE.popitem(last=False)
+
+    return [_clone_backtest_summary(s) for s in ordered_summaries]

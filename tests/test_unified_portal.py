@@ -1991,6 +1991,406 @@ class FullSiteUnifiedPortalEndToEndTests(unittest.TestCase):
             self.assertIn(bt_out["backtest_id"], acc_file.read_text(encoding="utf-8"))
             _assert_all_site_links_valid(self, root)
 
+    def test_strategy_meta_provider_decoupled_from_backtest_hub_provider(self) -> None:
+        """验证 get_strategy_meta_from_provider 走独立只读策略元信息提供者，绝不触发全量回测扫描。"""
+        from report.backtest_report import (
+            export_backtest_hub,
+            get_backtest_hub_provider,
+            get_strategy_meta_from_provider,
+            get_strategy_meta_provider,
+            register_backtest_hub_provider,
+            register_strategy_meta_provider,
+        )
+
+        orig_hub = get_backtest_hub_provider()
+        orig_meta = get_strategy_meta_provider()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "priv_meta_decouple"
+                init_workspace(root)
+                settings = load_settings(root)
+
+                hub_calls = 0
+                meta_calls = 0
+
+                def _spy_hub(_s: Settings):
+                    nonlocal hub_calls
+                    hub_calls += 1
+                    return {
+                        "backtests": [],
+                        "multifactor_studies": [],
+                        "strategy_meta": {"from_hub": {"id": "from_hub", "name": "来自回测中心"}},
+                        "factor_index_stats": {},
+                    }
+
+                def _spy_meta(_s: Settings):
+                    nonlocal meta_calls
+                    meta_calls += 1
+                    return {"demo_momentum_liquid": {"id": "demo_momentum_liquid", "name": "独立元数据策略"}}
+
+                register_backtest_hub_provider(_spy_hub)
+                register_strategy_meta_provider(_spy_meta)
+
+                got = get_strategy_meta_from_provider(settings)
+                self.assertEqual(meta_calls, 1)
+                self.assertEqual(hub_calls, 0)
+                self.assertEqual(got["demo_momentum_liquid"]["name"], "独立元数据策略")
+
+                # export_backtest_hub 已显式传入 backtests 与 multifactor_studies 时，仅缺 strategy_meta 不应触发 hub provider
+                export_backtest_hub(settings, backtests=[], multifactor_studies=[])
+                self.assertEqual(hub_calls, 0)
+                self.assertEqual(meta_calls, 2)
+
+                # 向后兼容：若未注册独立 strategy_meta provider，则安全回退至 backtest_hub provider
+                register_strategy_meta_provider(None)  # type: ignore[arg-type]
+                got_fallback = get_strategy_meta_from_provider(settings)
+                self.assertEqual(hub_calls, 1)
+                self.assertEqual(got_fallback["from_hub"]["name"], "来自回测中心")
+        finally:
+            if orig_hub is not None:
+                register_backtest_hub_provider(orig_hub)
+            if orig_meta is not None:
+                register_strategy_meta_provider(orig_meta)
+
+    def test_refresh_paper_portal_single_pass_dedup_and_incremental_accounts(self) -> None:
+        """验证 _refresh_paper_portal 单轮复用 hub_inputs/dashboard_data、增量只刷新变更账户与缺失自动补导。"""
+        from unittest.mock import patch
+
+        import entry.workspace as ws_mod
+        import report.account_report as acc_mod
+        import report.dashboard as dash_mod
+
+        secret_tok = "TS_INCR_PORTAL_SECRET_9988"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_incr_portal"
+            settings, _ids = self._build_full_workspace(root, secret_tok)
+            now_dt = datetime(2026, 2, 10, 16, 0, tzinfo=SHANGHAI)
+
+            # 先全量生成初始门户与全部两份账户报告
+            execute_refresh_portal(settings, backfill_backtests=True, refresh_research_indexes=False, now=now_dt)
+            acc_demo = root / "reports" / "accounts" / "demo_momentum_liquid__v1.0.0.html"
+            acc_idle = root / "reports" / "accounts" / "concept_first_to_second__v1.0.0.html"
+            self.assertTrue(acc_demo.is_file())
+            self.assertTrue(acc_idle.is_file())
+
+            # 1) 增量只刷新 demo_momentum_liquid：concept_first_to_second 不应被重绘，且 hub_inputs 与 dashboard_data 均仅算 1 次
+            idle_sentinel = acc_idle.read_text(encoding="utf-8")
+            with (
+                patch.object(ws_mod, "_collect_backtest_hub_inputs", wraps=ws_mod._collect_backtest_hub_inputs) as spy_hub,
+                patch.object(dash_mod, "build_dashboard_data", wraps=dash_mod.build_dashboard_data) as spy_dash,
+                patch.object(acc_mod, "export_account_report", wraps=acc_mod.export_account_report) as spy_acc,
+            ):
+                ws_mod._refresh_paper_portal(
+                    settings,
+                    now=datetime(2026, 2, 11, 16, 0, tzinfo=SHANGHAI),
+                    account_keys=[("demo_momentum_liquid", "1.0.0")],
+                )
+                self.assertEqual(spy_hub.call_count, 1)
+                self.assertEqual(spy_dash.call_count, 1)
+                self.assertEqual(spy_acc.call_count, 1)
+                self.assertEqual(spy_acc.call_args.args[1], "demo_momentum_liquid")
+            # 未变动策略的 HTML 内容保持完全未触碰
+            self.assertEqual(acc_idle.read_text(encoding="utf-8"), idle_sentinel)
+
+            # 2) 若另一账户的目标 HTML 缺失，即使只传单个 account_keys 也会自动补齐缺失页
+            acc_idle.unlink()
+            with patch.object(acc_mod, "export_account_report", wraps=acc_mod.export_account_report) as spy_acc2:
+                ws_mod._refresh_paper_portal(
+                    settings,
+                    now=datetime(2026, 2, 12, 16, 0, tzinfo=SHANGHAI),
+                    account_keys=[("demo_momentum_liquid", "1.0.0")],
+                )
+                rendered_sids = sorted(c.args[1] for c in spy_acc2.call_args_list)
+                self.assertEqual(rendered_sids, ["concept_first_to_second", "demo_momentum_liquid"])
+            self.assertTrue(acc_idle.is_file())
+
+            # 3) 显式全量刷新（account_keys=None / execute_refresh_portal）：重绘全部账户且仅构建 1 次 dashboard
+            with (
+                patch.object(ws_mod, "_collect_backtest_hub_inputs", wraps=ws_mod._collect_backtest_hub_inputs) as spy_hub_full,
+                patch.object(dash_mod, "build_dashboard_data", wraps=dash_mod.build_dashboard_data) as spy_dash_full,
+                patch.object(acc_mod, "export_account_report", wraps=acc_mod.export_account_report) as spy_acc_full,
+            ):
+                execute_refresh_portal(
+                    settings,
+                    backfill_backtests=False,
+                    refresh_research_indexes=False,
+                    now=datetime(2026, 2, 13, 16, 0, tzinfo=SHANGHAI),
+                )
+                self.assertEqual(spy_hub_full.call_count, 1)
+                self.assertEqual(spy_dash_full.call_count, 1)
+                self.assertEqual(
+                    sorted(c.args[1] for c in spy_acc_full.call_args_list),
+                    ["concept_first_to_second", "demo_momentum_liquid"],
+                )
+
+            _assert_all_site_links_valid(self, root)
+
+    def test_draft_single_refresh_and_refresh_portal_false_across_workspace_cli_mcp(self) -> None:
+        """验证单次 execute_draft 仅刷新 1 次门户、refresh_portal=False 跳过刷新及 CLI/MCP 向后兼容。"""
+        from unittest.mock import patch
+
+        import entry.workspace as ws_mod
+
+        secret_tok = "TS_DRAFT_REFRESH_SECRET_7766"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "priv_draft_refresh"
+            init_workspace(root)
+            (root / ".env").write_text(f"TUSHARE_TOKEN={secret_tok}\n", encoding="utf-8")
+            settings = load_settings(root)
+            execute_account_init(settings, "demo_momentum_liquid", trading_day="2026-11-10")
+
+            # 构造 30 个交易日合成行情供 demo_momentum_liquid 跑通 draft + confirm + mark
+            days: list[date] = []
+            cur = date(2026, 10, 12)
+            while len(days) < 30:
+                if cur.weekday() < 5:
+                    days.append(cur)
+                cur += timedelta(days=1)
+            bars = [
+                {
+                    "symbol": "600000.SH",
+                    "trade_date": d.isoformat(),
+                    "open": 10.0 + i * 0.1,
+                    "high": 10.3 + i * 0.1,
+                    "low": 9.9 + i * 0.1,
+                    "close": 10.2 + i * 0.1,
+                    "prev_close": 10.1 + i * 0.1,
+                    "volume": 20_000_000,
+                    "amount": 250_000_000.0,
+                    "adj_factor": 1.0,
+                }
+                for i, d in enumerate(days)
+            ]
+            draft_day = days[-2].isoformat()
+            confirm_day = days[-1].isoformat()
+
+            def _mock_fetcher(dataset: str, _s: Settings, **kwargs) -> DataResult:
+                now_t = datetime(2026, 11, 25, 15, 30, tzinfo=SHANGHAI)
+                if dataset == "stock_list":
+                    return DataResult(
+                        dataset=dataset,
+                        source="mock",
+                        endpoint="mock",
+                        requested_at=now_t,
+                        received_at=now_t,
+                        records=[{"symbol": "600000.SH", "name": "浦发银行", "industry": "银行", "list_date": "1999-11-10"}],
+                    )
+                if dataset == "daily_bars":
+                    return DataResult(
+                        dataset=dataset,
+                        source="mock",
+                        endpoint="mock",
+                        requested_at=now_t,
+                        received_at=now_t,
+                        records=list(bars),
+                    )
+                if dataset == "realtime_quote":
+                    return DataResult(
+                        dataset=dataset,
+                        source="mock",
+                        endpoint="mock",
+                        requested_at=now_t,
+                        received_at=now_t,
+                        records=[
+                            {
+                                "symbol": "600000.SH",
+                                "name": "浦发银行",
+                                "last": 13.0,
+                                "prev_close": 12.9,
+                                "open": 12.95,
+                                "high": 13.1,
+                                "low": 12.85,
+                                "limit_up": 14.19,
+                                "limit_down": 11.61,
+                            }
+                        ],
+                    )
+                return DataResult(dataset=dataset, source="mock", endpoint="mock", requested_at=now_t, received_at=now_t, records=[])
+
+            # 1) execute_draft(mark_account=True, export_html=True) 仅刷新门户 1 次（修复原 2 次重复刷新），且传单策略 account_keys
+            with (
+                patch.object(ws_mod, "_refresh_paper_portal", wraps=ws_mod._refresh_paper_portal) as spy_refresh,
+                patch("strategies.runner.fetch_market_context", return_value=None),
+            ):
+                d1 = execute_draft(
+                    settings,
+                    "demo_momentum_liquid",
+                    draft_day,
+                    mark_account=True,
+                    export_html=True,
+                    fetcher=_mock_fetcher,
+                    now=datetime(2026, 11, 24, 16, 0, tzinfo=SHANGHAI),
+                )
+                self.assertEqual(spy_refresh.call_count, 1)
+                self.assertEqual(spy_refresh.call_args.kwargs.get("account_keys"), [("demo_momentum_liquid", "1.0.0")])
+            self.assertIn("account_mark", d1)
+            self.assertFalse(d1["account_mark"].get("skipped"))
+            self.assertIn("report", d1)
+
+            # 2) execute_draft(refresh_portal=False) 跳过门户刷新，但照常归档、盯市与导出单期研报
+            with (
+                patch.object(ws_mod, "_refresh_paper_portal", wraps=ws_mod._refresh_paper_portal) as spy_refresh,
+                patch("strategies.runner.fetch_market_context", return_value=None),
+            ):
+                d2 = execute_draft(
+                    settings,
+                    "demo_momentum_liquid",
+                    draft_day,
+                    mark_account=True,
+                    export_html=True,
+                    refresh_portal=False,
+                    fetcher=_mock_fetcher,
+                    now=datetime(2026, 11, 24, 16, 5, tzinfo=SHANGHAI),
+                )
+                self.assertEqual(spy_refresh.call_count, 0)
+            self.assertTrue(Path(d2["report"]["html_path"]).is_file())
+
+            # 3) execute_confirm(refresh_portal=False) 跳过门户刷新，但照常归档、模拟推进与导出单期研报
+            with (
+                patch.object(ws_mod, "_refresh_paper_portal", wraps=ws_mod._refresh_paper_portal) as spy_refresh,
+                patch("strategies.runner.fetch_market_context", return_value=None),
+            ):
+                c1 = execute_confirm(
+                    settings,
+                    "demo_momentum_liquid",
+                    confirm_day,
+                    draft_run_id=d1["run_id"],
+                    auto_sim=True,
+                    export_html=True,
+                    refresh_portal=False,
+                    fetcher=_mock_fetcher,
+                    now=datetime(2026, 11, 25, 9, 26, tzinfo=SHANGHAI),
+                )
+                self.assertEqual(spy_refresh.call_count, 0)
+            self.assertIn("sim", c1)
+            self.assertTrue(Path(c1["report"]["html_path"]).is_file())
+
+            # 4) execute_confirm 默认 refresh_portal=True 刷新 1 次并透传单策略 account_keys
+            with (
+                patch.object(ws_mod, "_refresh_paper_portal", wraps=ws_mod._refresh_paper_portal) as spy_refresh,
+                patch("strategies.runner.fetch_market_context", return_value=None),
+            ):
+                execute_confirm(
+                    settings,
+                    "demo_momentum_liquid",
+                    confirm_day,
+                    draft_run_id=d2["run_id"],
+                    auto_sim=False,
+                    export_html=True,
+                    fetcher=_mock_fetcher,
+                    now=datetime(2026, 11, 25, 9, 27, tzinfo=SHANGHAI),
+                )
+                self.assertEqual(spy_refresh.call_count, 1)
+                self.assertEqual(spy_refresh.call_args.kwargs.get("account_keys"), [("demo_momentum_liquid", "1.0.0")])
+
+            # 5) execute_account_mark(refresh_portal=False) 跳过门户刷新
+            with patch.object(ws_mod, "_refresh_paper_portal", wraps=ws_mod._refresh_paper_portal) as spy_refresh:
+                execute_account_mark(
+                    settings,
+                    "demo_momentum_liquid",
+                    confirm_day,
+                    refresh_portal=False,
+                    fetcher=_mock_fetcher,
+                    now=datetime(2026, 11, 25, 16, 0, tzinfo=SHANGHAI),
+                )
+                self.assertEqual(spy_refresh.call_count, 0)
+
+            # 6) CLI --no-refresh-portal（run draft / run confirm）与 MCP refresh_portal=false / 默认向后兼容
+            with (
+                patch.object(ws_mod, "_refresh_paper_portal", wraps=ws_mod._refresh_paper_portal) as spy_refresh,
+                patch("entry.workspace.data_fetch", side_effect=_mock_fetcher),
+                patch("strategies.runner.data_fetch", side_effect=_mock_fetcher),
+                patch("strategies.runner.fetch_market_context", return_value=None),
+            ):
+                buf_cli = io.StringIO()
+                with redirect_stdout(buf_cli):
+                    rc_d = cli_main([
+                        "--root", str(root), "run", "draft", "demo_momentum_liquid",
+                        "--date", draft_day, "--export-report", "--no-refresh-portal", "--json",
+                    ])
+                self.assertEqual(rc_d, 0)
+                cli_draft_id = json.loads(buf_cli.getvalue())["run_id"]
+
+                buf_cli2 = io.StringIO()
+                with redirect_stdout(buf_cli2):
+                    rc_c = cli_main([
+                        "--root", str(root), "run", "confirm", "demo_momentum_liquid",
+                        "--date", confirm_day, "--draft-run-id", cli_draft_id,
+                        "--auto-sim", "--export-report", "--no-refresh-portal", "--json",
+                    ])
+                self.assertEqual(rc_c, 0)
+                self.assertEqual(spy_refresh.call_count, 0)
+
+            server = QuantMCPServer(
+                settings=settings,
+                fetcher=_mock_fetcher,
+                now_provider=lambda: datetime(2026, 11, 25, 16, 0, tzinfo=SHANGHAI),
+            )
+            with (
+                patch.object(ws_mod, "_refresh_paper_portal", wraps=ws_mod._refresh_paper_portal) as spy_refresh,
+                patch("strategies.runner.fetch_market_context", return_value=None),
+            ):
+                r_d_no = server.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 301,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "quant_run_draft",
+                        "arguments": {
+                            "strategy_id": "demo_momentum_liquid",
+                            "as_of_date": draft_day,
+                            "mark_account": True,
+                            "export_report": True,
+                            "refresh_portal": False,
+                        },
+                    },
+                })
+                assert r_d_no is not None and not r_d_no["result"]["isError"]
+                raw_d = r_d_no["result"]["content"][0]["text"]
+                self.assertNotIn(str(root), raw_d)
+                self.assertNotIn(secret_tok, raw_d)
+                mcp_draft_id = json.loads(raw_d)["run_id"]
+
+                r_c_no = server.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 302,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "quant_run_confirm",
+                        "arguments": {
+                            "strategy_id": "demo_momentum_liquid",
+                            "as_of_date": confirm_day,
+                            "draft_run_id": mcp_draft_id,
+                            "auto_sim": True,
+                            "export_report": True,
+                            "refresh_portal": False,
+                        },
+                    },
+                })
+                assert r_c_no is not None and not r_c_no["result"]["isError"]
+                raw_c = r_c_no["result"]["content"][0]["text"]
+                self.assertNotIn(str(root), raw_c)
+                self.assertNotIn(secret_tok, raw_c)
+                self.assertEqual(spy_refresh.call_count, 0)
+
+                # 默认省略 refresh_portal -> 向后兼容刷新 1 次
+                r_d_def = server.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 303,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "quant_run_draft",
+                        "arguments": {
+                            "strategy_id": "demo_momentum_liquid",
+                            "as_of_date": draft_day,
+                            "mark_account": True,
+                            "export_report": True,
+                        },
+                    },
+                })
+                assert r_d_def is not None and not r_d_def["result"]["isError"]
+                self.assertEqual(spy_refresh.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
