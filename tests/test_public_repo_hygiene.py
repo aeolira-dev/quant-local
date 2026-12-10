@@ -3,12 +3,32 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import unittest
 
 from core.config import SOURCE_ROOT
 
 _SKIP_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", "target", ".pytest_cache", ".mypy_cache"})
 _TEXT_SUFFIXES = frozenset({".py", ".md", ".toml", ".json", ".txt", ".yml", ".yaml", ".rs", ".ps1", ".sh"})
+
+
+def _git_visible_rel_paths(root: Path) -> set[str] | None:
+    if not (root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return {ln.strip() for ln in proc.stdout.splitlines() if ln.strip()}
 
 # 动态拼接敏感词以避免门禁测试文件本身命中纯文本扫描
 _FORBIDDEN_TOKENS: tuple[str, ...] = (
@@ -38,8 +58,14 @@ _FORBIDDEN_PATHS: tuple[str, ...] = (
 
 
 def _iter_public_text_files(root: Path) -> list[Path]:
+    git_visible = _git_visible_rel_paths(root)
     files: list[Path] = []
-    for p in root.rglob("*"):
+    candidates = (
+        [root / rel for rel in sorted(git_visible)]
+        if git_visible is not None
+        else list(root.rglob("*"))
+    )
+    for p in candidates:
         if any(part in _SKIP_DIRS for part in p.parts):
             continue
         if not p.is_file():

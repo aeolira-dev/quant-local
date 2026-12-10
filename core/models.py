@@ -162,6 +162,7 @@ class FactorValue:
         *,
         as_of: datetime | None = None,
         source: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> FactorValue:
         """为已校验的有限浮点因子值提供轻量快速构造入口（跳过重复类型校验）。"""
         obj = _OBJ_NEW(cls)
@@ -174,7 +175,7 @@ class FactorValue:
                 "as_of": as_of,
                 "missing_reason": None,
                 "source": source,
-                "details": {},
+                "details": details if details is not None else {},
             },
         )
         return obj

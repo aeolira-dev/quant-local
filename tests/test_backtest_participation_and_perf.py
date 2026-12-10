@@ -459,6 +459,28 @@ class TestPrecomputedStoreAndMultiFeeReuse(unittest.TestCase):
         self.assertEqual(popped_count, len(draft_days))
         self.assertEqual(len(store), 0)
 
+    def test_wrap_precomputed_restores_log_market_cap_and_bm_details(self) -> None:
+        import math
+        from backtest.engine import _wrap_day_precomputed_factors
+
+        mv_cny = 12_500_000_000.0
+        pb_val = 2.5
+        wrapped = _wrap_day_precomputed_factors(
+            "2025-01-06",
+            {
+                "log_market_cap": {"000001.SZ": round(math.log(mv_cny), 6)},
+                "book_to_market": {"000001.SZ": round(1.0 / pb_val, 6)},
+            },
+        )
+        assert wrapped is not None
+        fv_lmv = wrapped["log_market_cap"]["000001.SZ"]
+        self.assertIn("total_mv_cny", fv_lmv.details)
+        self.assertAlmostEqual(fv_lmv.details["total_mv_cny"] / mv_cny, 1.0, places=5)
+        self.assertEqual(fv_lmv.details["trade_date"], "2025-01-06")
+        fv_bm = wrapped["book_to_market"]["000001.SZ"]
+        self.assertAlmostEqual(fv_bm.details["pb"], pb_val, places=3)
+        self.assertEqual(fv_bm.details["trade_date"], "2025-01-06")
+
     def test_multi_fee_signal_reuse_zero_cent_parity_and_single_screen_call(self) -> None:
         panel = self._build_synthetic_panel(n_days=60)
         start_d, end_d = panel.trading_days[25], panel.trading_days[-1]

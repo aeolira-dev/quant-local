@@ -448,7 +448,53 @@ def _wrap_day_precomputed_factors(
     out: dict[str, dict[str, FactorValue]] = {}
     for fid, sym_map in day_floats.items():
         unit = units_map.get(fid) or _ALL_PRECOMPUTABLE_FACTOR_UNITS[fid]
-        if callable(from_trusted):
+        if fid == "log_market_cap":
+            if callable(from_trusted):
+                out[fid] = {
+                    sym: from_trusted(
+                        val,
+                        unit,
+                        as_of=as_of_dt,
+                        source="backtest_pit",
+                        details={"total_mv_cny": round(math.exp(val), 2), "trade_date": day_iso},
+                    )
+                    for sym, val in sym_map.items()
+                }
+            else:
+                out[fid] = {
+                    sym: FactorValue(
+                        value=val,
+                        unit=unit,
+                        as_of=as_of_dt,
+                        source="backtest_pit",
+                        details={"total_mv_cny": round(math.exp(val), 2), "trade_date": day_iso},
+                    )
+                    for sym, val in sym_map.items()
+                }
+        elif fid == "book_to_market":
+            if callable(from_trusted):
+                out[fid] = {
+                    sym: from_trusted(
+                        val,
+                        unit,
+                        as_of=as_of_dt,
+                        source="backtest_pit",
+                        details={"pb": round(1.0 / val, 4) if val > 0.0 else None, "trade_date": day_iso},
+                    )
+                    for sym, val in sym_map.items()
+                }
+            else:
+                out[fid] = {
+                    sym: FactorValue(
+                        value=val,
+                        unit=unit,
+                        as_of=as_of_dt,
+                        source="backtest_pit",
+                        details={"pb": round(1.0 / val, 4) if val > 0.0 else None, "trade_date": day_iso},
+                    )
+                    for sym, val in sym_map.items()
+                }
+        elif callable(from_trusted):
             out[fid] = {
                 sym: from_trusted(val, unit, as_of=as_of_dt, source="backtest_pit")
                 for sym, val in sym_map.items()
