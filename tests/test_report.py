@@ -1657,10 +1657,14 @@ class BacktestCausalDiagnosisAndAttributionTests(unittest.TestCase):
         self.assertIn("第一大拒单原因为「涨停无法买入」", html_out)
         self.assertIn("盈利高度依赖少数牛股", html_out)
         self.assertIn("存在显著弱势年份或逆风市场环境", html_out)
-        # 人工投研备注合并去重
+        # 人工投研备注合并去重（标准化规格名片与一页诊断卡各展示 1 次，均无重复条目）
+        self.assertEqual(view.manual_notes["pros"].count("来自 META 的人工亮点"), 1)
         self.assertIn("来自 config.toml 的人工亮点", html_out)
         self.assertIn("来自 META 的人工亮点", html_out)
-        self.assertEqual(html_out.count("来自 META 的人工亮点"), 1)
+        spec_slice = html_out[html_out.index('id="sec-spec-card"') : html_out.index('id="sec-overview"')]
+        diag_slice = html_out[html_out.index('id="sec-diagnosis"') : html_out.index('id="sec-summary"')]
+        self.assertEqual(spec_slice.count("来自 META 的人工亮点"), 1)
+        self.assertEqual(diag_slice.count("来自 META 的人工亮点"), 1)
         self.assertIn("来自 config.toml 的人工提示风险", html_out)
         self.assertIn("震荡与小盘成长优先", html_out)
         self.assertIn("来自 META 的投研备注", html_out)
@@ -1935,6 +1939,475 @@ class BacktestCausalDiagnosisAndAttributionTests(unittest.TestCase):
             self.assertNotIn(sub_href, jump_slice)
         self.assertIn(".jump-links a,.btn-toggle-audit{display:inline-flex;", html_out)
         self.assertIn("const openAndScroll =", html_out)
+
+
+class UnifiedSpecCardAndHierarchyReportTests(unittest.TestCase):
+    @staticmethod
+    def _weekdays(start_iso: str, end_iso: str) -> list[str]:
+        cur = date.fromisoformat(start_iso)
+        end = date.fromisoformat(end_iso)
+        out: list[str] = []
+        while cur <= end:
+            if cur.weekday() < 5:
+                out.append(cur.isoformat())
+            cur += timedelta(days=1)
+        return out
+
+    def test_unified_spec_card_auto_extract_manual_override_and_hero_position(self) -> None:
+        from report.backtest_report import build_backtest_report_view, render_backtest_report_html
+
+        days = self._weekdays("2024-01-02", "2024-06-28")
+        init_cents = 100_000_000
+        nav_series = [
+            {
+                "trading_day": d,
+                "equity_cents": int(round(init_cents * (1.0 + 0.002 * i))),
+                "total_return_pct": round(0.2 * i, 4),
+                "positions_count": 10,
+            }
+            for i, d in enumerate(days)
+        ]
+        payload = {
+            "backtest_id": "bt_spec_auto_01",
+            "strategy_id": "demo_spec_auto",
+            "strategy_name": "参数自动提取示例",
+            "strategy_category": "multifactor",
+            "mode": "strategy_reuse",
+            "backend": "python",
+            "execution_price_mode": "close",
+            "start_date": days[0],
+            "end_date": days[-1],
+            "trading_days": len(days),
+            "initial_cash_cents": init_cents,
+            "fees": {"slippage_bps": 10.0},
+            "params": {
+                "boards": ["main", "cyb"],
+                "exclude_bj": True,
+                "exclude_st": True,
+                "min_float_mv": 30e8,
+                "min_amount_mean_20d": 1.5e8,
+                "max_positions": 15,
+                "single_weight_pct": 6.5,
+                "rebalance_every_n_days": 5,
+                "use_ema_timing": True,
+                "benchmark_index": "000300.SH",
+                "ema_window": 120,
+                "floor_position_ratio": 0.4,
+                "stop_loss_pct": -0.08,
+            },
+            "metrics": {
+                "total_return_pct": 25.0,
+                "annualized_return_pct": 42.0,
+                "max_drawdown_pct": 38.5,
+                "max_underwater_days": 90,
+                "sharpe_ratio": 1.35,
+                "bilateral_annualized_turnover_pct": 1650.0,
+                "filled_orders_count": 40,
+                "rejected_orders_count": 2,
+            },
+            "benchmarks": [],
+            "nav_series": nav_series,
+            "trades": [],
+            "generated_at": "2026-01-10T10:00:00+08:00",
+        }
+        smeta = {
+            "schedule": {"draft": "post_close", "confirm": "pre_close_1448"},
+            "datasets": ["daily_bars", "financial_ttm"],
+            "description": "变体自身参数化说明",
+        }
+
+        # 1) 未手工配置 config.toml 字段：从 params + META 自动翻译生成 1/2/3，并显式标明「待补充实测容量边界」
+        view_auto = build_backtest_report_view(payload, strategy_meta=smeta)
+        html_auto = render_backtest_report_html(view_auto, include_site_nav=False)
+        assert view_auto.spec_card is not None
+        self.assertEqual([it.index for it in view_auto.spec_card.items], [1, 2, 3, 4, 5, 6])
+        item_map = {it.key: it for it in view_auto.spec_card.items}
+        self.assertIn("沪深主板", item_map["pool_scope"].text)
+        self.assertIn("排除北交所", item_map["pool_scope"].text)
+        self.assertIn("30 亿元", item_map["pool_scope"].text)
+        self.assertIn("1.5 亿元", item_map["pool_scope"].text)
+        self.assertIn("PIT 财报排雷", item_map["pool_scope"].text)
+        self.assertIn("目标持仓 15 只", item_map["capacity_tier"].text)
+        self.assertIn("单票上限 6.5%", item_map["capacity_tier"].text)
+        self.assertIn("每 5 交易日调仓", item_map["capacity_tier"].text)
+        self.assertIn("14:48", item_map["capacity_tier"].text)
+        self.assertIn("待补充实测容量边界", item_map["capacity_tier"].text)
+        self.assertIn("启用大盘择时", item_map["timing_risk_rule"].text)
+        self.assertIn("000300.SH", item_map["timing_risk_rule"].text)
+        self.assertIn("EMA120", item_map["timing_risk_rule"].text)
+        self.assertIn("个股硬止损 -8%", item_map["timing_risk_rule"].text)
+        # 自动从规则体检兜底缺点，并显式提醒待补充禁用边界
+        self.assertIn("规则体检硬伤", item_map["cons_banned_scope"].text)
+        self.assertIn("待补充实测容量边界", item_map["cons_banned_scope"].text)
+
+        # 首屏 Hero 标题卡片紧下方、KPI 卡片正上方
+        pos_hero_end = html_auto.index("</header>")
+        pos_spec = html_auto.index('id="sec-spec-card"')
+        pos_kpi = html_auto.index('id="sec-overview"')
+        self.assertLess(pos_hero_end, pos_spec)
+        self.assertLess(pos_spec, pos_kpi)
+        for n in range(1, 7):
+            self.assertIn(f'data-spec-item="{n}"', html_auto)
+
+        # 2) config.toml 人工覆写优先生效
+        fam_override = {
+            "pool_scope": ["人工覆盖：仅沪深主板+创业板，排除科创与北交所"],
+            "capacity_tier": ["人工覆盖：持仓15只等权，实盘安全容量2000万元以内"],
+            "timing_risk_rule": ["人工覆盖：沪深300均线择时+个股8%硬止损"],
+            "regime_fit": ["中小盘震荡轮动"],
+            "pros": ["人工覆盖：回撤可控且超额稳定"],
+            "cons": ["人工覆盖：单边微盘流动性踩踏承压"],
+            "banned_scope": ["人工覆盖：禁止用于微盘低流动性池"],
+            "verdict_status": "系列首选主力",
+        }
+        view_man = build_backtest_report_view(payload, strategy_meta=smeta, family_config=fam_override)
+        assert view_man.spec_card is not None
+        man_map = {it.key: it for it in view_man.spec_card.items}
+        self.assertEqual(man_map["pool_scope"].source_tag, "人工标注")
+        self.assertIn("人工覆盖：仅沪深主板+创业板", man_map["pool_scope"].text)
+        self.assertFalse(man_map["capacity_tier"].is_missing)
+        self.assertIn("实盘安全容量2000万元以内", man_map["capacity_tier"].text)
+        self.assertEqual(man_map["timing_risk_rule"].source_tag, "人工标注")
+        self.assertIn("人工覆盖：禁止用于微盘低流动性池", man_map["cons_banned_scope"].text)
+        self.assertFalse(man_map["cons_banned_scope"].is_missing)
+        self.assertEqual(man_map["verdict_status"].text, "系列首选主力")
+        self.assertEqual(man_map["verdict_status"].badge_cls, "b-pass")
+
+    def test_primary_benchmark_matches_benchmark_index_and_raw_sdesc_prefers_meta(self) -> None:
+        from report.backtest_report import (
+            _pick_primary_benchmark,
+            build_backtest_report_view,
+            render_backtest_report_html,
+        )
+
+        benches = [
+            {
+                "board_code": "H00852.CSI",
+                "name": "中证1000全收益",
+                "total_return_pct": 10.0,
+                "annualized_return_pct": 5.0,
+                "excess_annualized_return_pct": 12.0,
+                "information_ratio": 0.9,
+                "is_price_index": False,
+            },
+            {
+                "board_code": "H00300.CSI",
+                "name": "沪深300全收益",
+                "total_return_pct": 18.0,
+                "annualized_return_pct": 9.0,
+                "excess_annualized_return_pct": 8.0,
+                "information_ratio": 1.1,
+                "is_price_index": False,
+            },
+            {
+                "board_code": "000300.SH",
+                "name": "沪深300价格指数",
+                "total_return_pct": 15.0,
+                "annualized_return_pct": 7.5,
+                "excess_annualized_return_pct": 9.5,
+                "information_ratio": 1.0,
+                "is_price_index": True,
+            },
+        ]
+        # 未指定 benchmark_index 时保持默认中证 1000 全收益优先
+        pb_default = _pick_primary_benchmark(benches)
+        assert pb_default is not None
+        self.assertEqual(pb_default["board_code"], "H00852.CSI")
+
+        # 策略参数指定 benchmark_index = 000300.SH 时优先匹配 H00300.CSI，缺失全收益时再回退 000300.SH
+        pb_300 = _pick_primary_benchmark(benches, params={"benchmark_index": "000300.SH"})
+        assert pb_300 is not None
+        self.assertEqual(pb_300["board_code"], "H00300.CSI")
+        pb_300_price_only = _pick_primary_benchmark([benches[0], benches[2]], params={"benchmark_index": "000300.SH"})
+        assert pb_300_price_only is not None
+        self.assertEqual(pb_300_price_only["board_code"], "000300.SH")
+
+        # 单份详报优先显示具体变体自己的 META["description"]，不被 family_desc 覆盖
+        days = self._weekdays("2024-01-02", "2024-12-31")
+        nav_series = [
+            {"trading_day": d, "equity_cents": 100_000_000 + i * 100_000, "total_return_pct": round(i * 0.1, 4)}
+            for i, d in enumerate(days)
+        ]
+        payload = {
+            "backtest_id": "bt_300_meta_desc",
+            "strategy_id": "demo_300_var_a",
+            "strategy_name": "沪深300趋势变体A",
+            "strategy_category": "timing_rotation",
+            "mode": "strategy_reuse",
+            "backend": "python",
+            "execution_price_mode": "close",
+            "start_date": days[0],
+            "end_date": days[-1],
+            "trading_days": len(days),
+            "initial_cash_cents": 100_000_000,
+            "fees": {"slippage_bps": 10.0},
+            "params": {"benchmark_index": "000300.SH", "ema_window": 60},
+            "metrics": {"total_return_pct": 22.0, "annualized_return_pct": 22.0, "max_drawdown_pct": 9.5},
+            "benchmarks": benches,
+            "nav_series": nav_series,
+            "trades": [],
+            "generated_at": "2026-01-10T10:00:00+08:00",
+        }
+        bench_bars = {
+            "H00300.CSI": [{"trade_date": d, "close": 4000.0 + i * 2.0} for i, d in enumerate(days)],
+            "H00852.CSI": [{"trade_date": d, "close": 5000.0 + i * 1.0} for i, d in enumerate(days)],
+        }
+        smeta = {"description": "变体A专属说明：锚定沪深300 EMA60 控仓"}
+        fam_cfg = {
+            "family_id": "demo_300_fam",
+            "family_name": "沪深300择时家族",
+            "family_desc": "家族级母框架总述（应留给家族专页展示）",
+            "variant_label": "变体A · EMA60",
+        }
+        view = build_backtest_report_view(
+            payload,
+            strategy_meta=smeta,
+            family_config=fam_cfg,
+            benchmark_bars_by_code=bench_bars,
+        )
+        self.assertEqual(view.primary_benchmark["board_code"], "H00300.CSI")
+        self.assertEqual(view.attribution_bench_code, "H00300.CSI")
+        self.assertEqual(view.strategy_desc, "变体A专属说明：锚定沪深300 EMA60 控仓")
+        self.assertEqual(view.family_desc, "家族级母框架总述（应留给家族专页展示）")
+        html_out = render_backtest_report_html(view, include_site_nav=False)
+        self.assertIn("相对主基准年化超额（沪深300全收益）", html_out)
+        self.assertIn("变体A专属说明：锚定沪深300 EMA60 控仓", html_out)
+        self.assertNotIn("家族级母框架总述（应留给家族专页展示）", html_out)
+
+    def test_family_and_category_pages_generation_variant_table_overlay_svg_and_zero_leaks(self) -> None:
+        from core.config import load_settings
+        from report.backtest_report import export_backtest_hub, export_backtest_report
+        from report.sanitize import build_sanitize_context, find_leaks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for sub in ("data/backtests", "data/backtests/reports", "reports", "runs", "accounts", "factors", "strategies"):
+                (root / sub).mkdir(parents=True, exist_ok=True)
+            (root / "config.toml").write_text(
+                (
+                    "[strategy_categories]\n"
+                    'timing_rotation = "择时与轮动"\n'
+                    "\n"
+                    "[strategy_families.alpha_series]\n"
+                    'family_name = "示例多因子系列"\n'
+                    'family_desc = "母框架采用等权复合打分与缓冲区降换手"\n'
+                    'category = "multifactor"\n'
+                    'pool_scope = "沪深主板+双创（排除北交所/ST），流通市值>=30亿"\n'
+                    'capacity_tier = "目标持仓20只等权，每5日调仓，参考容量2000万"\n'
+                    'timing_risk_rule = "默认无大盘择时，衍生版叠加沪深300均线控仓"\n'
+                    'pros = ["震荡轮动期超额稳健"]\n'
+                    'cons = ["极端流动性踩踏期回撤较大"]\n'
+                    'banned_scope = "禁止套用于10亿以下微盘"\n'
+                    'verdict_status = "主力推荐"\n'
+                    "\n"
+                    "[strategy_families.alpha_series.variants.strat_v1]\n"
+                    'variant_label = "标准20股主力"\n'
+                    "variant_order = 10\n"
+                    "\n"
+                    "[strategy_families.alpha_series.variants.strat_v2]\n"
+                    'variant_label = "均线控仓对照"\n'
+                    "is_extension = true\n"
+                    "variant_order = 20\n"
+                    'variant_diff = "增加EMA120大盘择时与40%保底仓位"\n'
+                    'cons = ["强趋势单边牛市踏空弹性"]\n'
+                    "\n"
+                    "[strategy_families.alpha_series.variants.strat_v3]\n"
+                    'variant_label = "日频高频旧版"\n'
+                    "is_extension = true\n"
+                    "variant_order = 30\n"
+                    'verdict_status = "已淘汰"\n'
+                    'cons = ["双边换手过高，2x滑点显著衰减"]\n'
+                ),
+                encoding="utf-8",
+            )
+            settings = load_settings(root)
+            days = self._weekdays("2024-01-02", "2024-04-30")
+
+            def _make_bt(
+                bid: str,
+                sid: str,
+                name: str,
+                cat: str,
+                params: dict,
+                ann: float,
+                mdd: float,
+                sharpe: float,
+                slip: float,
+                slope: float,
+            ) -> dict:
+                nav_s = [
+                    {
+                        "trading_day": d,
+                        "equity_cents": int(round(100_000_000 * (1.0 + slope * i - (0.04 if 20 <= i <= 30 else 0.0)))),
+                        "total_return_pct": round((slope * i) * 100.0, 4),
+                    }
+                    for i, d in enumerate(days)
+                ]
+                return {
+                    "backtest_id": bid,
+                    "strategy_id": sid,
+                    "strategy_name": name,
+                    "strategy_category": cat,
+                    "mode": "strategy_reuse",
+                    "backend": "python",
+                    "execution_price_mode": "open",
+                    "start_date": days[0],
+                    "end_date": days[-1],
+                    "trading_days": len(days),
+                    "initial_cash_cents": 100_000_000,
+                    "fees": {"slippage_bps": slip},
+                    "params": params,
+                    "metrics": {
+                        "total_return_pct": round(ann * 0.35, 2),
+                        "annualized_return_pct": ann,
+                        "max_drawdown_pct": mdd,
+                        "max_drawdown_recovery_days": 14,
+                        "max_underwater_days": 22,
+                        "sharpe_ratio": sharpe,
+                        "sortino_ratio": round(sharpe * 1.2, 2),
+                        "calmar_ratio": round(ann / max(mdd, 1.0), 2),
+                        "bilateral_annualized_turnover_pct": 680.0 if slip <= 10 else 1900.0,
+                    },
+                    "benchmarks": [
+                        {
+                            "board_code": "H00852.CSI",
+                            "name": "中证1000全收益",
+                            "excess_annualized_return_pct": ann - 5.0,
+                            "information_ratio": 1.15,
+                            "is_price_index": False,
+                        }
+                    ],
+                    "nav_series": nav_s,
+                    "generated_at": "2026-01-12T10:00:00+08:00",
+                }
+
+            bt1 = _make_bt(
+                "bt_a_v1_1x",
+                "strat_v1",
+                "标准20股",
+                "multifactor",
+                {"max_positions": 20, "rebalance_every_n_days": 5, "use_ema_timing": False},
+                26.0,
+                16.5,
+                1.45,
+                10.0,
+                0.0025,
+            )
+            bt1_2x = _make_bt(
+                "bt_a_v1_2x",
+                "strat_v1",
+                "标准20股",
+                "multifactor",
+                {"max_positions": 20, "rebalance_every_n_days": 5, "use_ema_timing": False},
+                23.2,
+                17.1,
+                1.30,
+                20.0,
+                0.0022,
+            )
+            bt2 = _make_bt(
+                "bt_a_v2_1x",
+                "strat_v2",
+                "均线控仓",
+                "multifactor",
+                {"max_positions": 20, "rebalance_every_n_days": 5, "use_ema_timing": True, "ema_window": 120},
+                19.5,
+                9.8,
+                1.52,
+                10.0,
+                0.0018,
+            )
+            bt3 = _make_bt(
+                "bt_a_v3_1x",
+                "strat_v3",
+                "日频旧版",
+                "multifactor",
+                {"max_positions": 10, "rebalance_every_n_days": 1, "use_ema_timing": False},
+                11.0,
+                28.0,
+                0.62,
+                10.0,
+                0.0009,
+            )
+            bt_rot = _make_bt(
+                "bt_rot_1x",
+                "strat_rot",
+                "行业轮动示例",
+                "timing_rotation",
+                {"max_positions": 5, "rebalance_every_n_days": 10, "benchmark_index": "000300.SH"},
+                18.0,
+                14.0,
+                1.20,
+                10.0,
+                0.0016,
+            )
+            smeta_map = {
+                "strat_v1": {"name": "标准20股", "category": "multifactor", "factors": ["f_val", "f_mom"]},
+                "strat_v2": {"name": "均线控仓", "category": "multifactor", "factors": ["f_val", "f_mom"]},
+                "strat_v3": {"name": "日频旧版", "category": "multifactor", "factors": ["f_val", "f_mom"]},
+                "strat_rot": {"name": "行业轮动示例", "category": "timing_rotation", "factors": ["f_trend"]},
+            }
+            for b in (bt1, bt1_2x, bt2, bt3, bt_rot):
+                export_backtest_report(settings, b, strategy_meta=smeta_map[b["strategy_id"]], overwrite=True)
+
+            hub_exp = export_backtest_hub(
+                settings,
+                backtests=[bt1, bt1_2x, bt2, bt3, bt_rot],
+                multifactor_studies=[],
+                strategy_meta=smeta_map,
+            )
+            self.assertEqual(hub_exp.family_pages_count, 2)
+            self.assertEqual(hub_exp.category_pages_count, 2)
+
+            fam_path = root / "data" / "backtests" / "families" / "alpha_series.html"
+            cat_mf_path = root / "data" / "backtests" / "categories" / "multifactor.html"
+            cat_rot_path = root / "data" / "backtests" / "categories" / "timing_rotation.html"
+            self.assertTrue(fam_path.is_file())
+            self.assertTrue(cat_mf_path.is_file())
+            self.assertTrue(cat_rot_path.is_file())
+
+            ctx = build_sanitize_context(settings, include_account_amounts=False)
+
+            # 校验策略家族专页：统一6项名片、全变体优缺点对照表（含核心+对照+淘汰）、2x压测、SVG叠加图、零外链、零泄漏
+            fam_html = fam_path.read_text(encoding="utf-8")
+            self.assertEqual(find_leaks(fam_html, ctx), [])
+            self.assertIn('data-spec-card="unified"', fam_html)
+            self.assertLess(fam_html.index("</header>"), fam_html.index('id="sec-spec-card"'))
+            self.assertIn("母框架采用等权复合打分与缓冲区降换手", fam_html)
+            self.assertIn("标准20股主力", fam_html)
+            self.assertIn("均线控仓对照", fam_html)
+            self.assertIn("日频高频旧版", fam_html)
+            self.assertIn("row-retired", fam_html)
+            self.assertIn("已淘汰", fam_html)
+            self.assertIn("增加EMA120大盘择时与40%保底仓位", fam_html)
+            self.assertIn("强趋势单边牛市踏空弹性", fam_html)
+            self.assertIn("2×滑点(20bp)", fam_html)
+            self.assertIn('href="../reports/bt_a_v1_1x.html">查看详报 →</a>', fam_html)
+            self.assertIn('href="../categories/multifactor.html"', fam_html)
+            self.assertIn('id="sec-family-overlay"', fam_html)
+            self.assertIn('data-sync-group="fam-nav-dd"', fam_html)
+            ov_charts = [
+                json.loads(m)
+                for m in re.findall(r'<script type="application/json" class="chart-data">(.*?)</script>', fam_html, re.S)
+            ]
+            self.assertEqual(len(ov_charts), 2)
+            self.assertEqual(len(ov_charts[0]["series"]), 3)
+            parser_fam = _SectionAndAssetParser()
+            parser_fam.feed(fam_html)
+            self.assertEqual(parser_fam.external_urls, [])
+
+            # 校验大分类独立总览页：简要统一名片、家族卡片、适用池子与缺点摘要、进入策略家族专页按钮、零外链、零泄漏
+            cat_html = cat_mf_path.read_text(encoding="utf-8")
+            self.assertEqual(find_leaks(cat_html, ctx), [])
+            self.assertIn('class="spec-card spec-card-compact"', cat_html)
+            self.assertLess(cat_html.index("</header>"), cat_html.index('id="sec-spec-card"'))
+            self.assertIn("示例多因子系列", cat_html)
+            self.assertIn("1. 适用池子：", cat_html)
+            self.assertIn("5. 核心缺点与禁用边界：", cat_html)
+            self.assertIn('href="../families/alpha_series.html">进入策略家族专页 →</a>', cat_html)
+            parser_cat = _SectionAndAssetParser()
+            parser_cat.feed(cat_html)
+            self.assertEqual(parser_cat.external_urls, [])
 
 
 if __name__ == "__main__":

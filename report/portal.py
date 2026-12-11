@@ -23,9 +23,13 @@ from report.backtest_report import (
     DEFAULT_BACKTEST_HUB_FILENAME,
     ExportedBacktestHub,
     build_backtest_hub_view,
+    category_page_filename,
+    default_backtest_categories_dir,
+    default_backtest_families_dir,
     default_backtest_reports_dir,
     default_backtests_dir,
     export_backtest_hub,
+    family_page_filename,
     get_backtest_hub_provider,
     get_strategy_meta_from_provider,
 )
@@ -159,6 +163,8 @@ def build_root_portal_data(
 
     hub_dir = default_backtests_dir(settings)
     bt_rep_dir = default_backtest_reports_dir(settings)
+    fam_dir = default_backtest_families_dir(settings)
+    cat_dir = default_backtest_categories_dir(settings)
     mf_rep_dir = (settings.path("data") / "research" / "multifactor_reports").expanduser().resolve()
     hub_view = build_backtest_hub_view(
         settings,
@@ -200,16 +206,48 @@ def build_root_portal_data(
             }
         )
 
-    cat_pills = [
-        {
-            "code": tab.code,
-            "slug": tab.slug,
-            "label": tab.label,
-            "count": tab.count,
-            "href": f"{hub_href}#{tab.slug}",
-        }
-        for tab in hub_view.category_tabs
-    ]
+    cat_pills: list[dict[str, Any]] = []
+    for tab in hub_view.category_tabs:
+        cat_fn = tab.category_page_filename or category_page_filename(tab.code)
+        cat_file = cat_dir / cat_fn
+        cat_href = (
+            rel_href(eff_root, cat_file)
+            if cat_file.is_file()
+            else f"{hub_href}#{tab.slug}"
+        ) or f"{hub_href}#{tab.slug}"
+        cat_pills.append(
+            {
+                "code": tab.code,
+                "slug": tab.slug,
+                "label": tab.label,
+                "count": tab.count,
+                "href": cat_href,
+                "has_category_page": cat_file.is_file(),
+            }
+        )
+
+    family_shortcuts: list[dict[str, Any]] = []
+    for grp in hub_view.family_groups:
+        if len(family_shortcuts) >= 8:
+            break
+        fam_fn = grp.family_page_filename or family_page_filename(grp.family_id)
+        fam_file = fam_dir / fam_fn
+        fam_href = rel_href(eff_root, fam_file) if fam_file.is_file() else hub_href
+        rep = grp.representative_row
+        family_shortcuts.append(
+            {
+                "family_id": grp.family_id,
+                "family_name": grp.family_name,
+                "category_label": grp.category_label,
+                "core_count": len(grp.core_rows),
+                "extension_count": len(grp.extension_rows),
+                "variant_count": len(grp.all_rows),
+                "ann_return_pct": rep.ann_return_pct if rep is not None else grp.best_ann_return_pct,
+                "max_drawdown_pct": rep.max_drawdown_pct if rep is not None else grp.best_max_drawdown_pct,
+                "href": fam_href,
+                "has_family_page": fam_file.is_file(),
+            }
+        )
 
     dash_data = (
         dashboard_data
@@ -259,6 +297,7 @@ def build_root_portal_data(
             "with_report_count": hub_view.with_report_count,
             "latest_created_at": hub_view.latest_created_at,
             "categories": cat_pills,
+            "families": family_shortcuts,
             "recent_items": recent_bt,
         },
         "paper_center": {
@@ -309,6 +348,9 @@ header.hero .meta b{{color:#fff}}
 .cat-pill{{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;border:1px solid #cbd5e1;background:#f8fafc;color:var(--ink2);font-size:12px;font-weight:700;text-decoration:none}}
 .cat-pill:hover{{border-color:#2563eb;color:#1d4ed8;background:#eff6ff}}
 .cat-pill b{{color:var(--ink3);font-weight:700}}
+.fam-pill{{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:8px;border:1px solid #bfdbfe;background:#eff6ff;color:#1e3a8a;font-size:12px;font-weight:700;text-decoration:none}}
+.fam-pill:hover{{border-color:#2563eb;background:#dbeafe;color:#1d4ed8}}
+.fam-pill .fp-meta{{font-size:11px;font-weight:600;color:#475569}}
 .list-title{{font-size:12.5px;font-weight:800;color:var(--ink3);letter-spacing:.4px;margin-top:2px}}
 .item-list{{list-style:none;display:flex;flex-direction:column;gap:7px}}
 .item-row{{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 11px;border-radius:8px;border:1px solid #eef2f7;background:#fafbfd}}
@@ -341,8 +383,23 @@ def render_root_portal_html(data: Mapping[str, Any]) -> str:
     nav_html = render_site_nav("", active="home")
 
     cat_pills_html = "".join(
-        f'<a class="cat-pill" href="{_esc(c["href"])}">{_esc(c["label"])} <b>{c["count"]}</b></a>'
+        f'<a class="cat-pill" href="{_esc(c["href"])}" title="进入大分类独立总览页">'
+        f'{_esc(c["label"])} <b>{c["count"]}</b> →</a>'
         for c in bt.get("categories") or ()
+    )
+
+    fam_pills_html = "".join(
+        f'<a class="fam-pill" href="{_esc(f["href"])}" title="进入策略家族专页对比全部变体">'
+        f'{_esc(f["family_name"])} '
+        f'<span class="fp-meta">{_esc(f["category_label"])} · {f["variant_count"]} 版 →</span></a>'
+        for f in bt.get("families") or ()
+        if f.get("href")
+    )
+    fam_section_html = (
+        '    <div class="list-title">策略家族专页直达（查看统一规格名片与全变体优缺点横评）</div>\n'
+        f'    <div class="pill-row">{fam_pills_html}</div>\n'
+        if fam_pills_html
+        else ""
     )
 
     bt_items_html: list[str] = []
@@ -418,16 +475,17 @@ def render_root_portal_html(data: Mapping[str, Any]) -> str:
         '<div class="hub-grid">\n'
         '  <section class="hub-card bt-card">\n'
         '    <div class="hub-head">\n'
-        '      <div><h2>历史回测中心</h2><div class="hub-sub">全部完整策略历史回测与多因子合成研究统一入口</div></div>\n'
+        '      <div><h2>历史回测中心</h2><div class="hub-sub">大分类总览 → 策略家族专页 → 单份因果诊断详报</div></div>\n'
         f'      <a class="hub-cta" href="{_esc(bt["href"])}">进入历史回测中心 →</a>\n'
         '    </div>\n'
         '    <div class="kpi-strip">\n'
         f'      <div class="kpi-mini"><div class="v">{bt["total_records"]}</div><div class="k">策略回测与方案总计</div></div>\n'
         f'      <div class="kpi-mini"><div class="v">{bt["with_report_count"]}</div><div class="k">已导出脱敏复盘报告</div></div>\n'
-        f'      <div class="kpi-mini"><div class="v">{len(bt.get("categories") or ())}</div><div class="k">策略分类分页</div></div>\n'
+        f'      <div class="kpi-mini"><div class="v">{len(bt.get("categories") or ())}</div><div class="k">策略大分类总览页</div></div>\n'
         '    </div>\n'
-        '    <div class="list-title">按策略类型直达分页（多因子下挂单因子体检子页）</div>\n'
+        '    <div class="list-title">按策略大分类直达独立总览页（多因子下挂单因子体检子页）</div>\n'
         f'    <div class="pill-row">{cat_pills_html}</div>\n'
+        f'{fam_section_html}'
         '    <div class="list-title">最近历史回测 / 研究方案</div>\n'
         f'    {bt_recent_html}\n'
         '  </section>\n'

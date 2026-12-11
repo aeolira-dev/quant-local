@@ -107,6 +107,11 @@ class StrategySpec:
     cons: tuple[str, ...] = ()
     regime_fit: tuple[str, ...] = ()
     research_note: tuple[str, ...] = ()
+    pool_scope: tuple[str, ...] = ()
+    capacity_tier: tuple[str, ...] = ()
+    timing_risk_rule: tuple[str, ...] = ()
+    banned_scope: tuple[str, ...] = ()
+    verdict_status: str | None = None
 
 
 def _normalize_optional_note_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
@@ -293,6 +298,13 @@ def validate_strategy(
     cons = _normalize_optional_note_tuple(meta.get("cons"), "cons")
     regime_fit = _normalize_optional_note_tuple(meta.get("regime_fit"), "regime_fit")
     research_note = _normalize_optional_note_tuple(meta.get("research_note"), "research_note")
+    pool_scope = _normalize_optional_note_tuple(meta.get("pool_scope"), "pool_scope")
+    capacity_tier = _normalize_optional_note_tuple(meta.get("capacity_tier"), "capacity_tier")
+    timing_risk_rule = _normalize_optional_note_tuple(meta.get("timing_risk_rule"), "timing_risk_rule")
+    banned_scope = _normalize_optional_note_tuple(meta.get("banned_scope"), "banned_scope")
+    verdict_status = _normalize_optional_single_line(
+        meta.get("verdict_status"), "verdict_status", max_len=64, allow_empty_as_none=True
+    )
 
     return StrategySpec(
         id=sid,
@@ -325,6 +337,11 @@ def validate_strategy(
         cons=cons,
         regime_fit=regime_fit,
         research_note=research_note,
+        pool_scope=pool_scope,
+        capacity_tier=capacity_tier,
+        timing_risk_rule=timing_risk_rule,
+        banned_scope=banned_scope,
+        verdict_status=verdict_status,
     )
 
 

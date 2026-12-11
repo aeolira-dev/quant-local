@@ -345,11 +345,28 @@ def _extract_family_entry_fields(
             raise ConfigError(f"{context_label}.category 必须为非空字符串")
         entry["category"] = raw_cat.strip()
 
-    for note_key in ("pros", "cons", "regime_fit", "research_note"):
+    for note_key in (
+        "pros",
+        "cons",
+        "regime_fit",
+        "research_note",
+        "pool_scope",
+        "capacity_tier",
+        "timing_risk_rule",
+        "banned_scope",
+        "variant_diff",
+    ):
         if note_key in table and table[note_key] is not None:
             parsed_notes = _parse_optional_note_items(table[note_key], context_label, note_key)
             if parsed_notes:
                 entry[note_key] = list(parsed_notes)
+
+    if "verdict_status" in table and table["verdict_status"] is not None:
+        parsed_verdict = _parse_optional_note_items(
+            table["verdict_status"], context_label, "verdict_status"
+        )
+        if parsed_verdict:
+            entry["verdict_status"] = " / ".join(parsed_verdict)
 
     return entry
 
@@ -387,9 +404,14 @@ def parse_strategy_families(config: dict[str, Any]) -> dict[str, dict[str, Any]]
                     "cons",
                     "regime_fit",
                     "research_note",
+                    "pool_scope",
+                    "capacity_tier",
+                    "timing_risk_rule",
+                    "banned_scope",
                 ):
                     if inherited_key in base_entry:
                         fam_defaults[inherited_key] = base_entry[inherited_key]
+                fam_verdict = base_entry.get("verdict_status")
                 for vk, vv in raw_variants.items():
                     vkey = str(vk).strip()
                     if not vkey:
@@ -405,7 +427,10 @@ def parse_strategy_families(config: dict[str, Any]) -> dict[str, dict[str, Any]]
                         raise ConfigError(
                             f"[strategy_families].{key}.variants.{vkey} 必须为字符串或表对象"
                         )
-                    out[vkey] = {**fam_defaults, **out.get(vkey, {}), **v_entry}
+                    per_var_defaults = dict(fam_defaults)
+                    if fam_verdict and not v_entry.get("is_extension"):
+                        per_var_defaults["verdict_status"] = fam_verdict
+                    out[vkey] = {**per_var_defaults, **out.get(vkey, {}), **v_entry}
         else:
             raise ConfigError(f"[strategy_families].{key} 必须为字符串或表对象")
     return out

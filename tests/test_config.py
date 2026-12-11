@@ -238,6 +238,96 @@ class ConfigLoadingTests(unittest.TestCase):
                 self.assertNotEqual(settings.root, SOURCE_ROOT)
                 self.assertNotIn(SOURCE_ROOT, settings.root.parents)
 
+    def test_strategy_families_extended_spec_card_fields_and_backward_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "config.toml").write_text(
+                (
+                    "[strategy_families.alpha_fam]\n"
+                    'family_name = "演示多因子家族"\n'
+                    'family_desc = "等权五因子横截面打分"\n'
+                    'category = "multifactor"\n'
+                    'pool_scope = "沪深主板+双创（排除北交所与ST），流通市值>=30亿"\n'
+                    'capacity_tier = ["目标持仓20只等权，每5日尾盘调仓", "实盘参考容量500万~3000万"]\n'
+                    'timing_risk_rule = "无大盘择时，仅靠缓冲区排名调仓"\n'
+                    'pros = ["震荡轮动期超额稳定"]\n'
+                    'regime_fit = "中小盘均衡与震荡轮动"\n'
+                    'cons = ["极端微盘踩踏期回撤偏深"]\n'
+                    'banned_scope = "禁止套用于10亿以下微盘池"\n'
+                    'verdict_status = "主力推荐"\n'
+                    "\n"
+                    "[strategy_families.alpha_fam.variants.strat_core]\n"
+                    'variant_label = "20股核心版"\n'
+                    "variant_order = 10\n"
+                    "\n"
+                    "[strategy_families.alpha_fam.variants.strat_ext]\n"
+                    'variant_label = "均线控仓对照"\n'
+                    "is_extension = true\n"
+                    "variant_order = 20\n"
+                    'timing_risk_rule = "沪深300 EMA120 弱势保底40%仓位"\n'
+                    'variant_diff = "相对核心版增加大盘均线保底仓位"\n'
+                    "\n"
+                    "[strategy_families.alpha_fam.variants.strat_retired]\n"
+                    'variant_label = "旧高频版"\n'
+                    "is_extension = true\n"
+                    "variant_order = 30\n"
+                    'verdict_status = "已淘汰"\n'
+                    'cons = ["日频换手过高，2x滑点吞噬严重"]\n'
+                    "\n"
+                    "# 兼容既有平铺写法（不填任何新增名片字段）\n"
+                    "[strategy_families.legacy_flat_strat]\n"
+                    'family_id = "legacy_fam"\n'
+                    'family_name = "旧版兼容家族"\n'
+                    'variant_label = "旧版默认"\n'
+                    "variant_order = 5\n"
+                ),
+                encoding="utf-8",
+            )
+            with self._clean_env():
+                settings = load_settings(root)
+
+            fams = settings.strategy_family_configs()
+            self.assertIn("alpha_fam", fams)
+            self.assertEqual(fams["alpha_fam"]["pool_scope"], ["沪深主板+双创（排除北交所与ST），流通市值>=30亿"])
+            self.assertEqual(
+                fams["alpha_fam"]["capacity_tier"],
+                ["目标持仓20只等权，每5日尾盘调仓", "实盘参考容量500万~3000万"],
+            )
+            self.assertEqual(fams["alpha_fam"]["banned_scope"], ["禁止套用于10亿以下微盘池"])
+            self.assertEqual(fams["alpha_fam"]["verdict_status"], "主力推荐")
+
+            # 核心变体自动继承家族级统一规格字段与 verdict_status
+            self.assertEqual(fams["strat_core"]["pool_scope"], fams["alpha_fam"]["pool_scope"])
+            self.assertEqual(fams["strat_core"]["timing_risk_rule"], ["无大盘择时，仅靠缓冲区排名调仓"])
+            self.assertEqual(fams["strat_core"]["verdict_status"], "主力推荐")
+
+            # 拓展对照变体支持单字段覆盖，且未显式写 verdict_status 时不盲目继承家族“主力推荐”
+            self.assertEqual(fams["strat_ext"]["timing_risk_rule"], ["沪深300 EMA120 弱势保底40%仓位"])
+            self.assertEqual(fams["strat_ext"]["pool_scope"], fams["alpha_fam"]["pool_scope"])
+            self.assertEqual(fams["strat_ext"]["variant_diff"], ["相对核心版增加大盘均线保底仓位"])
+            self.assertNotIn("verdict_status", fams["strat_ext"])
+
+            # 显式标明已淘汰的拓展变体正确保留自身覆盖值
+            self.assertEqual(fams["strat_retired"]["verdict_status"], "已淘汰")
+            self.assertEqual(fams["strat_retired"]["cons"], ["日频换手过高，2x滑点吞噬严重"])
+
+            # 旧配置平铺写法完全向后兼容
+            self.assertEqual(fams["legacy_flat_strat"]["family_id"], "legacy_fam")
+            self.assertEqual(fams["legacy_flat_strat"]["family_name"], "旧版兼容家族")
+            self.assertNotIn("pool_scope", fams["legacy_flat_strat"])
+
+            # 非法类型拦截（字符串/字符串列表均合法，非字符串与布尔/数字元素必须报错）
+            for bad_toml in (
+                "[strategy_families.bad_fam]\npool_scope = 123\n",
+                "[strategy_families.bad_fam]\nverdict_status = 123\n",
+                "[strategy_families.bad_fam]\nbanned_scope = [123]\n",
+                "[strategy_families.bad_fam]\ncapacity_tier = true\n",
+            ):
+                (root / "config.toml").write_text(bad_toml, encoding="utf-8")
+                with self._clean_env():
+                    with self.assertRaises(ConfigError):
+                        load_settings(root).strategy_family_configs()
+
 
 if __name__ == "__main__":
     unittest.main()

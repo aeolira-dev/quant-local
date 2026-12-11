@@ -1268,7 +1268,7 @@ def backtests_dir(settings: Settings) -> Path:
     return settings.path("data") / "backtests"
 
 
-_SUMMARY_INDEX_SCHEMA_VERSION = 1
+_SUMMARY_INDEX_SCHEMA_VERSION = 2
 _SUMMARY_INDEX_SUBDIR = "_cache"
 _SUMMARY_INDEX_FILENAME = "summary_index.json"
 _SUMMARY_MEM_CACHE_MAX_ROOTS = 16
@@ -1291,6 +1291,9 @@ def _clone_backtest_summary(item: Mapping[str, Any]) -> dict[str, Any]:
     bms = item.get("benchmarks")
     if isinstance(bms, list):
         out["benchmarks"] = [dict(b) if isinstance(b, Mapping) else b for b in bms]
+    params = item.get("params")
+    if isinstance(params, Mapping):
+        out["params"] = dict(params)
     return out
 
 
@@ -1378,6 +1381,7 @@ def _extract_backtest_summary_from_dict(data: Mapping[str, Any], default_id: str
         "rejected_orders_count": metrics.get("rejected_orders_count"),
         "slippage_bps": fees.get("slippage_bps"),
         "has_delisted_stocks": data.get("has_delisted_stocks"),
+        "params": dict(data.get("params") or {}) if isinstance(data.get("params"), Mapping) else {},
         "benchmarks": [
             {
                 "board_code": b.get("board_code"),

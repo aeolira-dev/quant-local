@@ -103,6 +103,7 @@ from report import (
     ExportedRootPortal,
     PublicSiteCommitResult,
     build_report_bundle,
+    category_page_filename,
     commit_public_site,
     default_backtest_reports_dir,
     default_backtests_dir,
@@ -119,9 +120,11 @@ from report import (
     export_root_portal,
     register_backtest_aux_provider,
     register_backtest_hub_provider,
+    register_backtest_nav_provider,
     register_benchmark_bars_provider,
     register_strategy_meta_provider,
     render_chat_summary,
+    resolve_backtest_family_categories,
     scan_backtest_report_files,
     scan_factor_report_files,
     scan_multifactor_report_files,
@@ -212,11 +215,18 @@ _DEFAULT_CONFIG_TOML = """# 个人量化工作区配置文件（位于源码目�
 # event_short = "短线事件与形态"
 #
 # [strategy_families]
-# 可选：无需修改历史只读 bt_*.json，即可按 strategy_id 或 family_id 统一归组与标注变体：
-# [strategy_families.my_strategy_v1]
-# family_id = "my_family"
+# 可选：无需修改历史只读 bt_*.json，即可按 strategy_id 或 family_id 统一归组与标注统一规格名片：
+# [strategy_families.my_family]
 # family_name = "示例策略家族"
 # family_desc = "一句话核心逻辑说明"
+# pool_scope = "沪深主板+双创（排除北交所、ST/停牌），流通市值>=30亿，20日均额>=5000万"
+# capacity_tier = "持仓20只等权，每5日尾盘调仓，实盘参考容量500万~3000万"
+# timing_risk_rule = "无大盘择时，仅靠缓冲区排名调仓自然轮出"
+# pros = ["震荡轮动期超额稳定"]
+# cons = ["极端微盘流动性踩踏期回撤偏深"]
+# banned_scope = "禁止直接套用于极小微盘或单日换手受限大资金"
+# verdict_status = "系列首选主力"
+# [strategy_families.my_family.variants.my_strategy_v1]
 # variant_label = "标准版"
 # is_extension = false
 # variant_order = 10
@@ -240,8 +250,10 @@ class EntryError(Exception):
 
 
 _MAX_REPORT_CACHE_ENTRIES = 8
+_MAX_NAV_CACHE_ENTRIES = 64
 _BENCHMARK_BARS_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _BACKTEST_AUX_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_BACKTEST_NAV_CACHE: OrderedDict[tuple[str, int, int], list[tuple[str, float]]] = OrderedDict()
 
 
 def _stat_fingerprint(path: Path) -> tuple[str, int, int] | None:
@@ -268,7 +280,7 @@ def _collect_strategy_meta_map(
     *,
     strategy_registry: StrategyRegistry | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """只读聚合当前工作区全部公开+私人策略的精简元信息（含开放式 category、家族元数据、参数中文名与人工研究备注）。"""
+    """只读聚合当前工作区全部公开+私人策略的精简元信息（含开放式 category、家族元数据、默认参数与统一规格名片标注）。"""
     out: dict[str, dict[str, Any]] = {}
     try:
         reg = strategy_registry if strategy_registry is not None else discover_strategies(settings)
@@ -279,6 +291,10 @@ def _collect_strategy_meta_map(
                 "version": spec.version,
                 "visibility": spec.visibility,
                 "category": spec.category,
+                "schedule": {"draft": spec.draft_window, "confirm": spec.confirm_window},
+                "rebalance_mode": spec.rebalance_mode,
+                "params": dict(spec.params),
+                "datasets": list(spec.datasets),
                 "family_id": spec.family_id,
                 "family_name": spec.family_name,
                 "family_desc": spec.family_desc,
@@ -292,6 +308,11 @@ def _collect_strategy_meta_map(
                 "cons": list(spec.cons),
                 "regime_fit": list(spec.regime_fit),
                 "research_note": list(spec.research_note),
+                "pool_scope": list(spec.pool_scope),
+                "capacity_tier": list(spec.capacity_tier),
+                "timing_risk_rule": list(spec.timing_risk_rule),
+                "banned_scope": list(spec.banned_scope),
+                "verdict_status": spec.verdict_status,
             }
     except Exception:  # noqa: BLE001
         pass
@@ -586,10 +607,90 @@ def _load_local_backtest_aux_for_report(settings: Settings) -> dict[str, Any]:
     return result
 
 
+def _load_backtest_nav_curves_for_report(
+    settings: Settings,
+    backtest_ids: Sequence[str],
+) -> dict[str, list[tuple[str, float]]]:
+    """只读提取多变体家族专页叠加图所需的归一化逐日净值序列（带文件指纹轻量缓存，缺档优雅忽略）。"""
+    out: dict[str, list[tuple[str, float]]] = {}
+    bt_dir = backtests_dir(settings)
+    if not bt_dir.is_dir():
+        return out
+    for raw_bid in dict.fromkeys(str(x).strip() for x in backtest_ids if str(x).strip()):
+        if "/" in raw_bid or "\\" in raw_bid or ".." in raw_bid:
+            continue
+        p = bt_dir / f"{raw_bid}.json"
+        fp = _stat_fingerprint(p)
+        if fp is None:
+            continue
+        cached = _BACKTEST_NAV_CACHE.get(fp)
+        if cached is not None:
+            _BACKTEST_NAV_CACHE.move_to_end(fp)
+            if cached:
+                out[raw_bid] = list(cached)
+            continue
+        try:
+            payload = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        nav_series = payload.get("nav_series")
+        if not isinstance(nav_series, Sequence) or len(nav_series) < 2:
+            _BACKTEST_NAV_CACHE[fp] = []
+            continue
+        init_cash = payload.get("initial_cash_cents")
+        if init_cash is None and isinstance(payload.get("metrics"), Mapping):
+            init_cash = payload["metrics"].get("initial_cash_cents")
+        try:
+            init_f = float(init_cash) if init_cash is not None else 0.0
+        except (TypeError, ValueError):
+            init_f = 0.0
+        if not math.isfinite(init_f) or init_f <= 0.0:
+            init_f = 0.0
+
+        pts: list[tuple[str, float]] = []
+        ordered = sorted(
+            (pt for pt in nav_series if isinstance(pt, Mapping) and pt.get("trading_day")),
+            key=lambda pt: str(pt["trading_day"]),
+        )
+        first_eq = 0.0
+        for pt in ordered:
+            td = str(pt["trading_day"]).strip()
+            nav_v: float | None = None
+            raw_nav = pt.get("nav")
+            if raw_nav is not None:
+                try:
+                    fv = float(raw_nav)
+                    if math.isfinite(fv) and fv > 0.0:
+                        nav_v = fv
+                except (TypeError, ValueError):
+                    nav_v = None
+            if nav_v is None and pt.get("equity_cents") is not None:
+                try:
+                    eq = float(pt["equity_cents"])
+                    if math.isfinite(eq) and eq > 0.0:
+                        denom = init_f if init_f > 0.0 else (first_eq if first_eq > 0.0 else eq)
+                        if first_eq <= 0.0:
+                            first_eq = eq
+                        nav_v = eq / denom
+                except (TypeError, ValueError):
+                    nav_v = None
+            if td and nav_v is not None and nav_v > 0.0:
+                pts.append((td, round(nav_v, 6)))
+        _BACKTEST_NAV_CACHE[fp] = pts
+        while len(_BACKTEST_NAV_CACHE) > _MAX_NAV_CACHE_ENTRIES:
+            _BACKTEST_NAV_CACHE.popitem(last=False)
+        if len(pts) >= 2:
+            out[raw_bid] = list(pts)
+    return out
+
+
 register_backtest_hub_provider(_collect_backtest_hub_inputs)
 register_strategy_meta_provider(_collect_strategy_meta_map)
 register_benchmark_bars_provider(_load_local_benchmark_bars_for_report)
 register_backtest_aux_provider(_load_local_backtest_aux_for_report)
+register_backtest_nav_provider(_load_backtest_nav_curves_for_report)
 
 
 def _refresh_paper_portal(
@@ -2643,6 +2744,38 @@ def execute_backtest_list(
     return out
 
 
+def _resolve_unified_category_href_for_record(
+    settings: Settings,
+    *,
+    backtest_id: str,
+    strategy_id: str,
+    payload: Mapping[str, Any],
+    strategy_meta: Mapping[str, Any] | None,
+    fam_cat_map: Mapping[str, tuple[str, str]],
+) -> str | None:
+    """根据家族统一主分类映射，返回单份报告应指向的大分类总览页相对路径（防止多变体异类归组后断链）。"""
+    if not fam_cat_map:
+        return None
+    fam_cfgs = settings.strategy_family_configs()
+    by_rid = fam_cfgs.get(backtest_id) or {}
+    by_sid = fam_cfgs.get(strategy_id) or {}
+    smeta = strategy_meta if isinstance(strategy_meta, Mapping) else {}
+    eff_fid = (
+        str(
+            by_rid.get("family_id")
+            or by_sid.get("family_id")
+            or payload.get("family_id")
+            or smeta.get("family_id")
+            or strategy_id
+        ).strip()
+        or strategy_id
+    )
+    info = fam_cat_map.get(eff_fid)
+    if not info:
+        return None
+    return f"../categories/{category_page_filename(info[0])}"
+
+
 def _backfill_backtest_reports(
     settings: Settings,
     *,
@@ -2650,16 +2783,23 @@ def _backfill_backtest_reports(
     now: datetime | None = None,
     skip_backtest_ids: Iterable[str] = (),
     strategy_registry: StrategyRegistry | None = None,
+    all_bts: Sequence[Mapping[str, Any]] | None = None,
+    meta_map: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[str]:
     """为 <private>/data/backtests/bt_*.json 批量零重算补导离线脱敏 HTML 报告（overwrite=True 原位重导）。"""
     rep_dir = default_backtest_reports_dir(settings)
     existing_map = scan_backtest_report_files(rep_dir)
-    all_bts = list_backtest_results(settings)
-    meta_map = _collect_strategy_meta_map(settings, strategy_registry=strategy_registry)
+    eff_bts = list(all_bts) if all_bts is not None else list_backtest_results(settings)
+    eff_meta = dict(meta_map) if meta_map is not None else _collect_strategy_meta_map(settings, strategy_registry=strategy_registry)
+    fam_cat_map = resolve_backtest_family_categories(
+        settings,
+        backtests=eff_bts,
+        strategy_meta=eff_meta,
+    )
     skip_set = {str(x).strip() for x in skip_backtest_ids if str(x).strip()}
     backfilled: list[str] = []
 
-    for item in all_bts:
+    for item in eff_bts:
         bid = str(item.get("backtest_id") or "").strip()
         if not bid or bid in skip_set:
             continue
@@ -2671,13 +2811,23 @@ def _backfill_backtest_reports(
         except EntryError:
             continue
         sid = str(payload.get("strategy_id") or item.get("strategy_id") or "").strip()
-        stress_2x = _match_backtest_2x_stress(bid, all_bts)
+        smeta = eff_meta.get(sid)
+        stress_2x = _match_backtest_2x_stress(bid, eff_bts)
+        cat_href = _resolve_unified_category_href_for_record(
+            settings,
+            backtest_id=bid,
+            strategy_id=sid,
+            payload=payload,
+            strategy_meta=smeta,
+            fam_cat_map=fam_cat_map,
+        )
         dest = (rep_dir / matched_existing) if (overwrite and matched_existing is not None) else None
         exported = export_backtest_report(
             settings,
             payload,
-            strategy_meta=meta_map.get(sid),
+            strategy_meta=smeta,
             stress_2x_summary=stress_2x,
+            category_page_href=cat_href,
             output_path=dest,
             overwrite=overwrite,
             now=now,
@@ -2724,13 +2874,14 @@ def execute_backtest_report(
             )
             portal_rel: str | None = None
         else:
-            hub = _refresh_backtest_portal(settings, now=now_dt)
+            hub = _refresh_backtest_portal(settings, now=now_dt, strategy_registry=strategy_registry)
             portal_rel = DEFAULT_PORTAL_FILENAME
 
         lines = [
             f"【历史回测中心已刷新】汇总 {hub.total_records} 条完整策略回测与多因子研究方案"
             f"（策略回测 {hub.backtest_records_count} / 多因子方案 {hub.multifactor_records_count}），"
-            f"已关联脱敏复盘报告 {hub.with_report_count} 份。",
+            f"已关联脱敏复盘报告 {hub.with_report_count} 份；"
+            f"同步生成大分类总览页 {hub.category_pages_count} 份、策略家族专页 {hub.family_pages_count} 份。",
         ]
         if backfilled_ids:
             act_lbl = "已原位重导/补导策略回测报告" if overwrite else "已零重算补导策略回测报告"
@@ -2749,6 +2900,10 @@ def execute_backtest_report(
             "multifactor_records_count": hub.multifactor_records_count,
             "with_report_count": hub.with_report_count,
             "categories": list(hub.categories),
+            "family_pages_count": hub.family_pages_count,
+            "category_pages_count": hub.category_pages_count,
+            "family_page_rel_paths": list(hub.family_page_rel_paths),
+            "category_page_rel_paths": list(hub.category_page_rel_paths),
             "backfilled_count": len(backfilled_ids),
             "backfilled_backtest_ids": backfilled_ids,
             "chat_summary": "\n".join(lines),
@@ -2768,11 +2923,25 @@ def execute_backtest_report(
     eff_sid = str(payload.get("strategy_id") or sid or "").strip()
     meta_map = _collect_strategy_meta_map(settings, strategy_registry=strategy_registry)
     stress_2x = _match_backtest_2x_stress(target_bid, all_bts)
+    fam_cat_map = resolve_backtest_family_categories(
+        settings,
+        backtests=all_bts,
+        strategy_meta=meta_map,
+    )
+    cat_href = _resolve_unified_category_href_for_record(
+        settings,
+        backtest_id=target_bid,
+        strategy_id=eff_sid,
+        payload=payload,
+        strategy_meta=meta_map.get(eff_sid),
+        fam_cat_map=fam_cat_map,
+    )
     exported = export_backtest_report(
         settings,
         payload,
         strategy_meta=meta_map.get(eff_sid),
         stress_2x_summary=stress_2x,
+        category_page_href=cat_href,
         output_path=output_path,
         overwrite=overwrite,
         now=now_dt,
@@ -2786,13 +2955,15 @@ def execute_backtest_report(
             now=now_dt,
             skip_backtest_ids=(target_bid,),
             strategy_registry=strategy_registry,
+            all_bts=all_bts,
+            meta_map=meta_map,
         )
 
     hub_rel: str | None = None
     portal_rel = None
     is_default_rep_dir = exported.html_path.parent.resolve() == default_backtest_reports_dir(settings).resolve()
     if rebuild_hub and is_default_rep_dir:
-        hub_after = _refresh_backtest_portal(settings, now=now_dt)
+        hub_after = _refresh_backtest_portal(settings, now=now_dt, strategy_registry=strategy_registry)
         hub_rel = f"data/backtests/{hub_after.html_filename}"
         portal_rel = DEFAULT_PORTAL_FILENAME
 
@@ -2821,7 +2992,7 @@ def execute_refresh_portal(
     refresh_research_indexes: bool = True,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """零重算一键重建全站双主入口报告体系（补导 bt_*.json、刷新研究子索引、全部单策略累计模拟报告、两大主入口与根门户）。"""
+    """零重算一键重建全站双主入口报告体系（补导 bt_*.json、刷新大分类与家族专页、研究子索引、全部单策略累计模拟报告、两大主入口与根门户）。"""
     now_dt = _ensure_shanghai_now(now)
     hub_inputs = _collect_backtest_hub_inputs(settings)
     backtests = hub_inputs["backtests"]
@@ -2845,6 +3016,8 @@ def execute_refresh_portal(
             settings,
             overwrite=overwrite_backtests,
             now=now_dt,
+            all_bts=backtests,
+            meta_map=strategy_meta,
         )
         if backfilled_bt_ids and account_reports:
             # 补导完成后回刷一次单策略累计模拟报告，确保双向直达最新历史回测
@@ -2863,7 +3036,7 @@ def execute_refresh_portal(
         factor_idx = export_factor_index(settings, now=now_dt)
         multifactor_idx = export_multifactor_index(settings, now=now_dt)
 
-    # 4) 刷新主入口二（模拟盘中心）、主入口一（历史回测中心）与根入口 <private>/index.html（复用同轮聚合数据）
+    # 4) 刷新主入口二（模拟盘中心）、主入口一（历史回测中心 + 全部大分类总览页 + 全部策略家族专页）与根入口 <private>/index.html
     dashboard: ExportedDashboard = export_dashboard(
         settings,
         now=now_dt,
@@ -2892,7 +3065,7 @@ def execute_refresh_portal(
 
     lines = [
         f"【全站双主入口统一门户已刷新】根入口 {root_portal.html_filename}",
-        f"- 主入口一 · 历史回测中心：data/backtests/{backtest_hub.html_filename}（共 {backtest_hub.total_records} 条记录：策略回测 {backtest_hub.backtest_records_count} / 多因子方案 {backtest_hub.multifactor_records_count}，已关联报告 {backtest_hub.with_report_count} 份，分类 {', '.join(backtest_hub.categories)}）",
+        f"- 主入口一 · 历史回测中心：data/backtests/{backtest_hub.html_filename}（共 {backtest_hub.total_records} 条记录：策略回测 {backtest_hub.backtest_records_count} / 多因子方案 {backtest_hub.multifactor_records_count}，已关联报告 {backtest_hub.with_report_count} 份，大分类总览页 {backtest_hub.category_pages_count} 份，策略家族专页 {backtest_hub.family_pages_count} 份）",
         f"- 主入口二 · 模拟盘中心：reports/{dashboard.html_filename}（独立模拟账户 {dashboard.accounts_count} 个，已刷新单策略累计模拟报告 {len(account_reports)} 份，持仓 {dashboard.active_positions_count} 笔）",
     ]
     if backfilled_bt_ids:
@@ -2917,6 +3090,10 @@ def execute_refresh_portal(
         "multifactor_records_count": backtest_hub.multifactor_records_count,
         "backtest_with_report_count": backtest_hub.with_report_count,
         "categories": list(backtest_hub.categories),
+        "family_pages_count": backtest_hub.family_pages_count,
+        "category_pages_count": backtest_hub.category_pages_count,
+        "family_page_rel_paths": list(backtest_hub.family_page_rel_paths),
+        "category_page_rel_paths": list(backtest_hub.category_page_rel_paths),
         "backfilled_backtests_count": len(backfilled_bt_ids),
         "backfilled_backtest_ids": backfilled_bt_ids,
         "paper_accounts_count": dashboard.accounts_count,

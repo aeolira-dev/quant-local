@@ -1108,9 +1108,18 @@ class BacktestReportAndHubTests(unittest.TestCase):
             hub_html = (root / "data" / "backtests" / "index.html").read_text(encoding="utf-8")
             rep_core1_html = (root / "data" / "backtests" / "reports" / "bt_funnel_15_1x.html").read_text(encoding="utf-8")
 
-            # A) Excel 合并大格 rowspan：demo_funnel 有 2 个核心行 + 1 个拓展折叠开关行 -> 初始 rowspan="3"
+            # A) Excel 合并大格 rowspan：demo_funnel 有 2 个核心行 + 1 个拓展折叠开关行 -> 初始 rowspan="3"，且家族名可点击直达家族专页
             self.assertIn('<tbody class="family-group" data-family="demo_funnel" data-category="multifactor"', hub_html)
-            self.assertIn('<td class="cell-family" rowspan="3"><div class="fam-name">演示漏斗家族</div>', hub_html)
+            self.assertIn(
+                '<td class="cell-family" rowspan="3"><div class="fam-name">'
+                '<a class="fam-link" href="families/demo_funnel.html">演示漏斗家族</a></div>',
+                hub_html,
+            )
+            self.assertIn(
+                '<a class="fam-page-btn" href="families/demo_funnel.html">家族专页（对比全部变体）→</a>',
+                hub_html,
+            )
+            self.assertIn('href="categories/multifactor.html">进入「多因子策略」独立总览页 →</a>', hub_html)
             self.assertIn('<td class="cell-category" rowspan="3"><span class="badge b-cat">多因子策略</span></td>', hub_html)
             # 确认同一家族内定时变体已统一归入 multifactor，不再拆出 timing_rotation 空标签或多余家族
             self.assertNotIn('data-cat-tab="timing_rotation"', hub_html)
@@ -2390,6 +2399,198 @@ class FullSiteUnifiedPortalEndToEndTests(unittest.TestCase):
                 })
                 assert r_d_def is not None and not r_d_def["result"]["isError"]
                 self.assertEqual(spy_refresh.call_count, 1)
+
+    def test_four_tier_navigation_backfill_and_refresh_portal_zero_broken_links(self) -> None:
+        from entry.mcp_server import QuantMCPServer
+        from report.sanitize import build_sanitize_context, find_leaks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            init_workspace(root)
+            (root / "config.toml").write_text(
+                (
+                    "[account]\n"
+                    "initial_cash_cents = 100_000_000\n"
+                    "\n"
+                    "[strategy_categories]\n"
+                    'timing_rotation = "择时与轮动"\n'
+                    "\n"
+                    "[strategy_families.nav_fam]\n"
+                    'family_name = "四级导览演示家族"\n'
+                    'family_desc = "验证总入口到单份详报的完整四级闭环跳转"\n'
+                    'category = "multifactor"\n'
+                    'pool_scope = "沪深主板+双创，流通市值>=30亿"\n'
+                    'capacity_tier = "持仓15只等权，参考容量1500万"\n'
+                    'timing_risk_rule = "主版无择时，衍生版叠加EMA120"\n'
+                    'cons = ["高波动微盘窗口期回撤较深"]\n'
+                    'banned_scope = "禁止套用于ST及低流动性标的"\n'
+                    'verdict_status = "主力推荐"\n'
+                    "\n"
+                    "[strategy_families.nav_fam.variants.nav_core]\n"
+                    'variant_label = "主版本"\n'
+                    "variant_order = 10\n"
+                    "\n"
+                    "[strategy_families.nav_fam.variants.nav_timing]\n"
+                    'variant_label = "均线控仓对照"\n'
+                    "is_extension = true\n"
+                    "variant_order = 20\n"
+                ),
+                encoding="utf-8",
+            )
+            secret_tok = "tok_four_tier_nav_999"
+            (root / ".env").write_text(f"TUSHARE_TOKEN={secret_tok}\n", encoding="utf-8")
+            settings = load_settings(root)
+
+            bt_dir = root / "data" / "backtests"
+            bt_dir.mkdir(parents=True, exist_ok=True)
+            nav_days = ["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07", "2025-01-08"]
+
+            def _write_bt(bid: str, sid: str, name: str, cat: str, params: dict, slope: float) -> None:
+                payload = {
+                    "backtest_id": bid,
+                    "strategy_id": sid,
+                    "strategy_name": name,
+                    "strategy_version": "1.0.0",
+                    "strategy_category": cat,
+                    "mode": "strategy_reuse",
+                    "backend": "python",
+                    "execution_price_mode": "open",
+                    "start_date": nav_days[0],
+                    "end_date": nav_days[-1],
+                    "trading_days": len(nav_days),
+                    "initial_cash_cents": 100_000_000,
+                    "fees": {"slippage_bps": 10.0},
+                    "params": params,
+                    "metrics": {
+                        "total_return_pct": round(slope * 400.0, 2),
+                        "annualized_return_pct": round(slope * 2400.0, 2),
+                        "max_drawdown_pct": 8.5,
+                        "max_drawdown_recovery_days": 3,
+                        "max_underwater_days": 3,
+                        "sharpe_ratio": 1.35,
+                        "bilateral_annualized_turnover_pct": 520.0,
+                    },
+                    "benchmarks": [
+                        {
+                            "board_code": "H00852.CSI",
+                            "name": "中证1000全收益",
+                            "excess_annualized_return_pct": 12.0,
+                            "information_ratio": 1.1,
+                            "is_price_index": False,
+                        }
+                    ],
+                    "nav_series": [
+                        {
+                            "trading_day": d,
+                            "equity_cents": int(round(100_000_000 * (1.0 + slope * i))),
+                            "total_return_pct": round(slope * i * 100.0, 4),
+                        }
+                        for i, d in enumerate(nav_days)
+                    ],
+                    "generated_at": "2026-02-01T15:00:00+08:00",
+                }
+                (bt_dir / f"{bid}.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+            # nav_timing 故意设不同原生分类 timing_rotation，验证家族统一归入 multifactor 后单份详报无断链
+            _write_bt("bt_nav_core", "nav_core", "主版本策略", "multifactor", {"max_positions": 15}, 0.012)
+            _write_bt(
+                "bt_nav_timing",
+                "nav_timing",
+                "均线控仓变体",
+                "timing_rotation",
+                {"max_positions": 15, "use_ema_timing": True, "ema_window": 120},
+                0.008,
+            )
+            _write_bt(
+                "bt_nav_solo",
+                "nav_solo",
+                "独立轮动策略",
+                "timing_rotation",
+                {"max_positions": 6, "benchmark_index": "000300.SH"},
+                0.010,
+            )
+
+            server = QuantMCPServer(settings=settings, now_provider=lambda: datetime(2026, 2, 2, 16, 0, tzinfo=SHANGHAI))
+
+            # 1) quant_backtest_report(backfill_missing=True, overwrite=True) 不重跑回测一键重绘全部单报告+家族+大分类+总入口
+            r_bt = server.handle_request({
+                "jsonrpc": "2.0",
+                "id": 401,
+                "method": "tools/call",
+                "params": {
+                    "name": "quant_backtest_report",
+                    "arguments": {"backfill_missing": True, "overwrite": True},
+                },
+            })
+            assert r_bt is not None and not r_bt["result"]["isError"]
+            raw_bt_txt = r_bt["result"]["content"][0]["text"]
+            self.assertNotIn(str(root), raw_bt_txt)
+            self.assertNotIn(secret_tok, raw_bt_txt)
+            bt_payload = json.loads(raw_bt_txt)
+            self.assertEqual(bt_payload["backfilled_count"], 3)
+            self.assertEqual(bt_payload["family_pages_count"], 2)
+            self.assertEqual(bt_payload["category_pages_count"], 2)
+
+            # 2) quant_refresh_portal 一键全站重刷（含单因子/多因子子索引、模拟盘看板、大分类、家族专页、根入口）
+            r_ref = server.handle_request({
+                "jsonrpc": "2.0",
+                "id": 402,
+                "method": "tools/call",
+                "params": {
+                    "name": "quant_refresh_portal",
+                    "arguments": {
+                        "backfill_backtests": True,
+                        "overwrite_backtests": True,
+                        "refresh_research_indexes": True,
+                    },
+                },
+            })
+            assert r_ref is not None and not r_ref["result"]["isError"]
+            raw_ref_txt = r_ref["result"]["content"][0]["text"]
+            self.assertNotIn(str(root), raw_ref_txt)
+            self.assertNotIn(secret_tok, raw_ref_txt)
+            ref_payload = json.loads(raw_ref_txt)
+            self.assertEqual(ref_payload["family_pages_count"], 2)
+            self.assertEqual(ref_payload["category_pages_count"], 2)
+
+            # 3) 验证四级入口全部直连且全站零断链、零外链、零泄漏
+            root_html = (root / "index.html").read_text(encoding="utf-8")
+            self.assertIn('href="data/backtests/categories/multifactor.html"', root_html)
+            self.assertIn('href="data/backtests/categories/timing_rotation.html"', root_html)
+            self.assertIn('href="data/backtests/families/nav_fam.html"', root_html)
+            self.assertIn("策略家族专页直达", root_html)
+
+            rep_timing_html = (root / "data" / "backtests" / "reports" / "bt_nav_timing.html").read_text(encoding="utf-8")
+            self.assertIn('href="../families/nav_fam.html"', rep_timing_html)
+            self.assertIn("← 返回所属家族对比页", rep_timing_html)
+            self.assertIn('href="../categories/multifactor.html"', rep_timing_html)
+            self.assertIn('data-spec-card="unified"', rep_timing_html)
+
+            fam_html = (root / "data" / "backtests" / "families" / "nav_fam.html").read_text(encoding="utf-8")
+            self.assertIn('id="sec-family-overlay"', fam_html)
+            self.assertIn("主版本", fam_html)
+            self.assertIn("均线控仓对照", fam_html)
+
+            crawled = _assert_all_site_links_valid(self, root)
+            crawled_rel = {p.relative_to(root).as_posix() for p in crawled}
+            self.assertIn("data/backtests/categories/multifactor.html", crawled_rel)
+            self.assertIn("data/backtests/categories/timing_rotation.html", crawled_rel)
+            self.assertIn("data/backtests/families/nav_fam.html", crawled_rel)
+            self.assertIn("data/backtests/families/nav_solo.html", crawled_rel)
+
+            ctx = build_sanitize_context(settings, include_account_amounts=False)
+            for rel_check in (
+                "index.html",
+                "data/backtests/index.html",
+                "data/backtests/categories/multifactor.html",
+                "data/backtests/categories/timing_rotation.html",
+                "data/backtests/families/nav_fam.html",
+                "data/backtests/families/nav_solo.html",
+                "data/backtests/reports/bt_nav_core.html",
+                "data/backtests/reports/bt_nav_timing.html",
+            ):
+                txt = (root / rel_check).read_text(encoding="utf-8")
+                self.assertEqual(find_leaks(txt, ctx), [], f"发现脱敏泄漏: {rel_check}")
 
 
 if __name__ == "__main__":

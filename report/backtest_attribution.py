@@ -946,13 +946,19 @@ def compute_market_regime_breakdown(
     benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None,
     *,
     benchmark_names: Mapping[str, str] | None = None,
+    preferred_codes: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
-    """按主基准（优先 H00852.CSI，退化 000300.SH）季度涨跌幅划分牛/熊/震荡三态并统计策略表现。"""
+    """按主基准（优先策略匹配主基准，默认 H00852.CSI，退化 000300.SH）季度涨跌幅划分牛/熊/震荡三态并统计策略表现。"""
     if len(nav_points) < 10:
         return None
+    eff_pref = (
+        tuple(preferred_codes)
+        if preferred_codes
+        else ("H00852.CSI", "000300.SH", "H00300.CSI", "000852.SH")
+    )
     bench_info = pick_benchmark_series(
         benchmark_bars_by_code,
-        preferred_codes=("H00852.CSI", "000300.SH", "H00300.CSI", "000852.SH"),
+        preferred_codes=eff_pref,
         benchmark_names=benchmark_names,
     )
     if bench_info is None:
@@ -1812,6 +1818,7 @@ def run_backtest_attribution(
         nav_points,
         benchmark_bars_by_code,
         benchmark_names=bench_names,
+        preferred_codes=pref_codes,
     )
     ind_attr, stock_conc = compute_industry_and_stock_attribution(
         closed_trades,
