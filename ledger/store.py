@@ -417,9 +417,14 @@ def acquire_claim(
     scheduled_for: datetime,
     *,
     retrospective: bool = False,
+    allow_retry_failed: bool = False,
     now: datetime | None = None,
 ) -> bool:
-    """以 SQLite 主键 + INSERT OR IGNORE 原子认领定时执行窗口，永久保留记录。"""
+    """以 SQLite 主键 + INSERT OR IGNORE 原子认领定时执行窗口，永久保留记录。
+
+    当 `allow_retry_failed=True` 时，仅允许对同一窗口下状态为 `failed` 的既有记录重新原子接管为 `running`；
+    对 `running` 与 `completed` 状态仍严格防重，避免交易策略重复下单。
+    """
     if stage not in CLAIM_STAGES:
         raise ValueError(f"stage 非法: {stage!r}")
     day_iso = parse_iso_date(trading_day, "trading_day").isoformat()
@@ -443,7 +448,25 @@ def acquire_claim(
                     now_iso,
                 ),
             )
-            return cursor.rowcount == 1
+            if cursor.rowcount == 1:
+                return True
+            if allow_retry_failed:
+                retry_cur = conn.execute(
+                    "UPDATE scheduled_claims "
+                    "SET status = 'running', scheduled_for = ?, retrospective = ?, run_id = NULL, error_message = NULL, updated_at = ? "
+                    "WHERE strategy_id = ? AND strategy_version = ? AND trading_day = ? AND stage = ? AND status = 'failed'",
+                    (
+                        sched_iso,
+                        1 if retrospective else 0,
+                        now_iso,
+                        strategy_id,
+                        strategy_version,
+                        day_iso,
+                        stage,
+                    ),
+                )
+                return retry_cur.rowcount == 1
+            return False
 
 
 def mark_claim_completed(

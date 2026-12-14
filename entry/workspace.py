@@ -1583,6 +1583,7 @@ def _run_scheduled_infra_task(
             stage,
             sched_dt,
             retrospective=is_retro,
+            allow_retry_failed=True,
             now=now_dt,
         )
         if not acquired:
@@ -2722,7 +2723,20 @@ def execute_cloud_sync(
         folder_name=folder_name,
         parent_folder_name=_CFG_UNSET if parent_folder_name is _WS_UNSET else parent_folder_name,
     )
-    eff_skip_update = True if catchup else skip_update
+    now_dt_preview = _ensure_shanghai_now(now)
+    target_iso_preview = (
+        parse_iso_date(as_of_date, "as_of_date").isoformat()
+        if as_of_date is not None
+        else now_dt_preview.date().isoformat()
+    )
+    # 晚间 catchup 默认跳过已完成的日线拉取；但若当日盘后 cloud_archive 主同步失败，则自动接手补齐日线
+    prev_main_claim = (
+        get_claim(settings, CLOUD_SYNC_TASK_ID, CLOUD_SYNC_TASK_VERSION, target_iso_preview, "cloud_sync")
+        if catchup and not skip_update
+        else None
+    )
+    recover_daily_on_catchup = bool(prev_main_claim is not None and prev_main_claim.status == "failed")
+    eff_skip_update = (not recover_daily_on_catchup) if (catchup and not skip_update) else skip_update
     eff_include_minute = catchup if include_minute is None else bool(include_minute)
     return _run_scheduled_infra_task(
         settings,

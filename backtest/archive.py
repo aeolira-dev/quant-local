@@ -1726,10 +1726,19 @@ _GDRIVE_TRANSIENT_MARKERS = (
     "rateLimitExceeded",
     "RATE_LIMIT_EXCEEDED",
     "userRateLimitExceeded",
+    "Quota exceeded",
+    "quotaExceeded",
+    "QUOTA_EXCEEDED",
+    "Requests per minute",
+    "defaultPerMinute",
+    "quota_limit",
+    "Too Many Requests",
     "Error 429",
     "Error 500",
     "Error 502",
     "Error 503",
+    "timed out",
+    "connection reset",
 )
 
 
@@ -1739,13 +1748,13 @@ def _default_gdrive_runner(args: list[str]) -> tuple[int, str, str]:
         raise RuntimeError(
             "未在 PATH 中找到 gdrive 可执行文件；请确认已安装并登录 Google Drive 插件"
         )
-    delays = (5.0, 15.0, 30.0, 60.0, 90.0)
+    delays = (10.0, 25.0, 45.0, 70.0, 90.0)
     last_res: tuple[int, str, str] = (1, "", "")
     for attempt in range(len(delays) + 1):
         if attempt > 0:
             time_mod.sleep(delays[attempt - 1])
         else:
-            time_mod.sleep(0.3)
+            time_mod.sleep(0.6)
         proc = subprocess.run([exe, *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
         last_res = (proc.returncode, proc.stdout, proc.stderr)
         if proc.returncode == 0:
@@ -2023,6 +2032,28 @@ def sync_archive_to_gdrive(
     }
 
 
+def _run_with_transient_retry(
+    fn: Callable[[], Any],
+    *,
+    delays: tuple[float, ...] = (3.0, 8.0),
+) -> Any:
+    """对离线同步流水线中的瞬时网络超时/限流/5xx 异常执行有限次短退避重试。"""
+    from data.http import SourceError
+
+    retryable_codes = frozenset({"TIMEOUT", "RATE_LIMITED", "SOURCE_UNAVAILABLE"})
+    for attempt in range(len(delays) + 1):
+        try:
+            return fn()
+        except SourceError as exc:
+            if exc.code not in retryable_codes or attempt >= len(delays):
+                raise
+            wait_s = delays[attempt]
+            if exc.retry_after is not None and exc.retry_after > 0:
+                wait_s = min(30.0, max(wait_s, float(exc.retry_after)))
+            time_mod.sleep(wait_s)
+    raise AssertionError("unreachable")
+
+
 def sync_daily_cloud_pipeline(
     settings: Settings,
     *,
@@ -2031,6 +2062,8 @@ def sync_daily_cloud_pipeline(
     aux_datasets: Iterable[str] = DEFAULT_DAILY_AUX_DATASETS,
     update_daily_history: bool = True,
     backfill_aux: bool = True,
+    refresh_financial_events: bool = True,
+    financial_refresh_interval_days: int = 6,
     include_adjusted_daily: bool = True,
     upload: bool = True,
     include_minute: bool = False,
@@ -2045,7 +2078,7 @@ def sync_daily_cloud_pipeline(
     gdrive_runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """一键串行执行：日线更新 -> 辅助表追平 -> 全库体检门禁 -> 统一字段归档导出 -> Google Drive 增量同步（可选追加分钟线增量）。"""
+    """一键串行执行：日线更新 -> 辅助表与周频财报事件追平 -> 全库体检门禁 -> 统一字段归档导出 -> Google Drive 增量同步（可选追加分钟线增量）。"""
     from core.config import _UNSET as _CFG_UNSET, resolve_cloud_archive_folders
     from data.history import manifest as history_manifest, update_history as data_update_history
 
@@ -2061,7 +2094,9 @@ def sync_daily_cloud_pipeline(
     now_dt = now or now_shanghai()
     history_stats: dict[str, Any] | None = None
     if update_daily_history:
-        history_stats = data_update_history(settings, download=download, now=now_dt)
+        history_stats = _run_with_transient_retry(
+            lambda: data_update_history(settings, download=download, now=now_dt)
+        )
 
     hm = history_manifest(settings)
     hist_max = str((hm or {}).get("daily_k", {}).get("max_date") or now_dt.date().isoformat())
@@ -2084,12 +2119,14 @@ def sync_daily_cloud_pipeline(
         backfill_stats = {}
         if other_ds:
             backfill_stats.update(
-                backfill_aux_datasets(
-                    settings,
-                    other_ds,
-                    eff_start,
-                    eff_end,
-                    fetcher=fetcher,
+                _run_with_transient_retry(
+                    lambda: backfill_aux_datasets(
+                        settings,
+                        other_ds,
+                        eff_start,
+                        eff_end,
+                        fetcher=fetcher,
+                    )
                 )
             )
         if cm_selected:
@@ -2109,14 +2146,38 @@ def sync_daily_cloud_pipeline(
                     cm_max = str(cm_max_val) if cm_max_val else None
             if cm_max is None or (date.fromisoformat(eff_end) - date.fromisoformat(cm_max)).days >= 6:
                 backfill_stats.update(
-                    backfill_aux_datasets(
-                        settings,
-                        ["concept_members"],
-                        eff_end,
-                        eff_end,
-                        member_snapshot_every_n_days=1,
-                        fetcher=fetcher,
+                    _run_with_transient_retry(
+                        lambda: backfill_aux_datasets(
+                            settings,
+                            ["concept_members"],
+                            eff_end,
+                            eff_end,
+                            member_snapshot_every_n_days=1,
+                            fetcher=fetcher,
+                        )
                     )
+                )
+
+        # 周频自动追平严格 PIT 财报事件表 aux/financial_events.parquet（仅在真实 Tushare 环境且满间隔天数时执行）
+        if refresh_financial_events and fetcher is None and settings.credential("TUSHARE_TOKEN"):
+            from backtest.backfill import _load_aux_manifest
+            from backtest.migrate_legacy import refresh_recent_financial_events
+
+            aux_root = aux_dir(settings)
+            fe_path = aux_root / "financial_events.parquet"
+            aux_mf = _load_aux_manifest(aux_root)
+            fe_meta = (aux_mf.get("datasets") or {}).get("financial_events") or {}
+            last_fe_iso = str(fe_meta.get("as_of_date") or "").strip() or None
+            if last_fe_iso is None and fe_path.is_file():
+                last_fe_iso = datetime.fromtimestamp(fe_path.stat().st_mtime, tz=SHANGHAI).date().isoformat()
+            due_fe = (
+                (not fe_path.is_file())
+                or last_fe_iso is None
+                or (date.fromisoformat(eff_end) - date.fromisoformat(last_fe_iso)).days >= max(1, int(financial_refresh_interval_days))
+            )
+            if due_fe:
+                backfill_stats["financial_events"] = _run_with_transient_retry(
+                    lambda: refresh_recent_financial_events(settings, as_of_date=eff_end)
                 )
 
     export_stats = export_cloud_archive(

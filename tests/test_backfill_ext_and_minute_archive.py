@@ -785,6 +785,100 @@ class BackfillExtAndMinuteArchiveTests(unittest.TestCase):
             self.assertEqual(res3["skipped_count"], 1)
             self.assertEqual(fetch_calls, [])
 
+    def test_minute_archive_dual_sync_with_existing_local_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws_dual_min"
+            settings = _setup_ws_with_history(
+                ws,
+                days=[date(2026, 12, 1), date(2026, 12, 2)],
+                symbols=("600519.SH", "000001.SZ"),
+            )
+
+            # 预置本地 data/history/minute_bars/5m/year=2026/month=2026-12.parquet（仅含 2026-12-01）
+            local_p = settings.path("data") / "history" / "minute_bars" / "5m" / "year=2026" / "month=2026-12.parquet"
+            local_p.parent.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame(
+                [
+                    {
+                        "symbol": sym,
+                        "trade_time": "2026-12-01 09:35:00",
+                        "open": 10.0,
+                        "high": 10.5,
+                        "low": 9.8,
+                        "close": 10.2,
+                        "volume": 1000.0,
+                        "amount": 10100.0,
+                    }
+                    for sym in ("600519.SH", "000001.SZ")
+                ]
+            ).write_parquet(local_p)
+
+            fetch_calls: list[str] = []
+
+            def fake_min_fetcher(syms, day_iso: str, ts_freq: str) -> list[dict]:
+                fetch_calls.append(day_iso)
+                return [
+                    {
+                        "ts_code": s,
+                        "trade_time": f"{day_iso} 09:35:00",
+                        "open": 10.0,
+                        "high": 10.5,
+                        "low": 9.8,
+                        "close": 10.2,
+                        "vol": 1000.0,
+                        "amount": 10100.0,
+                    }
+                    for s in syms
+                ]
+
+            remote_items: dict[str, dict[str, dict]] = {"root": {}}
+            file_blobs: dict[str, bytes] = {}
+            next_id = [1]
+
+            def fake_gdrive(args: list[str]) -> tuple[int, str, str]:
+                if args[:2] == ["readonly", "ls"]:
+                    pid = args[2] if len(args) > 2 and not args[2].startswith("-") else "root"
+                    return 0, json.dumps(list(remote_items.get(pid, {}).values())), ""
+                if args[:2] == ["mutate", "mkdir"]:
+                    name = args[2]
+                    pid = args[args.index("--parent") + 1] if "--parent" in args else "root"
+                    nid = f"fld_{next_id[0]}"
+                    next_id[0] += 1
+                    remote_items.setdefault(pid, {})[name] = {"id": nid, "name": name, "mimeType": "application/vnd.google-apps.folder"}
+                    remote_items[nid] = {}
+                    return 0, f"Created folder: {name} (ID: {nid})", ""
+                if args[:2] == ["mutate", "upload"]:
+                    fpath = Path(args[2])
+                    pid = args[args.index("--parent") + 1]
+                    nid = f"file_{next_id[0]}"
+                    next_id[0] += 1
+                    blob = fpath.read_bytes()
+                    file_blobs[nid] = blob
+                    remote_items[pid][fpath.name] = {"id": nid, "name": fpath.name, "mimeType": "application/octet-stream", "size": str(len(blob))}
+                    return 0, f"Uploaded: {fpath.name} (ID: {nid})", ""
+                if args[:2] == ["readonly", "info"]:
+                    fid = args[2]
+                    return 0, json.dumps({"id": fid, "size": str(len(file_blobs[fid]))}), ""
+                raise AssertionError(f"unexpected args: {args}")
+
+            res = archive_minute_bars_to_gdrive(
+                settings,
+                freqs=("5m",),
+                minute_fetcher=fake_min_fetcher,
+                gdrive_runner=fake_gdrive,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["sync_local_history"])
+            # 必须直接复用本地 12-01 seed，仅拉取缺失的 12-02
+            self.assertEqual(fetch_calls, ["2026-12-02"])
+            # 本地分钟线月表必须同步更新包含 12-01 与 12-02 共 4 行
+            updated_local = pl.read_parquet(local_p)
+            self.assertEqual(updated_local.height, 4)
+            self.assertEqual(
+                sorted(set(str(t)[:10] for t in updated_local["trade_time"].to_list())),
+                ["2026-12-01", "2026-12-02"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -411,6 +411,88 @@ class ArchiveAndSyncTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(json.loads(buf.getvalue())["ok"])
 
+    def test_gdrive_403_quota_retry_failed_claim_recovery_and_financial_periods(self) -> None:
+        from backtest.archive import _default_gdrive_runner
+        from backtest.migrate_legacy import _recent_closed_report_periods
+        from ledger.store import acquire_claim, get_claim, mark_claim_completed, mark_claim_failed
+
+        # 1) 验证 Google Drive 403 配额超限会触发重试，而权限不足 403 不重试
+        quota_err = (
+            "googleapi: Error 403: Quota exceeded for quota metric 'Queries' "
+            "and limit 'Previous quota: Requests per minute' of service 'drive.googleapis.com'."
+        )
+        calls = [0]
+
+        class _FakeProc:
+            def __init__(self, rc: int, out: str = "", err: str = "") -> None:
+                self.returncode = rc
+                self.stdout = out
+                self.stderr = err
+
+        def fake_run_quota(*args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 1:
+                return _FakeProc(1, "", quota_err)
+            return _FakeProc(0, '{"id":"ok"}', "")
+
+        with (
+            patch("backtest.archive.shutil.which", return_value="/usr/bin/gdrive"),
+            patch("backtest.archive.time_mod.sleep", return_value=None),
+            patch("backtest.archive.subprocess.run", side_effect=fake_run_quota),
+        ):
+            rc, out, _ = _default_gdrive_runner(["mutate", "update", "f1", "a.parquet"])
+            self.assertEqual(rc, 0)
+            self.assertIn("ok", out)
+            self.assertEqual(calls[0], 2)
+
+        perm_calls = [0]
+
+        def fake_run_perm(*args, **kwargs):
+            perm_calls[0] += 1
+            return _FakeProc(1, "", "googleapi: Error 403: Insufficient Permission")
+
+        with (
+            patch("backtest.archive.shutil.which", return_value="/usr/bin/gdrive"),
+            patch("backtest.archive.time_mod.sleep", return_value=None),
+            patch("backtest.archive.subprocess.run", side_effect=fake_run_perm),
+        ):
+            rc, _, _ = _default_gdrive_runner(["mutate", "update", "f1", "a.parquet"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(perm_calls[0], 1)
+
+        # 2) 验证基础设施失败 claim 允许重认领、completed 严格防重
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _setup_sample_history(Path(tmp) / "retry_ws")
+            t0 = datetime(2026, 6, 12, 16, 12, tzinfo=SHANGHAI)
+            self.assertTrue(acquire_claim(settings, "cloud_archive", "1.0.0", "2026-06-12", "cloud_sync", t0, now=t0))
+            mark_claim_failed(settings, "cloud_archive", "1.0.0", "2026-06-12", "cloud_sync", "quota 403", now=t0)
+            # 默认不允许重认领
+            self.assertFalse(acquire_claim(settings, "cloud_archive", "1.0.0", "2026-06-12", "cloud_sync", t0, now=t0))
+            # 基础设施显式允许重试 failed 记录
+            self.assertTrue(
+                acquire_claim(
+                    settings, "cloud_archive", "1.0.0", "2026-06-12", "cloud_sync", t0, allow_retry_failed=True, now=t0
+                )
+            )
+            self.assertEqual(get_claim(settings, "cloud_archive", "1.0.0", "2026-06-12", "cloud_sync").status, "running")
+            mark_claim_completed(settings, "cloud_archive", "1.0.0", "2026-06-12", "cloud_sync", "cloud_sync_20260612", now=t0)
+            # completed 即使 allow_retry_failed=True 也不允许重认领
+            self.assertFalse(
+                acquire_claim(
+                    settings, "cloud_archive", "1.0.0", "2026-06-12", "cloud_sync", t0, allow_retry_failed=True, now=t0
+                )
+            )
+
+        # 3) 验证动态报告期跨年推导
+        self.assertEqual(
+            _recent_closed_report_periods(date(2026, 12, 14), count=4),
+            ("20251231", "20260331", "20260630", "20260930"),
+        )
+        self.assertEqual(
+            _recent_closed_report_periods(date(2027, 1, 5), count=4),
+            ("20260331", "20260630", "20260930", "20261231"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -541,6 +541,7 @@ def archive_minute_bars_to_gdrive(
     requests_per_minute: int = 360,
     upload: bool = True,
     cleanup_local: bool = True,
+    sync_local_history: bool | None = None,
     overwrite: bool = False,
     folder_name: str | None = None,
     parent_folder_name: Any = _MIN_ARCHIVE_UNSET,
@@ -575,6 +576,8 @@ def archive_minute_bars_to_gdrive(
     limiter = _SlidingRateLimiter(requests_per_minute)
 
     tmp_root = settings.path("data") / "_tmp_minute_archive"
+    local_minute_root = _history_root(settings) / "minute_bars"
+    eff_sync_local = local_minute_root.is_dir() if sync_local_history is None else bool(sync_local_history)
     remote_dk_cache = tmp_root / "_remote_daily_k"
     state_path = settings.path("data") / ".gdrive_minute_sync_state.json"
     sync_state = _load_json_dict(state_path)
@@ -760,6 +763,7 @@ def archive_minute_bars_to_gdrive(
                 if not target_days:
                     continue
 
+                local_month_path = local_minute_root / freq / f"year={yr_str}" / f"month={ym}.parquet"
                 prev_rec = synced_files.get(rel_posix) if isinstance(synced_files.get(rel_posix), dict) else None
                 can_skip = False
                 if not overwrite and prev_rec is not None and prev_rec.get("audit_ok"):
@@ -775,6 +779,23 @@ def archive_minute_bars_to_gdrive(
                             else:
                                 # 兼容不含日期边界的旧版 manifest 记录
                                 can_skip = True
+                if can_skip and eff_sync_local:
+                    # 启用本地分钟线双端同步时，确保本地对应月表也已存在且覆盖最新目标交易日
+                    if not local_month_path.is_file():
+                        can_skip = False
+                    else:
+                        try:
+                            loc_days_df = (
+                                pl.scan_parquet(str(local_month_path))
+                                .select(pl.col("trade_time").cast(pl.String).str.slice(0, 10).alias("_td"))
+                                .unique()
+                                .collect()
+                            )
+                            loc_days = {str(d) for d in loc_days_df["_td"].to_list() if d}
+                            if not set(target_days).issubset(loc_days):
+                                can_skip = False
+                        except Exception:
+                            can_skip = False
                 if can_skip:
                     skipped_months.append(rel_posix)
                     if progress_callback is not None:
@@ -810,7 +831,10 @@ def archive_minute_bars_to_gdrive(
                         _r_entry = _r_listing.get(f"month={ym}.parquet")
                         if isinstance(_r_entry, dict) and _r_entry.get("id"):
                             seed_fid = str(_r_entry["id"])
-                    if month_parquet.is_file():
+                    if eff_sync_local and local_month_path.is_file():
+                        shutil.copy2(local_month_path, seed_candidate)
+                        seed_parquet = seed_candidate
+                    elif month_parquet.is_file():
                         shutil.copy2(month_parquet, seed_candidate)
                         seed_parquet = seed_candidate
                     elif upload and seed_fid:
@@ -929,6 +953,20 @@ def archive_minute_bars_to_gdrive(
 
                     file_sha = _sha256_file(month_parquet)
                     file_bytes = int(month_parquet.stat().st_size)
+                    if eff_sync_local:
+                        local_month_path.parent.mkdir(parents=True, exist_ok=True)
+                        loc_tmp = local_month_path.with_name(
+                            f".{local_month_path.name}.{os.getpid()}.{time_mod.time_ns()}.tmp"
+                        )
+                        try:
+                            shutil.copy2(month_parquet, loc_tmp)
+                            os.replace(loc_tmp, local_month_path)
+                        finally:
+                            if loc_tmp.exists():
+                                try:
+                                    loc_tmp.unlink()
+                                except OSError:
+                                    pass
                     fid: str | None = None
                     if upload:
                         remote_parent_id, listing = _resolve_minute_folder((freq, f"year={yr_str}"))
@@ -1016,6 +1054,7 @@ def archive_minute_bars_to_gdrive(
     summary = {
         "ok": quota_exhausted_msg is None and not failed_months,
         "freqs": norm_freqs,
+        "sync_local_history": eff_sync_local,
         "completed_count": len(completed_months),
         "skipped_count": len(skipped_months),
         "failed_count": len(failed_months),

@@ -1155,12 +1155,62 @@ def supplement_2026_financial_events(
         )
     _atomic_write_parquet(merged, fe_dest)
     return {
+        "periods": list(eff_periods),
         "new_2026_events": new_df.height,
+        "new_events": new_df.height,
         "total_events": merged.height,
         "max_period": str(merged["report_period"].max()) if merged.height > 0 else None,
         "max_effective_date": str(merged["effective_date"].max()) if merged.height > 0 else None,
         "file": str(fe_dest),
     }
+
+
+def _recent_closed_report_periods(as_of: date, count: int = 4) -> tuple[str, ...]:
+    """返回截至 as_of（不含当日未结束季度）最近的 count 个标准季报报告期 YYYYMMDD（升序）。"""
+    quarter_ends = ((3, 31), (6, 30), (9, 30), (12, 31))
+    candidates: list[date] = []
+    for yr in (as_of.year - 2, as_of.year - 1, as_of.year):
+        for mm, dd in quarter_ends:
+            qd = date(yr, mm, dd)
+            if qd < as_of:
+                candidates.append(qd)
+    candidates.sort()
+    selected = candidates[-max(1, int(count)) :]
+    return tuple(d.strftime("%Y%m%d") for d in selected)
+
+
+def refresh_recent_financial_events(
+    settings: Settings,
+    *,
+    as_of_date: str | date | None = None,
+    periods_count: int = 4,
+    http: Callable[..., tuple[bytes, datetime]] = http_fetch,
+) -> dict[str, Any]:
+    """按截至日期自动追平最近若干个已截止报告期的严格 PIT 财报事件表 aux/financial_events.parquet。"""
+    from backtest.backfill import _update_aux_manifest
+    from core.market import now_shanghai
+
+    if as_of_date is None:
+        ref_d = now_shanghai().date()
+    elif isinstance(as_of_date, date):
+        ref_d = as_of_date
+    else:
+        ref_d = date.fromisoformat(str(as_of_date)[:10])
+
+    periods = _recent_closed_report_periods(ref_d, count=periods_count)
+    res = supplement_2026_financial_events(settings, periods=periods, http=http)
+    _update_aux_manifest(
+        settings.path("data") / "history" / "aux",
+        "financial_events",
+        {
+            "as_of_date": ref_d.isoformat(),
+            "periods": list(periods),
+            "total_events": res["total_events"],
+            "max_period": res["max_period"],
+            "max_effective_date": res["max_effective_date"],
+        },
+    )
+    return res
 
 
 def migrate_all_legacy_data(
