@@ -909,14 +909,18 @@ def build_standard_universe(
     settings: Settings | None = None,
     *,
     panel: HistoryPanel | None = None,
-    start_date: str = "2015-01-01",
-    end_date: str = "2026-11-27",
+    start_date: str | date | None = "2015-01-01",
+    end_date: str | date | None = None,
     spec: UniverseSpec | None = None,
     attach_datasets: str | Sequence[str] | None = ("daily_metrics",),
     include_public_pv: bool = True,
 ) -> tuple[HistoryPanel, Any]:
     """构建标准研究初池（流动性/流通市值双门槛 + 三项极粗颗粒度硬排雷 + 按需挂载扩展 PIT 表）。"""
     import polars as pl
+    from data.fields import parse_iso_date
+
+    s_iso = parse_iso_date(start_date, "start_date").isoformat() if start_date is not None else None
+    e_iso = parse_iso_date(end_date, "end_date").isoformat() if end_date is not None else None
 
     eff_spec = spec or UniverseSpec()
     req_aux = _resolve_aux_list(attach_datasets, include_daily_metrics=True)
@@ -935,8 +939,8 @@ def build_standard_universe(
             raise ResearchError("未传入 panel 时必须提供 settings")
         hist_panel = load_history_panel(
             settings,
-            start_date=start_date,
-            end_date=end_date,
+            start_date=s_iso,
+            end_date=e_iso,
             warmup_calendar_days=400,
             load_aux=load_aux_list,
         )
@@ -973,7 +977,10 @@ def build_standard_universe(
     else:
         amt_col = "amount_mean_20d"
 
-    df = df.filter((pl.col("trade_date") >= start_date) & (pl.col("trade_date") <= end_date))
+    if s_iso is not None:
+        df = df.filter(pl.col("trade_date") >= s_iso)
+    if e_iso is not None:
+        df = df.filter(pl.col("trade_date") <= e_iso)
 
     # 3. 严格 PIT ST / 退市整理期过滤与 PIT 申万一级行业挂载
     if eff_spec.exclude_st:
@@ -3510,10 +3517,10 @@ def run_single_factor_study(
     universe_df: Any | None = None,
     factor_fn: Callable[[Any], Any] | None = None,
     factor_registry: FactorRegistry | None = None,
-    start_date: str = "2015-01-01",
-    end_date: str = "2026-11-27",
-    train_end: str = "2020-12-31",
-    valid_end: str = "2023-12-31",
+    start_date: str | date | None = "2015-01-01",
+    end_date: str | date | None = None,
+    train_end: str | date | None = "2020-12-31",
+    valid_end: str | date | None = "2023-12-31",
     horizons: Sequence[int] = (1, 5, 10, 20),
     direction_horizon: int = 20,
     embargo_days: int | None = None,
@@ -3621,14 +3628,15 @@ def run_single_factor_study(
         eval_col = fid
 
     eval_days = sorted(str(d) for d in u_df["trade_date"].unique().to_list())
+    use_explicit_split = train_end is not None or valid_end is not None
     split = build_temporal_split(
         eval_days,
         forward_horizon=max(sorted_h),
         embargo_days=eff_embargo,
-        train_start=start_date,
+        train_start=start_date if use_explicit_split else None,
         train_end=train_end,
         valid_end=valid_end,
-        test_end=end_date,
+        test_end=end_date if use_explicit_split else None,
     )
     validate_temporal_split(split, eval_days)
     split_markers = (

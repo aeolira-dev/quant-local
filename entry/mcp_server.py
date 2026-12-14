@@ -23,7 +23,11 @@ from data.fields import (
     TOP10_SCOPES,
     parse_iso_date,
 )
-from entry.scheduler import build_schedule_specs
+from entry.scheduler import (
+    build_schedule_specs,
+    render_linux_cron_schedule,
+    render_windows_schedule_script,
+)
 from entry.workspace import (
     execute_account_init,
     execute_account_list,
@@ -711,13 +715,14 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "quant_generate_schedule",
-            "description": "枚举各策略声明的定时执行窗口与 16:05 日线增量更新规格（仅返回结构化计划，不自动修改系统计划任务）。",
+            "description": "枚举各策略声明的定时执行窗口与盘后增量/云端同步规格，并生成可移植的 Windows PowerShell 或 Linux/macOS crontab 脚本（仅返回内容，不自动修改系统计划任务）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "strategy_id": {"type": "string", "description": "可选指定策略编号。"},
                     "include_history_update": {"type": "boolean", "description": "是否包含 16:05 本地日线增量更新任务（未指定 strategy_id 时默认包含）。"},
                     "auto_sim": {"type": "boolean", "default": True, "description": "confirm 定时任务是否附带 --auto-sim 开关。"},
+                    "platform": {"type": "string", "enum": ["windows", "linux"], "default": "windows", "description": "目标定时任务平台：windows（任务计划程序 PowerShell）或 linux（crontab）。"},
                 },
                 "additionalProperties": False,
             },
@@ -885,7 +890,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "factor_id": {"type": "string", "description": "待评估因子 ID（如 turnover_mean_20d、ma60_bias、pead_profit_accel 等）。"},
                     "start_date": {"type": "string", "default": "2015-01-01", "description": "研究起始日 YYYY-MM-DD。"},
-                    "end_date": {"type": "string", "default": "2026-11-27", "description": "研究结束日 YYYY-MM-DD。"},
+                    "end_date": {"type": "string", "description": "研究结束日 YYYY-MM-DD（省略时自动对齐本地历史库最新交易日）。"},
                     "train_end": {"type": "string", "default": "2020-12-31", "description": "Train 结束日 YYYY-MM-DD。"},
                     "valid_end": {"type": "string", "default": "2023-12-31", "description": "Valid 结束日 YYYY-MM-DD。"},
                     "top_n": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "目标持仓数 Top N（默认 50）。"},
@@ -958,7 +963,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "description": "可选多组消融对照方案规格（共享同一次 12 年初池与基础因子预处理，样本内按确定性规则盲选冻结主方案）。",
                     },
                     "start_date": {"type": "string", "default": "2015-01-01", "description": "研究起始日 YYYY-MM-DD。"},
-                    "end_date": {"type": "string", "default": "2026-11-27", "description": "研究结束日 YYYY-MM-DD。"},
+                    "end_date": {"type": "string", "description": "研究结束日 YYYY-MM-DD（省略时自动对齐本地历史库最新交易日）。"},
                     "train_end": {"type": "string", "default": "2020-12-31", "description": "Train 结束日 YYYY-MM-DD。"},
                     "valid_end": {"type": "string", "default": "2023-12-31", "description": "Valid 结束日 YYYY-MM-DD。"},
                     "rebalance_freqs": {
@@ -1477,6 +1482,9 @@ class QuantMCPServer:
         strategy_id = _optional_str(args, "strategy_id")
         include_history_update = _optional_tribool(args, "include_history_update")
         auto_sim = _optional_bool(args, "auto_sim", True)
+        platform_name = (_optional_str(args, "platform") or "windows").strip().lower()
+        if platform_name not in ("windows", "linux"):
+            raise ValueError(f"platform 必须为 'windows' 或 'linux': {platform_name!r}")
         specs = build_schedule_specs(
             settings,
             strategy_id=strategy_id,
@@ -1484,10 +1492,21 @@ class QuantMCPServer:
             auto_sim=auto_sim,
             strategy_registry=self._strategy_registry,
         )
+        ps_script = render_windows_schedule_script(specs, private_dir=settings.root)
+        cron_script = render_linux_cron_schedule(specs, private_dir=settings.root)
+        cli_hint = (
+            "uv run python -m entry schedule generate --platform linux --output quant_local.cron"
+            if platform_name == "linux"
+            else "uv run python -m entry schedule generate --output register_tasks.ps1"
+        )
         return {
+            "platform": platform_name,
             "tasks": [t.to_dict() for t in specs],
             "task_count": len(specs),
-            "cli_hint": "uv run python -m entry schedule generate --output register_tasks.ps1",
+            "script": cron_script if platform_name == "linux" else ps_script,
+            "powershell_script": ps_script,
+            "cron_script": cron_script,
+            "cli_hint": cli_hint,
         }, settings
 
     def _handle_run_backtest(self, args: dict[str, Any]) -> tuple[Any, Settings]:
@@ -1811,7 +1830,7 @@ class QuantMCPServer:
         settings = self._resolve_settings()
         factor_id = _require_str(args, "factor_id")
         start_date = _optional_iso_date(args, "start_date") or "2015-01-01"
-        end_date = _optional_iso_date(args, "end_date") or "2026-11-27"
+        end_date = _optional_iso_date(args, "end_date")
         train_end = _optional_iso_date(args, "train_end") or "2020-12-31"
         valid_end = _optional_iso_date(args, "valid_end") or "2023-12-31"
         top_n = _clamp_int(args.get("top_n"), default=50, minimum=1, maximum=500)
@@ -1998,7 +2017,7 @@ class QuantMCPServer:
             raise ValueError("缺少必填对象参数: 'primary_spec'")
         ablation_specs = _optional_dict_list(args, "ablation_specs") or []
         start_date = _optional_iso_date(args, "start_date") or "2015-01-01"
-        end_date = _optional_iso_date(args, "end_date") or "2026-11-27"
+        end_date = _optional_iso_date(args, "end_date")
         train_end = _optional_iso_date(args, "train_end") or "2020-12-31"
         valid_end = _optional_iso_date(args, "valid_end") or "2023-12-31"
         rebalance_freqs = _optional_int_list(

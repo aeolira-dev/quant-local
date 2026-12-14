@@ -202,17 +202,39 @@ _DEFAULT_CONFIG_TOML = """# 个人量化工作区配置文件（位于源码目�
 # southbound_flow = ["eastmoney"]
 # block_trades = ["tushare", "eastmoney"]
 #
+# [data.endpoints]
+# fuyao = "https://fuyao.aicubes.cn"
+# tushare = "https://api.tushare.pro"
+#
+# [channels.endpoints]
+# telegram = "https://api.telegram.org"
+# wecom = "https://qyapi.weixin.qq.com"
+#
+# [cloud_archive]
+# folder_name = "quant_data"
+# parent_folder_name = "Colab Notebooks"
+#
 # [report.public_site]
 # site_dir = "~/Documents/QuantPublicSite"
 # title = "量化策略公开战绩与前向跟踪"
 # include_private_ids = []
 # base_url = ""
 #
+# [report.backtest]
+# secondary_benchmark = "H00300.CSI"   # 设为 "none" 可关闭副基准叠加
+#
+# [[backtest.symbol_migrations]]
+# # 可选追加自定义 A 股 1:1 更名换码连续性规则（与内置核实清单自动合并去重）
+# # old_symbol = "000022.SZ"
+# # new_symbol = "001872.SZ"
+# # effective_date = "2018-12-26"
+# # note = "示例 1:1 换码"
+#
 # [strategy_categories]
 # 引擎原生内置 "multifactor"（多因子策略）与 "other"（其他/未分类）；
-# 本地策略 META.category 可填任意自定义分类键，在此可选配置中文展示名：
+# 本地策略 META.category 可填任意自定义分类键，在此可选配置中文展示名与报告剖析插槽（slot_kind）：
 # timing_rotation = "择时与趋势进攻"
-# event_short = "短线事件与形态"
+# event_short = { label = "短线事件与形态", slot_kind = "mainline_short" }
 #
 # [strategy_families]
 # 可选：无需修改历史只读 bt_*.json，即可按 strategy_id 或 family_id 统一归组与标注统一规格名片：
@@ -313,6 +335,7 @@ def _collect_strategy_meta_map(
                 "timing_risk_rule": list(spec.timing_risk_rule),
                 "banned_scope": list(spec.banned_scope),
                 "verdict_status": spec.verdict_status,
+                "slot_kind": spec.slot_kind,
             }
     except Exception:  # noqa: BLE001
         pass
@@ -2620,6 +2643,9 @@ def execute_backtest_audit(
     return audit_history_quality(settings, write_report=write_report)
 
 
+_WS_UNSET = object()
+
+
 def execute_minute_cloud_sync(
     settings: Settings,
     *,
@@ -2633,13 +2659,20 @@ def execute_minute_cloud_sync(
     upload: bool = True,
     cleanup_local: bool = True,
     overwrite: bool = False,
-    folder_name: str = "quant_data",
-    parent_folder_name: str | None = "Colab Notebooks",
+    folder_name: str | None = None,
+    parent_folder_name: Any = _WS_UNSET,
     minute_fetcher: Callable[[Sequence[str], str, str], list[dict[str, Any]]] | None = None,
     gdrive_runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """按月流式拉取历史分钟线、体检校验并直传 Google Drive 后清理本地临时文件。"""
+    from core.config import _UNSET as _CFG_UNSET, resolve_cloud_archive_folders
+
+    eff_folder, eff_parent = resolve_cloud_archive_folders(
+        settings,
+        folder_name=folder_name,
+        parent_folder_name=_CFG_UNSET if parent_folder_name is _WS_UNSET else parent_folder_name,
+    )
     return archive_minute_bars_to_gdrive(
         settings,
         freqs=list(freqs),
@@ -2652,8 +2685,8 @@ def execute_minute_cloud_sync(
         upload=upload,
         cleanup_local=cleanup_local,
         overwrite=overwrite,
-        folder_name=folder_name,
-        parent_folder_name=parent_folder_name,
+        folder_name=eff_folder,
+        parent_folder_name=eff_parent,
         minute_fetcher=minute_fetcher,
         gdrive_runner=gdrive_runner,
         progress_callback=progress_callback,
@@ -2673,8 +2706,8 @@ def execute_cloud_sync(
     include_minute: bool | None = None,
     minute_freqs: Iterable[str] = ("5m", "1m"),
     catchup: bool = False,
-    folder_name: str = "quant_data",
-    parent_folder_name: str | None = "Colab Notebooks",
+    folder_name: str | None = None,
+    parent_folder_name: Any = _WS_UNSET,
     fetcher: Callable[..., DataResult] | None = None,
     minute_fetcher: Callable[[Sequence[str], str, str], list[dict[str, Any]]] | None = None,
     download: Callable[[str, Path], int | None] | None = None,
@@ -2682,6 +2715,13 @@ def execute_cloud_sync(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """执行盘后辅助库追平、全库体检门禁、统一字段归档与 Google Drive 增量同步（支持晚间补齐分钟线）。"""
+    from core.config import _UNSET as _CFG_UNSET, resolve_cloud_archive_folders
+
+    eff_folder, eff_parent = resolve_cloud_archive_folders(
+        settings,
+        folder_name=folder_name,
+        parent_folder_name=_CFG_UNSET if parent_folder_name is _WS_UNSET else parent_folder_name,
+    )
     eff_skip_update = True if catchup else skip_update
     eff_include_minute = catchup if include_minute is None else bool(include_minute)
     return _run_scheduled_infra_task(
@@ -2712,8 +2752,8 @@ def execute_cloud_sync(
             upload=not skip_upload,
             include_minute=eff_include_minute,
             minute_freqs=tuple(minute_freqs),
-            folder_name=folder_name,
-            parent_folder_name=parent_folder_name,
+            folder_name=eff_folder,
+            parent_folder_name=eff_parent,
             download=download,
             fetcher=fetcher,
             minute_fetcher=minute_fetcher,
@@ -3709,7 +3749,7 @@ def execute_research_factor_study(
     factor_id: str,
     *,
     start_date: str | date = "2015-01-01",
-    end_date: str | date = "2026-11-27",
+    end_date: str | date | None = None,
     train_end: str | date = "2020-12-31",
     valid_end: str | date = "2023-12-31",
     top_n: int = 50,
@@ -3733,7 +3773,7 @@ def execute_research_factor_study(
 ) -> dict[str, Any]:
     """执行标准初池单因子七步检验与 Top-N / Buffer-M 扣费回测，可选自动落盘并导出复盘 HTML 报告。"""
     s_iso = parse_iso_date(start_date, "start_date").isoformat()
-    e_iso = parse_iso_date(end_date, "end_date").isoformat()
+    e_iso = parse_iso_date(end_date, "end_date").isoformat() if end_date is not None else None
     tr_e_iso = parse_iso_date(train_end, "train_end").isoformat()
     va_e_iso = parse_iso_date(valid_end, "valid_end").isoformat()
     bt_spec = BufferedBacktestSpec(
@@ -4033,7 +4073,7 @@ def execute_research_multifactor_study(
     *,
     ablation_specs: Sequence[Any] = (),
     start_date: str | date = "2015-01-01",
-    end_date: str | date = "2026-11-27",
+    end_date: str | date | None = None,
     train_end: str | date = "2020-12-31",
     valid_end: str | date = "2023-12-31",
     top_n: int = 50,
@@ -4056,7 +4096,7 @@ def execute_research_multifactor_study(
 ) -> dict[str, Any]:
     """执行标准初池多因子合成、三级消融/调仓频率横评与样本内盲选冻结，可选自动落盘并导出离线 HTML 报告。"""
     s_iso = parse_iso_date(start_date, "start_date").isoformat()
-    e_iso = parse_iso_date(end_date, "end_date").isoformat()
+    e_iso = parse_iso_date(end_date, "end_date").isoformat() if end_date is not None else None
     tr_e_iso = parse_iso_date(train_end, "train_end").isoformat()
     va_e_iso = parse_iso_date(valid_end, "valid_end").isoformat()
     if initial_cash_yuan is not None:

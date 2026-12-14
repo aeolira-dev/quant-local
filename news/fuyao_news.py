@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from core.config import Settings
 from core.market import normalize_symbol, now_shanghai
 from core.models import Gap
-from data.http import SourceError, decode_json, fetch
+from data.http import SourceError, decode_json, fetch, resolve_service_endpoint
 from news.models import (
     NewsFetchResult,
     NewsItem,
@@ -22,7 +22,8 @@ from news.models import (
 )
 
 CREDENTIAL = "FUYAO_API_KEY"
-BASE_URL = "https://fuyao.aicubes.cn"
+_DEFAULT_BASE_URL = "https://fuyao.aicubes.cn"
+BASE_URL = _DEFAULT_BASE_URL
 FLASH_LIST_ENDPOINT = "/api/news/flash/list"
 STOCK_TIMELINE_ENDPOINT = "/api/news/stock/timeline-list"
 TOPIC_HOT_LIST_ENDPOINT = "/api/news/topic/hot-list"
@@ -59,9 +60,11 @@ def _call_fuyao_news(
     http_fn: Callable[..., tuple[bytes, datetime]],
     *,
     min_interval: float,
+    settings: Settings | None = None,
 ) -> tuple[Any, datetime]:
     qs = f"?{urlencode(query)}" if query else ""
-    url = f"{BASE_URL}{endpoint}{qs}"
+    base_url = resolve_service_endpoint("fuyao", "FUYAO_BASE_URL", BASE_URL, _DEFAULT_BASE_URL, settings=settings)
+    url = f"{base_url}{endpoint}{qs}"
     raw, received_at = http_fn(
         url,
         method="GET",
@@ -214,7 +217,7 @@ def fetch_fuyao_flash(
     query: dict[str, Any] = {"tag_id": int(tag_id), "seq": int(seq)}
     try:
         data, received_at = _call_fuyao_news(
-            FLASH_LIST_ENDPOINT, query, api_key, http_fn, min_interval=min_interval
+            FLASH_LIST_ENDPOINT, query, api_key, http_fn, min_interval=min_interval, settings=settings
         )
     except SourceError as exc:
         return NewsFetchResult(
@@ -320,7 +323,7 @@ def fetch_fuyao_stock_news(
     }
     try:
         data, received_at = _call_fuyao_news(
-            STOCK_TIMELINE_ENDPOINT, query, api_key, http_fn, min_interval=min_interval
+            STOCK_TIMELINE_ENDPOINT, query, api_key, http_fn, min_interval=min_interval, settings=settings
         )
     except SourceError as exc:
         return NewsFetchResult(
@@ -421,7 +424,7 @@ def fetch_fuyao_hot_topics(
     query = {"tab_id": int(tab_id), "limit": clamped_limit}
     try:
         data, received_at = _call_fuyao_news(
-            TOPIC_HOT_LIST_ENDPOINT, query, api_key, http_fn, min_interval=min_interval
+            TOPIC_HOT_LIST_ENDPOINT, query, api_key, http_fn, min_interval=min_interval, settings=settings
         )
     except SourceError as exc:
         return NewsFetchResult(
@@ -512,7 +515,7 @@ def fetch_fuyao_article_detail(
     query = {"client_type": str(client_type or "WEB"), "encoded_seq": encoded_seq}
     try:
         data, received_at = _call_fuyao_news(
-            ARTICLE_DETAIL_ENDPOINT, query, api_key, http_fn, min_interval=min_interval
+            ARTICLE_DETAIL_ENDPOINT, query, api_key, http_fn, min_interval=min_interval, settings=settings
         )
     except SourceError as exc:
         return NewsFetchResult(

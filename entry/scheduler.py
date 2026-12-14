@@ -349,13 +349,109 @@ def render_windows_schedule_script(
     return "\n".join(lines)
 
 
-def write_schedule_script(script_text: str, output_path: str | Path) -> Path:
-    """以 UTF-8 BOM 原子写入 PowerShell 定时脚本（兼容 Windows PowerShell 5.1）。"""
+def _sh_double_quote(text: str) -> str:
+    """生成仅允许 $HOME 展开、其余特殊字符转义的 POSIX 双引号路径表达式。"""
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("`", "\\`")
+        .replace("$", "\\$")
+    )
+    if escaped.startswith("\\$HOME/") or escaped == "\\$HOME":
+        escaped = "$" + escaped[2:]
+    return f'"{escaped}"'
+
+
+def _sh_portable_path_expr(path: Path) -> str:
+    """将位于当前用户主目录下的路径渲染为可移植的 `"$HOME/..."`，避免写死本机用户名。"""
+    resolved = path.resolve()
+    home = Path.home().resolve()
+    try:
+        rel = resolved.relative_to(home)
+    except ValueError:
+        return _sh_double_quote(str(resolved))
+    if not rel.parts:
+        return '"$HOME"'
+    rel_posix = "/".join(rel.parts)
+    return _sh_double_quote(f"$HOME/{rel_posix}")
+
+
+_CRON_DAY_MAP: dict[str, int] = {
+    "SUN": 0,
+    "MON": 1,
+    "TUE": 2,
+    "WED": 3,
+    "THU": 4,
+    "FRI": 5,
+    "SAT": 6,
+}
+
+
+def render_linux_cron_schedule(
+    specs: list[ScheduledTaskSpec],
+    *,
+    repo_dir: Path | None = None,
+    private_dir: Path | None = None,
+    uv_exe: str | None = None,
+) -> str:
+    """生成用于 Linux / macOS `crontab` 的可移植定时任务清单（仅生成不自动安装）。
+
+    采用 `CRON_TZ=Asia/Shanghai` 与 `$HOME` 相对路径表达式，绝不硬编码本机用户名；
+    每条命令均带 `--scheduled`，由 ledger SQLite 原子防重认领并在非交易日自动跳过。
+    """
+    resolved_repo = (repo_dir or SOURCE_ROOT).resolve()
+    repo_expr = _sh_portable_path_expr(resolved_repo)
+    if private_dir is not None:
+        priv_expr = _sh_portable_path_expr(private_dir)
+    else:
+        priv_expr = '"$HOME/Documents/QuantPrivate"'
+    uv_cmd = (uv_exe or "uv").strip() or "uv"
+    if not re.match(r"^[A-Za-z0-9_./-]+$", uv_cmd):
+        raise ValueError(f"uv_exe 含不安全字符: {uv_exe!r}")
+
+    lines = [
+        "# 自动生成的 Linux/macOS crontab 定时任务清单（仅供手动审核后通过 `crontab` 安装）",
+        "# 每个任务运行均带 --scheduled，由 ledger SQLite 原子防重认领并在非交易日自动跳过。",
+        "SHELL=/bin/sh",
+        "CRON_TZ=Asia/Shanghai",
+        "",
+    ]
+
+    for t in specs:
+        if not _SAFE_ID_RE.match(t.strategy_id) or not _SAFE_STAGE_RE.match(t.stage):
+            raise ValueError(f"任务规格含不安全字符: {t.task_name!r}")
+        hh_str, mm_str = t.trigger_time.split(":", 1)
+        hh = int(hh_str)
+        mm = int(mm_str)
+        day_nums = sorted({_CRON_DAY_MAP[d.upper()] for d in t.days if d.upper() in _CRON_DAY_MAP})
+        if day_nums == [1, 2, 3, 4, 5]:
+            dow_expr = "1-5"
+        elif day_nums:
+            dow_expr = ",".join(str(n) for n in day_nums)
+        else:
+            dow_expr = "*"
+        args_str = " ".join(t.command_args)
+        lines.append(f"# {t.task_name} ({t.window})")
+        lines.append(
+            f"{mm:02d} {hh:02d} * * {dow_expr} cd {repo_expr} && {uv_cmd} run python -m entry --root {priv_expr} {args_str}"
+        )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_schedule_script(
+    script_text: str,
+    output_path: str | Path,
+    *,
+    encoding: str = "utf-8-sig",
+) -> Path:
+    """原子写入定时任务脚本（Windows PowerShell 默认 UTF-8 BOM，Linux cron 可传 encoding='utf-8'）。"""
     dest = Path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{time_mod.time_ns()}.tmp")
     try:
-        tmp.write_text(script_text, encoding="utf-8-sig")
+        tmp.write_text(script_text, encoding=encoding)
         os.replace(tmp, dest)
     finally:
         if tmp.exists():

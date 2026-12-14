@@ -754,7 +754,7 @@ def fetch(
     req_fields = tuple(dict.fromkeys(required_fields))
     fetch_t0 = time.monotonic()
 
-    with request_log_scope(settings.path("data") / "logs"):
+    with request_log_scope(settings.path("data") / "logs", settings=settings):
         if dataset in _PIT_DAILY_CACHE_DATASETS and shape == "by_date":
             td_iso = parse_iso_date(params["trade_date"], "trade_date").isoformat()
             cached_pit = _load_pit_daily_cache(settings, dataset, td_iso, params, configured, req_fields)
@@ -1204,7 +1204,7 @@ def doctor(settings: Settings, *, probe: bool = False) -> dict[str, Any]:
     health_map, health_notes = load_health(h_path)
     health_updates: dict[str, dict[str, Any]] = {}
 
-    with request_log_scope(settings.path("data") / "logs"):
+    with request_log_scope(settings.path("data") / "logs", settings=settings):
         return _doctor_impl(settings, probe=probe, now_dt=now_dt, h_path=h_path, health_map=health_map, health_notes=health_notes, health_updates=health_updates)
 
 
@@ -1725,7 +1725,7 @@ def fetch_market_context(
     snapshot_result: DataResult | None = None,
 ) -> dict[str, Any] | None:
     """采集大盘环境快照（主要指数点位/涨跌幅 + 全市场涨跌平家数与成交额）。"""
-    with request_log_scope(settings.path("data") / "logs"):
+    with request_log_scope(settings.path("data") / "logs", settings=settings):
         return _fetch_market_context_impl(settings, snapshot_result=snapshot_result)
 
 

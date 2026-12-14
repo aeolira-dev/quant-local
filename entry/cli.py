@@ -20,6 +20,7 @@ from entry.plugin_sync import (
 )
 from entry.scheduler import (
     build_schedule_specs,
+    render_linux_cron_schedule,
     render_windows_schedule_script,
     write_schedule_script,
 )
@@ -663,13 +664,22 @@ def _cmd_schedule_generate(args: argparse.Namespace) -> int:
         include_cloud_sync=include_cloud,
         auto_sim=not args.no_auto_sim,
     )
-    script_text = render_windows_schedule_script(specs, private_dir=settings.root)
+    platform_name = str(getattr(args, "platform", None) or "windows").strip().lower()
+    if platform_name == "linux":
+        script_text = render_linux_cron_schedule(specs, private_dir=settings.root)
+        file_encoding = "utf-8"
+        platform_label = "Linux/macOS crontab"
+    else:
+        script_text = render_windows_schedule_script(specs, private_dir=settings.root)
+        file_encoding = "utf-8-sig"
+        platform_label = "Windows"
     written_path: Path | None = None
     if args.output:
-        written_path = write_schedule_script(script_text, args.output)
+        written_path = write_schedule_script(script_text, args.output, encoding=file_encoding)
     if args.json:
         _print_json(
             {
+                "platform": platform_name,
                 "tasks": [s.to_dict() for s in specs],
                 "task_count": len(specs),
                 "output_path": str(written_path) if written_path else None,
@@ -678,7 +688,7 @@ def _cmd_schedule_generate(args: argparse.Namespace) -> int:
         )
         return 0
     if written_path is not None:
-        print(f"已生成 Windows 定时任务脚本（{len(specs)} 条任务）：{written_path}")
+        print(f"已生成 {platform_label} 定时任务脚本（{len(specs)} 条任务）：{written_path}")
     else:
         print(script_text)
     return 0
@@ -898,6 +908,9 @@ def _cmd_backtest_audit(args: argparse.Namespace) -> int:
 def _cmd_backtest_cloud_sync(args: argparse.Namespace) -> int:
     settings = _load_ctx_settings(args)
     m_freqs = ("5m", "1m") if args.minute_freq == "both" else (args.minute_freq,)
+    cloud_extra: dict[str, Any] = {}
+    if args.parent_folder is not None:
+        cloud_extra["parent_folder_name"] = args.parent_folder or None
     res = execute_cloud_sync(
         settings,
         as_of_date=args.date,
@@ -911,7 +924,7 @@ def _cmd_backtest_cloud_sync(args: argparse.Namespace) -> int:
         minute_freqs=m_freqs,
         catchup=args.catchup,
         folder_name=args.folder,
-        parent_folder_name=args.parent_folder or None,
+        **cloud_extra,
     )
     if args.json:
         _print_json(res)
@@ -957,6 +970,9 @@ def _cmd_backtest_minute_sync(args: argparse.Namespace) -> int:
             flush=True,
         )
 
+    min_extra: dict[str, Any] = {}
+    if args.parent_folder is not None:
+        min_extra["parent_folder_name"] = args.parent_folder or None
     res = execute_minute_cloud_sync(
         settings,
         freqs=freqs,
@@ -970,8 +986,8 @@ def _cmd_backtest_minute_sync(args: argparse.Namespace) -> int:
         cleanup_local=not args.keep_local,
         overwrite=args.overwrite,
         folder_name=args.folder,
-        parent_folder_name=args.parent_folder or None,
         progress_callback=None if args.no_progress else _progress,
+        **min_extra,
     )
     if args.json:
         _print_json(res)
@@ -1758,16 +1774,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_portal.set_defaults(handler=_cmd_report_portal)
 
     # schedule generate
-    p_sched = sub.add_parser("schedule", help="Windows 定时任务脚本生成")
+    p_sched = sub.add_parser("schedule", help="Windows / Linux 跨平台定时任务脚本生成")
     p_sched_sub = p_sched.add_subparsers(dest="schedule_cmd", required=True)
-    p_sched_gen = p_sched_sub.add_parser("generate", parents=[common_flags], help="生成 Windows 任务计划程序脚本")
+    p_sched_gen = p_sched_sub.add_parser("generate", parents=[common_flags], help="生成 Windows 任务计划程序或 Linux crontab 定时脚本")
+    p_sched_gen.add_argument("--platform", choices=("windows", "linux"), default="windows", help="目标平台：windows（PowerShell，默认）或 linux（crontab）")
     p_sched_gen.add_argument("--strategy", default=None, help="仅针对指定策略生成（多个策略以英文逗号分隔）")
     p_sched_gen.add_argument("--include-history-update", action="store_true", help="强制包含 16:05 本地日线增量更新任务")
     p_sched_gen.add_argument("--no-history-update", action="store_true", help="不包含 16:05 本地日线增量更新任务")
     p_sched_gen.add_argument("--include-cloud-sync", action="store_true", help="强制包含 16:12 辅助补数体检与云端同步任务")
     p_sched_gen.add_argument("--no-cloud-sync", action="store_true", help="不包含 16:12 云端同步任务")
     p_sched_gen.add_argument("--no-auto-sim", action="store_true", help="confirm 定时任务不附加 --auto-sim")
-    p_sched_gen.add_argument("--output", default=None, help="将 PowerShell 脚本写入指定文件路径")
+    p_sched_gen.add_argument("--output", default=None, help="将生成的定时任务脚本写入指定文件路径")
     p_sched_gen.set_defaults(handler=_cmd_schedule_generate)
 
     # mcp
@@ -1857,8 +1874,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt_cloud.add_argument("--include-minute", action="store_true", help="同步追加近期 5m/1m 分钟线增量至 Google Drive")
     p_bt_cloud.add_argument("--minute-freq", choices=("5m", "1m", "both"), default="both", help="分钟线同步周期（默认 both）")
     p_bt_cloud.add_argument("--catchup", action="store_true", help="晚间补齐模式（独立防重窗口，默认跳过日线更新并追加近期分钟线）")
-    p_bt_cloud.add_argument("--folder", default="quant_data", help="Google Drive 目标目录名（默认 quant_data）")
-    p_bt_cloud.add_argument("--parent-folder", default="Colab Notebooks", help="Google Drive 父目录名（默认 Colab Notebooks，留空传根目录）")
+    p_bt_cloud.add_argument("--folder", default=None, help="Google Drive 目标目录名（默认读取环境变量 / config.toml [cloud_archive]，缺省 quant_data）")
+    p_bt_cloud.add_argument("--parent-folder", default=None, help="Google Drive 父目录名（默认读取环境变量 / config.toml [cloud_archive]，缺省 Colab Notebooks；传空串置根目录）")
     p_bt_cloud.set_defaults(handler=_cmd_backtest_cloud_sync)
 
     p_bt_min = p_bt_sub.add_parser("minute-sync", parents=[common_flags], help="按月流式拉取分钟线并体检直传 Google Drive 后清理本地临时文件")
@@ -1872,8 +1889,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt_min.add_argument("--skip-upload", action="store_true", help="仅生成并体检本地月度 Parquet，不上传网盘")
     p_bt_min.add_argument("--keep-local", action="store_true", help="上传后保留本地临时月度 Parquet（默认校验后立即删除）")
     p_bt_min.add_argument("--overwrite", action="store_true", help="覆盖已同步月份")
-    p_bt_min.add_argument("--folder", default="quant_data", help="Google Drive 目标目录名（默认 quant_data）")
-    p_bt_min.add_argument("--parent-folder", default="Colab Notebooks", help="Google Drive 父目录名（默认 Colab Notebooks）")
+    p_bt_min.add_argument("--folder", default=None, help="Google Drive 目标目录名（默认读取环境变量 / config.toml [cloud_archive]，缺省 quant_data）")
+    p_bt_min.add_argument("--parent-folder", default=None, help="Google Drive 父目录名（默认读取环境变量 / config.toml [cloud_archive]，缺省 Colab Notebooks；传空串置根目录）")
     p_bt_min.add_argument("--no-progress", action="store_true", help="关闭进度输出")
     p_bt_min.set_defaults(handler=_cmd_backtest_minute_sync)
 
@@ -1955,7 +1972,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_res_study = p_res_sub.add_parser("factor-study", parents=[common_flags], help="按单因子研究手册运行标准初池7步单因子验真")
     p_res_study.add_argument("factor_id", help="待评估因子 ID（如 ma60_bias、pead_profit_accel、equity_pledge_ratio 等）")
     p_res_study.add_argument("--start", default="2015-01-01", help="研究起始日 YYYY-MM-DD（默认 2015-01-01）")
-    p_res_study.add_argument("--end", default="2026-11-27", help="研究结束日 YYYY-MM-DD（默认 2026-11-27）")
+    p_res_study.add_argument("--end", default=None, help="研究结束日 YYYY-MM-DD（默认自动取本地历史库最新交易日）")
     p_res_study.add_argument("--train-end", default="2020-12-31", help="Train 结束日 YYYY-MM-DD（默认 2020-12-31）")
     p_res_study.add_argument("--valid-end", default="2023-12-31", help="Valid 结束日 YYYY-MM-DD（默认 2023-12-31）")
     p_res_study.add_argument("--top-n", type=int, default=50, help="目标持仓数 Top N（默认 50）")
@@ -1994,7 +2011,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_res_mf.add_argument("--spec-json", required=True, help="主方案 MultiFactorSpec JSON 字符串或 @path/to/spec.json 文件路径")
     p_res_mf.add_argument("--ablation-json", action="append", default=None, help="可选消融对照方案 JSON（对象/数组或 @file.json，可重复指定）")
     p_res_mf.add_argument("--start", default="2015-01-01", help="研究起始日 YYYY-MM-DD（默认 2015-01-01）")
-    p_res_mf.add_argument("--end", default="2026-11-27", help="研究结束日 YYYY-MM-DD（默认 2026-11-27）")
+    p_res_mf.add_argument("--end", default=None, help="研究结束日 YYYY-MM-DD（默认自动取本地历史库最新交易日）")
     p_res_mf.add_argument("--train-end", default="2020-12-31", help="Train 结束日 YYYY-MM-DD（默认 2020-12-31）")
     p_res_mf.add_argument("--valid-end", default="2023-12-31", help="Valid 结束日 YYYY-MM-DD（默认 2023-12-31）")
     p_res_mf.add_argument("--rebalance-freqs", default="1,5,10,20", help="逗号分隔调仓频率网格（交易日间隔，默认 1,5,10,20）")

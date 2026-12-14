@@ -1657,10 +1657,10 @@ def run_multifactor_study(
     universe_df: Any | None = None,
     factor_fns: Mapping[str, Callable[[Any], Any]] | None = None,
     factor_registry: FactorRegistry | None = None,
-    start_date: str = "2015-01-01",
-    end_date: str = "2026-11-27",
-    train_end: str = "2020-12-31",
-    valid_end: str = "2023-12-31",
+    start_date: str | Any = "2015-01-01",
+    end_date: str | Any | None = None,
+    train_end: str | Any | None = "2020-12-31",
+    valid_end: str | Any | None = "2023-12-31",
     horizons: Sequence[int] = (1, 5, 10, 20),
     primary_horizon: int = 20,
     embargo_days: int | None = None,
@@ -1820,14 +1820,15 @@ def run_multifactor_study(
         )
 
     eval_days = sorted(str(d) for d in u_df["trade_date"].unique().to_list())
+    use_explicit_split = train_end is not None or valid_end is not None
     split = build_temporal_split(
         eval_days,
         forward_horizon=max(sorted_h),
         embargo_days=eff_embargo,
-        train_start=start_date,
+        train_start=start_date if use_explicit_split else None,
         train_end=train_end,
         valid_end=valid_end,
-        test_end=end_date,
+        test_end=end_date if use_explicit_split else None,
     )
     validate_temporal_split(split, eval_days)
     split_markers = (

@@ -24,12 +24,13 @@ from data.fields import (
     parse_price,
     units_for,
 )
-from data.http import SourceError, decode_json, fetch
+from data.http import SourceError, decode_json, fetch, resolve_service_endpoint
 
 NAME = "fuyao"
 CREDENTIAL = "FUYAO_API_KEY"
 
-_BASE_URL = "https://fuyao.aicubes.cn"
+_DEFAULT_BASE_URL = "https://fuyao.aicubes.cn"
+_BASE_URL = _DEFAULT_BASE_URL
 _SNAPSHOT_ENDPOINT = "/api/a-share/prices/snapshot"
 _INDEX_SNAPSHOT_ENDPOINT = "/api/a-share-index/prices/snapshot"
 _INDEX_HIST_ENDPOINT = "/api/a-share-index/prices/historical"
@@ -291,7 +292,8 @@ def _call_fuyao_raw(
     min_interval: float = 0.0,
 ) -> tuple[dict[str, Any], datetime]:
     qs = f"?{urlencode(query)}" if query else ""
-    url = f"{_BASE_URL}{endpoint}{qs}"
+    base_url = resolve_service_endpoint("fuyao", "FUYAO_BASE_URL", _BASE_URL, _DEFAULT_BASE_URL)
+    url = f"{base_url}{endpoint}{qs}"
     raw, received_at = http(
         url,
         headers={"X-api-key": credential, "Accept": "application/json"},

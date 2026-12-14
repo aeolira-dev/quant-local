@@ -526,6 +526,9 @@ def _upload_and_verify_gdrive_file(
     return fid, action
 
 
+_MIN_ARCHIVE_UNSET = object()
+
+
 def archive_minute_bars_to_gdrive(
     settings: Settings,
     *,
@@ -539,8 +542,8 @@ def archive_minute_bars_to_gdrive(
     upload: bool = True,
     cleanup_local: bool = True,
     overwrite: bool = False,
-    folder_name: str = "quant_data",
-    parent_folder_name: str | None = "Colab Notebooks",
+    folder_name: str | None = None,
+    parent_folder_name: Any = _MIN_ARCHIVE_UNSET,
     minute_fetcher: Callable[[Sequence[str], str, str], list[dict[str, Any]]] | None = None,
     gdrive_runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
     http: Callable[..., tuple[bytes, datetime]] = http_fetch,
@@ -548,7 +551,16 @@ def archive_minute_bars_to_gdrive(
 ) -> dict[str, Any]:
     """按月流式拉取分钟线 -> 标准化 Parquet -> 体检校验 -> gdrive 上传校验 -> 清理本地临时文件。"""
     import polars as pl
+    from core.config import _UNSET as _CFG_UNSET, resolve_cloud_archive_folders
     from data.tushare import CREDENTIAL, _require_credential
+
+    eff_folder, eff_parent = resolve_cloud_archive_folders(
+        settings,
+        folder_name=folder_name,
+        parent_folder_name=_CFG_UNSET if parent_folder_name is _MIN_ARCHIVE_UNSET else parent_folder_name,
+    )
+    folder_name = eff_folder
+    parent_folder_name = eff_parent
 
     t0 = time_mod.monotonic()
     norm_freqs = [str(f).strip().lower() for f in freqs]

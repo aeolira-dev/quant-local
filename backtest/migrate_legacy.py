@@ -183,9 +183,10 @@ def migrate_daily_k(
     cutoff_d = date.fromisoformat(fuyao_start_date)
     cutoff_ms = _date_to_ms_shanghai(cutoff_d)
 
-    # 识别扶摇覆盖集合：以 2026 分区（或 adjustment_events）中现有活跃股为准，绝不覆盖扶摇活跃股日线
+    # 动态发现旧库全部年份分区文件（如 2014..2025），避免写死固定年份上限
     added_by_year: dict[int, int] = {}
-    for yr in range(2014, 2026):
+    src_years = sorted(int(p.stem) for p in dm_dir.glob("*.parquet") if p.stem.isdigit()) if dm_dir.is_dir() else []
+    for yr in src_years:
         src_file = dm_dir / f"{yr}.parquet"
         if not src_file.is_file():
             continue
@@ -321,7 +322,8 @@ def migrate_daily_metrics(source_dir: Path, settings: Settings) -> dict[str, Any
     out_dir.mkdir(parents=True, exist_ok=True)
 
     added_by_year: dict[int, int] = {}
-    for yr in range(2014, 2026):
+    src_years = sorted(int(p.stem) for p in db_dir.glob("*.parquet") if p.stem.isdigit()) if db_dir.is_dir() else []
+    for yr in src_years:
         src_file = db_dir / f"{yr}.parquet"
         if not src_file.is_file():
             continue
@@ -766,49 +768,55 @@ def migrate_reference_tables(source_dir: Path, settings: Settings) -> dict[str, 
 def supplement_2026_delisted_daily_bars(
     settings: Settings,
     *,
-    end_date: str = "2026-11-30",
+    end_date: str | None = None,
+    target_year: int | None = None,
     http: Callable[..., tuple[bytes, datetime]] = http_fetch,
 ) -> dict[str, Any]:
-    """通过 Tushare 增量补齐 2026 年退市股（如 002731.SZ）缺失的 2026 日线与分红事件。"""
+    """通过 Tushare 增量补齐指定年份（默认当前年份）退市股缺失的当年日线与分红事件。"""
     import polars as pl
     from data.tushare import CREDENTIAL, _call_tushare_paginated, _require_credential
+
+    eff_end = str(end_date).strip() if end_date else now_shanghai().date().isoformat()
+    yr = int(target_year) if target_year is not None else int(eff_end[:4])
+    yr_start_iso = f"{yr}-01-01"
+    yr_start_compact = f"{yr}0101"
 
     token = _require_credential(settings.credential(CREDENTIAL))
     hist_dir = settings.path("data") / "history"
     slf_path = hist_dir / "aux" / "stock_list_full.parquet"
-    dk26_path = hist_dir / "daily_k" / "year=2026.parquet"
-    if not slf_path.is_file() or not dk26_path.is_file():
+    dk_yr_path = hist_dir / "daily_k" / f"year={yr}.parquet"
+    if not slf_path.is_file() or not dk_yr_path.is_file():
         return {"fetched_symbols": 0, "added_rows": 0}
 
     slf = pl.read_parquet(slf_path)
-    d26_syms = slf.filter(
+    d_yr_syms = slf.filter(
         (pl.col("list_status") == "D")
         & pl.col("delist_date").is_not_null()
-        & (pl.col("delist_date") >= "2026-01-01")
+        & (pl.col("delist_date") >= yr_start_iso)
     )["symbol"].to_list()
 
-    existing_26 = pl.read_parquet(dk26_path).select(_DAILY_KEEP_COLS)
-    present_26 = set(existing_26["thscode"].unique().to_list())
+    existing_yr = pl.read_parquet(dk_yr_path).select(_DAILY_KEEP_COLS)
+    present_yr = set(existing_yr["thscode"].unique().to_list())
     missing_syms: list[str] = []
-    for raw_s in d26_syms:
+    for raw_s in d_yr_syms:
         try:
             ns = normalize_symbol(str(raw_s))
         except ValueError:
             continue
-        if ns not in present_26:
+        if ns not in present_yr:
             missing_syms.append(ns)
 
     if not missing_syms:
         return {"fetched_symbols": 0, "added_rows": 0, "missing_checked": 0}
 
-    end_compact = end_date.replace("-", "")
+    end_compact = eff_end.replace("-", "")
     new_rows: list[dict[str, Any]] = []
     fetched_syms: list[str] = []
     for sym in sorted(missing_syms):
         try:
             rows, _, _ = _call_tushare_paginated(
                 "daily",
-                {"ts_code": sym, "start_date": "20260101", "end_date": end_compact},
+                {"ts_code": sym, "start_date": yr_start_compact, "end_date": end_compact},
                 "ts_code,trade_date,open,high,low,close,vol,amount",
                 token,
                 http,
@@ -854,11 +862,11 @@ def supplement_2026_delisted_daily_bars(
                 "turnover": pl.Float64,
             },
         ).unique(subset=["thscode", "date_ms"], keep="last")
-        add_df = add_df.join(existing_26.select(["thscode", "date_ms"]), on=["thscode", "date_ms"], how="anti")
+        add_df = add_df.join(existing_yr.select(["thscode", "date_ms"]), on=["thscode", "date_ms"], how="anti")
         added_count = add_df.height
         if added_count > 0:
-            merged = pl.concat([existing_26, add_df], how="vertical_relaxed").sort(["thscode", "date_ms"])
-            _atomic_write_parquet(merged, dk26_path)
+            merged = pl.concat([existing_yr, add_df], how="vertical_relaxed").sort(["thscode", "date_ms"])
+            _atomic_write_parquet(merged, dk_yr_path)
             _refresh_daily_k_manifest(settings)
 
     return {
@@ -869,13 +877,22 @@ def supplement_2026_delisted_daily_bars(
     }
 
 
+def _default_completed_quarter_periods(ref_date: date | None = None) -> tuple[str, ...]:
+    today = ref_date or now_shanghai().date()
+    yr = today.year
+    today_compact = today.strftime("%Y%m%d")
+    candidates = (f"{yr}0331", f"{yr}0630", f"{yr}0930", f"{yr}1231")
+    completed = tuple(p for p in candidates if p <= today_compact)
+    return completed or (f"{yr - 1}1231",)
+
+
 def supplement_2026_financial_events(
     settings: Settings,
     *,
-    periods: tuple[str, ...] = ("20260331", "20260630", "20260930"),
+    periods: tuple[str, ...] | None = None,
     http: Callable[..., tuple[bytes, datetime]] = http_fetch,
 ) -> dict[str, Any]:
-    """通过 Tushare VIP 接口补齐 2026 年三个季报报告期（20260331/20260630/20260930）并合入 aux/financial_events.parquet。"""
+    """通过 Tushare VIP 接口补齐近期已完结报告期（默认按当前日期自动推算）并合入 aux/financial_events.parquet。"""
     import polars as pl
     from data.tushare import (
         CREDENTIAL,
@@ -885,6 +902,7 @@ def supplement_2026_financial_events(
         _require_credential,
     )
 
+    eff_periods = tuple(periods) if periods is not None else _default_completed_quarter_periods()
     token = _require_credential(settings.credential(CREDENTIAL))
     aux_dir = settings.path("data") / "history" / "aux"
     fe_dest = aux_dir / "financial_events.parquet"
@@ -901,9 +919,15 @@ def supplement_2026_financial_events(
                 return cal_days[pos]
         return (date.fromisoformat(pub_iso) + timedelta(days=1)).isoformat()
 
-    # 拉取 2025 四期（作 TTM 与上年同期净资产基期）+ 2026 三期
-    fetch_periods = sorted({"20250331", "20250630", "20250930", "20251231", *periods})
-    target_iso_periods = {parse_compact_date(p) for p in periods}
+    # 自动按目标报告期推算上年四期（作 TTM 与上年同期净资产基期）+ 目标各期
+    base_years = {int(str(p)[:4]) - 1 for p in eff_periods if len(str(p)) >= 4 and str(p)[:4].isdigit()}
+    base_periods = {
+        f"{by}{q}"
+        for by in base_years
+        for q in ("0331", "0630", "0930", "1231")
+    }
+    fetch_periods = sorted({*base_periods, *eff_periods})
+    target_iso_periods = {parse_compact_date(p) for p in eff_periods}
 
     api_specs = (
         ("fina_indicator_vip", "ts_code,ann_date,end_date,profit_dedt,debt_to_assets,or_yoy,update_flag", False),

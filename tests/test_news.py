@@ -507,19 +507,27 @@ class FuyaoAndTushareNewsTests(unittest.TestCase):
             self.assertIn("上游光模块与液冷需求 大幅增长", art_res.items[0].content or "")
 
     def test_tushare_major_news_and_truncation_gap(self) -> None:
+        import os
+
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "priv"
             init_workspace(ws)
-            settings = load_settings(ws)
+            with patch.dict(
+                os.environ,
+                {"TUSHARE_TOKEN": "", "FUYAO_API_KEY": "", "TUSHARE_API_URL": "https://ts-mirror.example.com/"},
+                clear=False,
+            ):
+                settings = load_settings(ws)
 
-            miss = fetch_tushare_major_news(settings)
-            self.assertEqual(miss.status, "error")
-            self.assertEqual(miss.gaps[0].code, "MISSING_CREDENTIAL")
+                miss = fetch_tushare_major_news(settings)
+                self.assertEqual(miss.status, "error")
+                self.assertEqual(miss.gaps[0].code, "MISSING_CREDENTIAL")
 
-            def fake_http(url: str, **kwargs):
-                payload = json.loads(kwargs["body"].decode("utf-8"))
-                self.assertEqual(payload["api_name"], "major_news")
-                self.assertEqual(payload["params"]["limit"], 800)
+                def fake_http(url: str, **kwargs):
+                    self.assertEqual(url, "https://ts-mirror.example.com")
+                    payload = json.loads(kwargs["body"].decode("utf-8"))
+                    self.assertEqual(payload["api_name"], "major_news")
+                    self.assertEqual(payload["params"]["limit"], 800)
                 return (
                     _json_bytes(
                         {

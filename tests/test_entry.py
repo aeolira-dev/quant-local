@@ -339,6 +339,40 @@ class SchedulerAndClaimsTests(unittest.TestCase):
             self.assertIn("QuantLocal_concept_first_to_second_confirm", sel_names)
             self.assertNotIn("QuantLocal_demo_momentum_liquid_draft", sel_names)
 
+            # Portable Linux/macOS crontab generation without username leak or UTF-8 BOM
+            from entry import render_linux_cron_schedule
+
+            cron_text = render_linux_cron_schedule(
+                specs, repo_dir=home_repo, private_dir=home_priv
+            )
+            self.assertIn("CRON_TZ=Asia/Shanghai", cron_text)
+            self.assertIn('"$HOME/.gemini/local-plugins/quant-local"', cron_text)
+            self.assertIn('"$HOME/Documents/QuantPrivate"', cron_text)
+            self.assertNotIn(str(Path.home().resolve()), cron_text)
+            self.assertIn("* * 1-5 cd", cron_text)
+
+            cron_out = Path(tmp) / "quant.cron"
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = cli_main(
+                    [
+                        "--root",
+                        str(ws),
+                        "schedule",
+                        "generate",
+                        "--platform",
+                        "linux",
+                        "--output",
+                        str(cron_out),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["platform"], "linux")
+            self.assertIn("CRON_TZ=Asia/Shanghai", payload["script"])
+            self.assertFalse(cron_out.read_bytes().startswith(b"\xef\xbb\xbf"))
+
 
 class CliTests(unittest.TestCase):
     def test_cli_end_to_end_and_error_handling(self) -> None:

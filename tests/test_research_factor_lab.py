@@ -1071,7 +1071,7 @@ class TestEndToEndFactorStudyAndCli(unittest.TestCase):
             self.assertEqual(parsed_defaults.start, "2015-01-01")
             self.assertEqual(parsed_defaults.train_end, "2020-12-31")
             self.assertEqual(parsed_defaults.valid_end, "2023-12-31")
-            self.assertEqual(parsed_defaults.end, "2026-11-27")
+            self.assertIsNone(parsed_defaults.end)
 
     def test_momentum_12_1_polars_and_python_equivalence(self) -> None:
         from backtest import compute_price_volume_panel

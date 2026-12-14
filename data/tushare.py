@@ -30,12 +30,13 @@ from data.fields import (
     parse_trade_date,
     units_for,
 )
-from data.http import SourceError, decode_json, fetch
+from data.http import SourceError, decode_json, fetch, resolve_service_endpoint
 
 NAME = "tushare"
 CREDENTIAL = "TUSHARE_TOKEN"
 
-_URL = "https://api.tushare.pro"
+_DEFAULT_URL = "https://api.tushare.pro"
+_URL = _DEFAULT_URL
 _ROW_LIMIT = 6000
 _DEFAULT_PAGE_SIZE = 2000
 _LARGE_PAGE_SIZE = 3000
@@ -581,7 +582,8 @@ def _call_tushare_once(
     }
     if min_interval > 0:
         kwargs["min_interval"] = min_interval
-    raw, received_at = http(_URL, **kwargs)
+    api_url = resolve_service_endpoint("tushare", "TUSHARE_API_URL", _URL, _DEFAULT_URL)
+    raw, received_at = http(api_url, **kwargs)
     payload = decode_json(raw)
     if not isinstance(payload, dict) or type(payload.get("code")) is not int:
         raise SourceError("SOURCE_RESPONSE", "Tushare 返回体结构无效")

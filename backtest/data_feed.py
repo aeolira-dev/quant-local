@@ -24,6 +24,7 @@ from backtest.symbol_continuity import (
     SymbolMigrationRule,
     active_symbol_migrations,
     detect_financial_restatement_cooldowns,
+    resolve_symbol_migrations,
 )
 from core.config import Settings
 from core.market import SHANGHAI, normalize_symbol, now_shanghai
@@ -449,7 +450,12 @@ def _compute_history_fingerprint(hist_dir: Path, daily_parts: Sequence[Path]) ->
     return entries
 
 
-def _load_derived_cache_meta(cache_dir: Path, expected_fp: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _load_derived_cache_meta(
+    cache_dir: Path,
+    expected_fp: list[dict[str, Any]],
+    *,
+    rules: Sequence[SymbolMigrationRule] = VERIFIED_SYMBOL_MIGRATIONS,
+) -> dict[str, Any] | None:
     meta_path = cache_dir / "meta.json"
     if not meta_path.is_file():
         return None
@@ -459,7 +465,7 @@ def _load_derived_cache_meta(cache_dir: Path, expected_fp: list[dict[str, Any]])
         return None
     if not isinstance(meta, dict) or meta.get("version") != _DERIVED_CACHE_VERSION:
         return None
-    if meta.get("continuity_rules") != _continuity_rules_signature():
+    if meta.get("continuity_rules") != _continuity_rules_signature(rules):
         return None
     if meta.get("fingerprint") != expected_fp:
         return None
@@ -481,6 +487,8 @@ def _write_derived_cache(
     fingerprint: list[dict[str, Any]],
     full_bars_df: Any,
     full_events_df: Any,
+    *,
+    rules: Sequence[SymbolMigrationRule] = VERIFIED_SYMBOL_MIGRATIONS,
 ) -> dict[str, Any] | None:
     """将全历史因果后复权结果按年原子落盘至 `_derived/adjusted_daily/`；写失败时静默返回 None 退回内存路径。"""
     import polars as pl
@@ -527,7 +535,7 @@ def _write_derived_cache(
         _atomic_write_parquet(full_events_df, cache_dir / "mapped_events.parquet")
         meta: dict[str, Any] = {
             "version": _DERIVED_CACHE_VERSION,
-            "continuity_rules": _continuity_rules_signature(),
+            "continuity_rules": _continuity_rules_signature(rules),
             "fingerprint": fingerprint,
             "years": years,
             "min_date": min_date,
@@ -1116,6 +1124,7 @@ def load_history_panel(
     gaps: list[Gap] = []
     coverage_warnings: list[str] = []
     disclaimers: list[str] = []
+    migration_rules = resolve_symbol_migrations(settings) if apply_symbol_continuity else ()
 
     available_aux: list[str] = []
     for ds_name in AUX_DATASET_NAMES:
@@ -1198,7 +1207,7 @@ def load_history_panel(
                 invalid_alias_exprs = [
                     ((sym_col == rule.new_symbol) & (td_col < rule.effective_date))
                     | ((sym_col == rule.old_symbol) & (td_col >= rule.effective_date))
-                    for rule in VERIFIED_SYMBOL_MIGRATIONS
+                    for rule in migration_rules
                 ]
                 if invalid_alias_exprs:
                     lf = lf.filter(~pl.any_horizontal(invalid_alias_exprs))
@@ -1211,7 +1220,11 @@ def load_history_panel(
     # 检查并利用派生后复权 Parquet 缓存（按 daily_k + 除权事件文件指纹及连续性规则版本自动失效重建）
     fingerprint = _compute_history_fingerprint(hist_dir, all_part_files)
     cache_dir = _derived_cache_dir(hist_dir)
-    cache_meta = _load_derived_cache_meta(cache_dir, fingerprint) if apply_symbol_continuity else None
+    cache_meta = (
+        _load_derived_cache_meta(cache_dir, fingerprint, rules=migration_rules)
+        if apply_symbol_continuity
+        else None
+    )
     used_derived_cache = False
 
     cal_df = _read_aux("trade_cal")
@@ -1372,9 +1385,10 @@ def load_history_panel(
                 raw_all_df,
                 adj_all_df,
                 apply_symbol_continuity=apply_symbol_continuity,
+                migration_rules=migration_rules,
             )
             if apply_symbol_continuity:
-                _write_derived_cache(cache_dir, fingerprint, all_bars_df, all_events_df)
+                _write_derived_cache(cache_dir, fingerprint, all_bars_df, all_events_df, rules=migration_rules)
             if end_iso is not None:
                 full_bars_df = all_bars_df.filter(pl.col("trade_date") <= end_iso)
                 full_events_df = all_events_df.filter(pl.col("effective_trade_date") <= end_iso)
@@ -1405,7 +1419,7 @@ def load_history_panel(
                 query_symbols = list(norm_symbols)
                 if apply_symbol_continuity:
                     query_set = set(query_symbols)
-                    for rule in VERIFIED_SYMBOL_MIGRATIONS:
+                    for rule in migration_rules:
                         if rule.old_symbol in query_set and rule.new_symbol not in query_set:
                             query_symbols.append(rule.new_symbol)
                             query_set.add(rule.new_symbol)
@@ -1434,6 +1448,7 @@ def load_history_panel(
                     raw_daily_df,
                     adj_df,
                     apply_symbol_continuity=apply_symbol_continuity,
+                    migration_rules=migration_rules,
                 )
                 if len(query_symbols) > len(norm_symbols):
                     full_bars_df = full_bars_df.filter(pl.col("symbol").is_in(norm_symbols))
@@ -1757,7 +1772,7 @@ def load_history_panel(
 
     panel_symbol_migrations: list[SymbolMigrationRule] = []
     if apply_symbol_continuity and eff_start and eff_end and window_bars.height > 0:
-        cand_rules = active_symbol_migrations(eff_start, eff_end)
+        cand_rules = active_symbol_migrations(eff_start, eff_end, rules=migration_rules)
         if cand_rules:
             cand_syms = list({r.old_symbol for r in cand_rules} | {r.new_symbol for r in cand_rules})
             present_panel_rule_syms = set(

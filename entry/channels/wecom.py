@@ -9,7 +9,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import urlencode
 
 from core.config import Settings
-from data.http import decode_json, fetch
+from data.http import decode_json, fetch, resolve_service_endpoint
 from entry.channels.contracts import (
     ChannelError,
     DispatchResult,
@@ -26,9 +26,31 @@ from entry.channels.dedup import (
     mark_dispatch_sent,
 )
 
-WECOM_WEBHOOK_URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send"
-WECOM_GETTOKEN_URL = "https://qyapi.weixin.qq.com/cgi-bin/gettoken"
-WECOM_APP_SEND_URL = "https://qyapi.weixin.qq.com/cgi-bin/message/send"
+_DEFAULT_WECOM_API_BASE = "https://qyapi.weixin.qq.com"
+_DEFAULT_WECOM_WEBHOOK_URL = f"{_DEFAULT_WECOM_API_BASE}/cgi-bin/webhook/send"
+_DEFAULT_WECOM_GETTOKEN_URL = f"{_DEFAULT_WECOM_API_BASE}/cgi-bin/gettoken"
+_DEFAULT_WECOM_APP_SEND_URL = f"{_DEFAULT_WECOM_API_BASE}/cgi-bin/message/send"
+WECOM_WEBHOOK_URL = _DEFAULT_WECOM_WEBHOOK_URL
+WECOM_GETTOKEN_URL = _DEFAULT_WECOM_GETTOKEN_URL
+WECOM_APP_SEND_URL = _DEFAULT_WECOM_APP_SEND_URL
+
+
+def _resolve_wecom_endpoint(
+    settings: Settings | None,
+    current_url: str,
+    official_url: str,
+    path_suffix: str,
+) -> str:
+    if current_url != official_url:
+        return current_url
+    base = resolve_service_endpoint(
+        "wecom",
+        "WECOM_API_BASE_URL",
+        _DEFAULT_WECOM_API_BASE,
+        _DEFAULT_WECOM_API_BASE,
+        settings=settings,
+    )
+    return f"{base}{path_suffix}"
 
 WECOM_WEBHOOK_MAX_UTF8_BYTES = 4000
 WECOM_APP_MAX_UTF8_BYTES = 2000
@@ -193,7 +215,10 @@ def send_wecom_webhook(
         )
 
     http_fn = http or fetch
-    url = f"{WECOM_WEBHOOK_URL}?{urlencode({'key': raw_key})}"
+    webhook_base = _resolve_wecom_endpoint(
+        settings, WECOM_WEBHOOK_URL, _DEFAULT_WECOM_WEBHOOK_URL, "/cgi-bin/webhook/send"
+    )
+    url = f"{webhook_base}?{urlencode({'key': raw_key})}"
     sent_count = 0
     try:
         for chunk in chunks:
@@ -268,6 +293,7 @@ def _fetch_wecom_app_token(
     http_fn: Callable[..., tuple[bytes, datetime]],
     *,
     use_cache: bool = True,
+    settings: Settings | None = None,
 ) -> str:
     cache_key = (corp_id, agent_id)
     now_mono = time.monotonic()
@@ -277,7 +303,10 @@ def _fetch_wecom_app_token(
             return tok
 
     qs = urlencode({"corpid": corp_id, "corpsecret": secret})
-    raw, _ = http_fn(f"{WECOM_GETTOKEN_URL}?{qs}", method="GET")
+    token_base = _resolve_wecom_endpoint(
+        settings, WECOM_GETTOKEN_URL, _DEFAULT_WECOM_GETTOKEN_URL, "/cgi-bin/gettoken"
+    )
+    raw, _ = http_fn(f"{token_base}?{qs}", method="GET")
     payload = _validate_wecom_response(decode_json(raw), "gettoken")
     access_token = str(payload.get("access_token") or "").strip()
     if not access_token:
@@ -419,9 +448,13 @@ def send_wecom_app_message(
             resolved_secret,
             http_fn,
             use_cache=use_token_cache,
+            settings=settings,
         )
         extra_secrets_list.append(access_token)
-        send_url = f"{WECOM_APP_SEND_URL}?{urlencode({'access_token': access_token})}"
+        app_send_base = _resolve_wecom_endpoint(
+            settings, WECOM_APP_SEND_URL, _DEFAULT_WECOM_APP_SEND_URL, "/cgi-bin/message/send"
+        )
+        send_url = f"{app_send_base}?{urlencode({'access_token': access_token})}"
         for chunk in chunks:
             body_obj = {
                 "touser": resolved_to,

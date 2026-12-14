@@ -233,13 +233,94 @@ class Settings:
         """解析可选本地 config.toml 中的 [strategy_categories] 展示名映射（key -> (中文名, 描述)）。"""
         return parse_strategy_categories(self.config)
 
+    def strategy_category_slots(self) -> dict[str, str]:
+        """解析可选本地 config.toml 中的 [strategy_categories.<key>].slot_kind 报告剖析插槽映射。"""
+        return parse_strategy_category_slots(self.config)
+
     def strategy_family_configs(self) -> dict[str, dict[str, Any]]:
         """解析可选本地 config.toml 中的 [strategy_families] 策略家族归组与变体标注映射。"""
         return parse_strategy_families(self.config)
 
+    def endpoint_url(self, key: str, env_var: str, default: str) -> str:
+        """按 环境变量/.env > config.toml [data.endpoints] 或 [channels.endpoints] > 默认官方地址 解析服务基址。"""
+        cred_val = self.credential(env_var)
+        if cred_val and cred_val.strip():
+            return cred_val.strip().rstrip("/")
+        for sec_name in ("data", "channels"):
+            sec = self.config.get(sec_name)
+            if isinstance(sec, dict):
+                ep = sec.get("endpoints")
+                if isinstance(ep, dict):
+                    raw = ep.get(key)
+                    if isinstance(raw, str) and raw.strip():
+                        return raw.strip().rstrip("/")
+        return default.rstrip("/")
+
+
+GDRIVE_FOLDER_ENV_VAR = "QUANT_GDRIVE_FOLDER"
+GDRIVE_PARENT_FOLDER_ENV_VAR = "QUANT_GDRIVE_PARENT_FOLDER"
+DEFAULT_GDRIVE_FOLDER_NAME = "quant_data"
+DEFAULT_GDRIVE_PARENT_FOLDER_NAME = "Colab Notebooks"
+_UNSET = object()
+
+VALID_CATEGORY_SLOT_KINDS = frozenset({"multifactor", "timing_rotation", "mainline_short", "generic"})
+
+
+def resolve_cloud_archive_folders(
+    settings: Settings | None = None,
+    *,
+    folder_name: str | None = None,
+    parent_folder_name: Any = _UNSET,
+) -> tuple[str, str | None]:
+    """按 显式参数 > 环境变量/.env > config.toml [cloud_archive] > 默认值 解析云端归档目录名。"""
+    cfg_sec: dict[str, Any] = {}
+    if settings is not None:
+        raw_sec = settings.config.get("cloud_archive")
+        if isinstance(raw_sec, dict):
+            cfg_sec = raw_sec
+
+    if folder_name is not None and str(folder_name).strip():
+        eff_folder = str(folder_name).strip()
+    else:
+        env_folder = (
+            settings.credential(GDRIVE_FOLDER_ENV_VAR)
+            if settings is not None
+            else os.environ.get(GDRIVE_FOLDER_ENV_VAR)
+        )
+        cfg_folder = cfg_sec.get("folder_name")
+        if env_folder and str(env_folder).strip():
+            eff_folder = str(env_folder).strip()
+        elif isinstance(cfg_folder, str) and cfg_folder.strip():
+            eff_folder = cfg_folder.strip()
+        else:
+            eff_folder = DEFAULT_GDRIVE_FOLDER_NAME
+
+    if parent_folder_name is not _UNSET:
+        if parent_folder_name is None:
+            eff_parent: str | None = None
+        else:
+            cleaned_p = str(parent_folder_name).strip()
+            eff_parent = cleaned_p or None
+    else:
+        raw_env_parent = (
+            settings._credentials.get(GDRIVE_PARENT_FOLDER_ENV_VAR)
+            if settings is not None
+            else os.environ.get(GDRIVE_PARENT_FOLDER_ENV_VAR)
+        )
+        if raw_env_parent is not None:
+            cleaned_p = str(raw_env_parent).strip()
+            eff_parent = cleaned_p or None
+        elif "parent_folder_name" in cfg_sec:
+            raw_cfg_p = cfg_sec.get("parent_folder_name")
+            eff_parent = str(raw_cfg_p).strip() or None if raw_cfg_p is not None else None
+        else:
+            eff_parent = DEFAULT_GDRIVE_PARENT_FOLDER_NAME
+
+    return eff_folder, eff_parent
+
 
 def parse_strategy_categories(config: dict[str, Any]) -> dict[str, tuple[str, str]]:
-    """解析可选 [strategy_categories] 配置节（支持字符串值或 {label, description} 表），非法项优雅忽略或报错。"""
+    """解析可选 [strategy_categories] 配置节（支持字符串值或 {label, description, slot_kind} 表）。"""
     raw = config.get("strategy_categories")
     if raw is None:
         return {}
@@ -257,10 +338,32 @@ def parse_strategy_categories(config: dict[str, Any]) -> dict[str, tuple[str, st
         elif isinstance(v, dict):
             lbl = str(v.get("label") or v.get("name") or "").strip()
             desc = str(v.get("description") or "").strip()
+            slot = v.get("slot_kind")
+            if slot is not None:
+                if not isinstance(slot, str) or slot.strip().lower() not in VALID_CATEGORY_SLOT_KINDS:
+                    raise ConfigError(
+                        f"[strategy_categories].{key}.slot_kind 必须为 {sorted(VALID_CATEGORY_SLOT_KINDS)} 之一"
+                    )
             if lbl:
                 out[key] = (lbl, desc)
         else:
             raise ConfigError(f"[strategy_categories].{key} 必须为字符串或包含 label 的表对象")
+    return out
+
+
+def parse_strategy_category_slots(config: dict[str, Any]) -> dict[str, str]:
+    """解析可选 [strategy_categories.<key>].slot_kind 显式剖析插槽映射。"""
+    raw = config.get("strategy_categories")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        key = str(k).strip()
+        if not key or not isinstance(v, dict):
+            continue
+        slot = v.get("slot_kind")
+        if isinstance(slot, str) and slot.strip().lower() in VALID_CATEGORY_SLOT_KINDS:
+            out[key] = slot.strip().lower()
     return out
 
 

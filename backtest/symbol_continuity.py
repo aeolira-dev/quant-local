@@ -56,6 +56,45 @@ VERIFIED_SYMBOL_MIGRATIONS: tuple[SymbolMigrationRule, ...] = (
 )
 
 
+def resolve_symbol_migrations(
+    settings: Any | None = None,
+    *,
+    extra_rules: Sequence[SymbolMigrationRule] = (),
+) -> tuple[SymbolMigrationRule, ...]:
+    """合并内置官方核实换码表与可选 config.toml [[backtest.symbol_migrations]] 自定义 1:1 换码规则。"""
+    merged: dict[tuple[str, str, str], SymbolMigrationRule] = {
+        (r.old_symbol, r.new_symbol, r.effective_date): r for r in VERIFIED_SYMBOL_MIGRATIONS
+    }
+    if settings is not None and hasattr(settings, "config") and isinstance(settings.config, dict):
+        bt_sec = settings.config.get("backtest")
+        if isinstance(bt_sec, dict):
+            raw_list = bt_sec.get("symbol_migrations")
+            if raw_list is not None:
+                if not isinstance(raw_list, list):
+                    raise ValueError("[backtest].symbol_migrations 必须为表数组")
+                for idx, item in enumerate(raw_list):
+                    if not isinstance(item, dict):
+                        raise ValueError(f"[backtest].symbol_migrations[{idx}] 必须为表对象")
+                    old_s = item.get("old_symbol")
+                    new_s = item.get("new_symbol")
+                    eff_d = item.get("effective_date")
+                    if not (isinstance(old_s, str) and isinstance(new_s, str) and isinstance(eff_d, (str, date))):
+                        raise ValueError(
+                            f"[backtest].symbol_migrations[{idx}] 须包含 old_symbol, new_symbol, effective_date"
+                        )
+                    rule = SymbolMigrationRule(
+                        old_symbol=old_s,
+                        new_symbol=new_s,
+                        effective_date=eff_d.isoformat() if isinstance(eff_d, date) else eff_d,
+                        note=str(item.get("note") or "").strip(),
+                    )
+                    merged[(rule.old_symbol, rule.new_symbol, rule.effective_date)] = rule
+    for rule in extra_rules:
+        merged[(rule.old_symbol, rule.new_symbol, rule.effective_date)] = rule
+    ordered = sorted(merged.values(), key=lambda r: (r.effective_date, r.old_symbol, r.new_symbol))
+    return tuple(ordered)
+
+
 def active_symbol_migrations(
     start_date: str | date | None = None,
     end_date: str | date | None = None,

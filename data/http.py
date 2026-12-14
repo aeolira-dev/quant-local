@@ -29,6 +29,7 @@ _HOST_LOCK = threading.Lock()
 _HOST_LAST_REQUEST: dict[str, float] = {}
 _LOG_LOCK = threading.Lock()
 _REQUEST_LOG_DIR: ContextVar[Path | None] = ContextVar("_REQUEST_LOG_DIR", default=None)
+_ACTIVE_SETTINGS: ContextVar[Any | None] = ContextVar("_ACTIVE_SETTINGS", default=None)
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(?:api[_-]?key|token|secret|pass(?:word|wd)?|credential|auth|cookie|webhook|sign)"
 )
@@ -107,14 +108,37 @@ def _map_http_status(status: int) -> str:
 
 
 @contextmanager
-def request_log_scope(log_dir: Path | str | None) -> Iterator[None]:
-    """在当前上下文内启用脱敏 HTTP / 数据拉取请求日志落盘。"""
+def request_log_scope(log_dir: Path | str | None, *, settings: Any | None = None) -> Iterator[None]:
+    """在当前上下文内启用脱敏 HTTP 请求日志落盘并挂载可选 Settings 以供服务端点解析。"""
     target = Path(log_dir) if log_dir is not None else None
     token = _REQUEST_LOG_DIR.set(target)
+    st_token = _ACTIVE_SETTINGS.set(settings) if settings is not None else None
     try:
         yield
     finally:
+        if st_token is not None:
+            _ACTIVE_SETTINGS.reset(st_token)
         _REQUEST_LOG_DIR.reset(token)
+
+
+def resolve_service_endpoint(
+    key: str,
+    env_var: str,
+    current_constant: str,
+    official_default: str,
+    *,
+    settings: Any | None = None,
+) -> str:
+    """解析数据源或消息通道服务基址（兼容模块常量 monkeypatch、环境变量/.env 与 config.toml 端点覆盖）。"""
+    if current_constant != official_default:
+        return current_constant.rstrip("/")
+    env_val = os.environ.get(env_var, "").strip()
+    if env_val:
+        return env_val.rstrip("/")
+    eff_settings = settings if settings is not None else _ACTIVE_SETTINGS.get()
+    if eff_settings is not None and hasattr(eff_settings, "endpoint_url"):
+        return str(eff_settings.endpoint_url(key, env_var, current_constant))
+    return current_constant.rstrip("/")
 
 
 def _sanitize_mapping(mapping: dict[str, Any]) -> dict[str, Any]:

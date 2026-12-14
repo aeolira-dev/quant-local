@@ -167,6 +167,7 @@ from backtest.symbol_continuity import (
     detect_financial_restatement_cooldowns,
     exclude_financial_restatement_cooldown_rows,
     migrate_account_position,
+    resolve_symbol_migrations,
 )
 
 __all__ = [
@@ -280,6 +281,7 @@ __all__ = [
     "make_backtest_id",
     "migrate_account_position",
     "reconcile_orders_with_ledger",
+    "resolve_symbol_migrations",
     "run_buffered_panel_backtest",
     "run_fast_strategy_backtest",
     "run_orders_kernel",

@@ -60,4 +60,4 @@ QUANT_EPHEMERAL_WORKSPACE=1 uv run python -m entry strategy list
 
 ## 当前状态
 
-Stage 0、Stage 1 与 Stage 2 通用引擎模块均已落地并通过回归测试（28 个标准化数据集、24 个公开因子、3 套公开示例策略、无幸存者偏差 PIT 回测 + Rust/Polars 核、单因子七步研究与复盘报告、27 个 STDIO MCP 工具），详情见 [docs/progress.md](docs/progress.md)。
+Stage 0、Stage 1 与 Stage 2 通用引擎模块均已落地并通过回归测试（28 个标准化数据集、24 个公开因子、3 套公开示例策略、无幸存者偏差 PIT 回测 + Rust/Polars 核、单因子七步与原生多因子合成研究、双主入口离线脱敏报告门户、跨平台 Windows/Linux 定时脚本生成、31 个 STDIO MCP 工具），详情见 [docs/progress.md](docs/progress.md)。

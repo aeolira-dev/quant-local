@@ -837,8 +837,10 @@ def compute_top_rally_waves(
 def compute_classic_history_windows(
     nav_points: Sequence[tuple[str, float]],
     bench_info: Mapping[str, Any] | None,
+    *,
+    windows: Sequence[Mapping[str, str]] | None = None,
 ) -> tuple[dict[str, Any], ...]:
-    """对回测覆盖的 A 股经典历史环境关口计算区间涨跌、最大回撤、同期基准与相对超额。"""
+    """对回测覆盖的 A 股经典历史环境关口（或自定义压力窗口）计算区间涨跌、最大回撤、同期基准与相对超额。"""
     if len(nav_points) < 5:
         return ()
     bt_start = nav_points[0][0]
@@ -846,9 +848,12 @@ def compute_classic_history_windows(
     nav_days = [d for d, _ in nav_points]
 
     results: list[dict[str, Any]] = []
-    for spec in CLASSIC_ASHARE_WINDOWS:
-        w_start = spec["start"]
-        w_end = spec["end"]
+    for spec in (windows if windows is not None else CLASSIC_ASHARE_WINDOWS):
+        w_start = str(spec.get("start") or spec.get("start_date") or "").strip()
+        w_end = str(spec.get("end") or spec.get("end_date") or "").strip()
+        w_name = str(spec.get("name") or "").strip()
+        if not (w_start and w_end and w_name):
+            continue
         ov_start = max(bt_start, w_start)
         ov_end = min(bt_end, w_end)
         if ov_start >= ov_end:
@@ -864,7 +869,7 @@ def compute_classic_history_windows(
         if hi_i - lo_i + 1 < 5:
             continue
 
-        anchor_mode = spec["anchor"]
+        anchor_mode = str(spec.get("anchor") or "prior_close").strip() or "prior_close"
         if anchor_mode == "prior_close":
             anchor_nav = nav_points[lo_i - 1][1] if lo_i > 0 else 1.0
             bench_start = nav_points[lo_i][0]
@@ -904,8 +909,8 @@ def compute_classic_history_windows(
         excess_ret = round(strat_ret - bench_ret, 2) if bench_ret is not None else None
         results.append(
             {
-                "name": spec["name"],
-                "tag": spec["tag"],
+                "name": w_name,
+                "tag": str(spec.get("tag") or ""),
                 "window_start": w_start,
                 "window_end": w_end,
                 "actual_start": nav_points[lo_i][0],
@@ -1746,6 +1751,7 @@ def run_backtest_attribution(
     aux_metadata: Mapping[str, Any] | None,
     overall_mdd_pct: float | None,
     ctx: SanitizeContext,
+    classic_windows_spec: Sequence[Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """一次遍历完成单策略回测的波段归因、经典关口、市场三态、行业贡献与个股集中度体检。"""
     nav_points = extract_normalized_nav(raw_nav, explicit_init_cents)
@@ -1812,7 +1818,11 @@ def run_backtest_attribution(
         stock_names=stock_names,
         ctx=ctx,
     )
-    classic_windows = compute_classic_history_windows(nav_points, primary_bench_series)
+    classic_windows = compute_classic_history_windows(
+        nav_points,
+        primary_bench_series,
+        windows=classic_windows_spec,
+    )
     yearly_bench_returns = compute_yearly_benchmark_returns(nav_points, primary_bench_series)
     market_regime = compute_market_regime_breakdown(
         nav_points,

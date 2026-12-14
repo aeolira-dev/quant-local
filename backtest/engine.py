@@ -595,11 +595,13 @@ def _resolve_symbol_migrations(
     hist_panel: HistoryPanel,
     start_iso: str,
     end_iso: str,
+    settings: Any | None = None,
 ) -> list[Any]:
     if hist_panel.symbol_migrations:
         rules = list(hist_panel.symbol_migrations)
     else:
-        rules = list(_symbol_continuity.active_symbol_migrations(start_iso or None, end_iso or None))
+        all_rules = _symbol_continuity.resolve_symbol_migrations(settings)
+        rules = list(_symbol_continuity.active_symbol_migrations(start_iso or None, end_iso or None, rules=all_rules))
     if start_iso and end_iso:
         return [r for r in rules if start_iso <= str(r.effective_date) <= end_iso]
     return rules
@@ -878,7 +880,7 @@ def run_strategy_backtest_multi_fees(
 
     scenarios = [_StrategySimScenario(spec, cash_cents, fc) for fc in fee_cfgs]
     symbol_migrations_by_day: dict[str, list[Any]] = {}
-    for mig_rule in _resolve_symbol_migrations(hist_panel, start_iso, end_iso):
+    for mig_rule in _resolve_symbol_migrations(hist_panel, start_iso, end_iso, settings=settings):
         symbol_migrations_by_day.setdefault(str(mig_rule.effective_date), []).append(mig_rule)
     runtime_gaps: list[Gap] = list(hist_panel.coverage.gaps) + list(deg_gaps)
 
@@ -1666,6 +1668,7 @@ def run_panel_backtest(
         hist_panel,
         trading_days[0] if trading_days else "",
         trading_days[-1] if trading_days else "",
+        settings=settings,
     )
     active_syms = _expand_active_symbols_for_migrations(active_syms, migration_rules, trading_days)
 
@@ -1982,6 +1985,7 @@ def run_buffered_panel_backtest(
         hist_panel,
         trading_days[0] if trading_days else "",
         trading_days[-1] if trading_days else "",
+        settings=settings,
     )
     active_syms = _expand_active_symbols_for_migrations(active_syms, migration_rules, trading_days) or set()
 

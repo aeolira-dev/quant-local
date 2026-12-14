@@ -722,10 +722,66 @@ def _derive_drawdown_stats_from_nav(
     return derive_drawdown_stats(nav_series, initial_cash_cents)
 
 
+def _extract_configured_secondary_benchmark(
+    settings: Settings | None,
+    *param_maps: Mapping[str, Any] | None,
+) -> str | None:
+    """从策略参数或 config.toml [report.backtest].secondary_benchmark 提取副基准指数（传 'none' 关闭副基准叠加）。"""
+    for pmap in param_maps:
+        if isinstance(pmap, Mapping):
+            raw = pmap.get("secondary_benchmark")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    if settings is not None:
+        rep_sec = settings.config.get("report")
+        if isinstance(rep_sec, Mapping):
+            bt_sec = rep_sec.get("backtest")
+            if isinstance(bt_sec, Mapping):
+                raw = bt_sec.get("secondary_benchmark")
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+    return None
+
+
+def _extract_custom_stress_windows(settings: Settings | None) -> tuple[dict[str, str], ...] | None:
+    """从 config.toml [report.backtest].stress_windows 解析可选自定义压力测试历史窗口。"""
+    if settings is None:
+        return None
+    rep_sec = settings.config.get("report")
+    if not isinstance(rep_sec, Mapping):
+        return None
+    bt_sec = rep_sec.get("backtest")
+    if not isinstance(bt_sec, Mapping):
+        return None
+    raw_list = bt_sec.get("stress_windows")
+    if not isinstance(raw_list, Sequence) or isinstance(raw_list, (str, bytes)):
+        return None
+    out: list[dict[str, str]] = []
+    for item in raw_list:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "").strip()
+        start = str(item.get("start") or item.get("start_date") or "").strip()
+        end = str(item.get("end") or item.get("end_date") or "").strip()
+        if not (name and start and end):
+            continue
+        out.append(
+            {
+                "name": name,
+                "start": start,
+                "end": end,
+                "anchor": str(item.get("anchor") or "prior_close").strip() or "prior_close",
+                "tag": str(item.get("tag") or "").strip(),
+            }
+        )
+    return tuple(out) if out else None
+
+
 def _select_overlay_benchmark_specs(
     benchmarks: Sequence[Mapping[str, Any]],
     *,
     preferred_code: str | None = None,
+    secondary_code: str | None = None,
     params: Mapping[str, Any] | None = None,
 ) -> list[tuple[str, str, bool]]:
     """选出图 2A 可叠加的基准指数规格 [(board_code, display_name, is_primary), ...]（最多 2 条）。"""
@@ -738,15 +794,21 @@ def _select_overlay_benchmark_specs(
     pb_name = str(pb.get("name") or pb_code).strip() or pb_code
     specs: list[tuple[str, str, bool]] = [(pb_code, pb_name, True)]
 
-    if pb_code not in ("H00300.CSI", "000300.SH", "399300.SZ"):
-        h300_name = "沪深300全收益"
+    sec_clean = str(secondary_code or "").strip()
+    if sec_clean.lower() in ("none", "off", "false", "disabled"):
+        return specs
+
+    target_sec = sec_clean.upper() if sec_clean else "H00300.CSI"
+    equiv_set = {"H00300.CSI", "000300.SH", "399300.SZ"} if target_sec == "H00300.CSI" else {target_sec}
+    if pb_code not in equiv_set:
+        sec_name = "沪深300全收益" if target_sec == "H00300.CSI" else target_sec
         for b in benchmarks:
-            if isinstance(b, Mapping) and str(b.get("board_code") or "").strip().upper() == "H00300.CSI":
+            if isinstance(b, Mapping) and str(b.get("board_code") or "").strip().upper() == target_sec:
                 cand_name = str(b.get("name") or "").strip()
                 if cand_name:
-                    h300_name = cand_name
+                    sec_name = cand_name
                 break
-        specs.append(("H00300.CSI", h300_name, False))
+        specs.append((target_sec, sec_name, False))
     return specs
 
 
@@ -957,9 +1019,29 @@ def _compute_nav_breakdowns(
     )
 
 
-def _resolve_category_slot_kind(cat_code: str, cat_label: str) -> str:
-    """将开放式策略分类路由至第 5 节品类专属剖析插槽（multifactor / timing_rotation / mainline_short / generic）。"""
-    code_l = (cat_code or "").strip().lower()
+_VALID_SLOT_KINDS = frozenset({"multifactor", "timing_rotation", "mainline_short", "generic"})
+
+
+def _resolve_category_slot_kind(
+    cat_code: str,
+    cat_label: str,
+    *,
+    explicit_slot: str | None = None,
+    category_slots: Mapping[str, str] | None = None,
+) -> str:
+    """将开放式策略分类路由至第 5 节品类专属剖析插槽（显式声明 > config.toml > 关键词回退 > generic）。"""
+    if explicit_slot:
+        exp_l = str(explicit_slot).strip().lower()
+        if exp_l in _VALID_SLOT_KINDS:
+            return exp_l
+    code_s = (cat_code or "").strip()
+    code_l = code_s.lower()
+    if isinstance(category_slots, Mapping) and code_s:
+        mapped = category_slots.get(code_s) or category_slots.get(code_l)
+        if mapped:
+            map_l = str(mapped).strip().lower()
+            if map_l in _VALID_SLOT_KINDS:
+                return map_l
     lbl = (cat_label or "").strip()
     if code_l == NATIVE_MULTIFACTOR_CATEGORY or "多因子" in lbl:
         return "multifactor"
@@ -2335,11 +2417,14 @@ def build_backtest_report_view(
     *,
     strategy_meta: Mapping[str, Any] | None = None,
     custom_category_labels: Mapping[str, tuple[str, str]] | None = None,
+    custom_category_slots: Mapping[str, str] | None = None,
     family_config: Mapping[str, Any] | None = None,
     stress_2x_summary: Mapping[str, Any] | None = None,
     benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     aux_metadata: Mapping[str, Any] | None = None,
     multifactor_links: Sequence[Mapping[str, Any]] = (),
+    secondary_benchmark_code: str | None = None,
+    custom_stress_windows: Sequence[Mapping[str, str]] | None = None,
     ctx: SanitizeContext | None = None,
     now: datetime | None = None,
 ) -> BacktestReportView:
@@ -2424,6 +2509,7 @@ def build_backtest_report_view(
     clean_params = dict(sanitize_data(_strip_sensitive_keys(dict(payload.get("params") or {})), eff_ctx))
     meta_params_raw = meta_map.get("params") if isinstance(meta_map.get("params"), Mapping) else {}
     pref_bench_code = _extract_preferred_benchmark_code(clean_params, meta_params_raw)
+    eff_sec_bench = secondary_benchmark_code or _extract_configured_secondary_benchmark(None, clean_params, meta_params_raw)
 
     raw_metrics = payload.get("metrics") if isinstance(payload.get("metrics"), Mapping) else {}
     explicit_init_cents = (
@@ -2494,7 +2580,11 @@ def build_backtest_report_view(
         if isinstance(b, Mapping):
             clean_benchmarks.append(dict(sanitize_data(_strip_sensitive_keys(dict(b)), eff_ctx)))
     primary_bench = _pick_primary_benchmark(clean_benchmarks, preferred_code=pref_bench_code)
-    overlay_specs = _select_overlay_benchmark_specs(clean_benchmarks, preferred_code=pref_bench_code)
+    overlay_specs = _select_overlay_benchmark_specs(
+        clean_benchmarks,
+        preferred_code=pref_bench_code,
+        secondary_code=eff_sec_bench,
+    )
     bench_curves = _align_benchmark_curves(
         nav_curve,
         overlay_specs,
@@ -2579,7 +2669,17 @@ def build_backtest_report_view(
     if bi_to is None and one_way_to is not None:
         bi_to = round(one_way_to * 2.0, 4)
 
-    slot_kind = _resolve_category_slot_kind(cat_code, cat_label)
+    explicit_slot_raw = (
+        fam_cfg.get("slot_kind")
+        or payload.get("slot_kind")
+        or meta_map.get("slot_kind")
+    )
+    slot_kind = _resolve_category_slot_kind(
+        cat_code,
+        cat_label,
+        explicit_slot=str(explicit_slot_raw).strip() if explicit_slot_raw else None,
+        category_slots=custom_category_slots,
+    )
     clean_mf_links = tuple(
         dict(sanitize_data(dict(item), eff_ctx))
         for item in multifactor_links
@@ -2597,6 +2697,7 @@ def build_backtest_report_view(
         aux_metadata=aux_map,
         overall_mdd_pct=mdd_pct,
         ctx=eff_ctx,
+        classic_windows_spec=custom_stress_windows,
     )
     stage_bd = enrich_stage_breakdown_with_benchmark(stage_bd, attr_res.get("bench_info"))
 
@@ -4520,10 +4621,17 @@ def export_backtest_report(
 
     ctx = build_sanitize_context(settings, include_account_amounts=False)
     custom_labels = settings.strategy_category_labels()
+    custom_slots = settings.strategy_category_slots()
     family_cfgs = settings.strategy_family_configs()
 
     sid_raw = str(payload.get("strategy_id") or "unknown").strip() or "unknown"
     meta_map = strategy_meta if isinstance(strategy_meta, Mapping) else {}
+    sec_bench = _extract_configured_secondary_benchmark(
+        settings,
+        payload.get("params") if isinstance(payload.get("params"), Mapping) else None,
+        meta_map.get("params") if isinstance(meta_map.get("params"), Mapping) else None,
+    )
+    custom_stress_wins = _extract_custom_stress_windows(settings)
     fam_cfg = _resolve_family_config_for_record(
         family_cfgs,
         record_id=raw_bt_id,
@@ -4548,7 +4656,11 @@ def export_backtest_report(
             payload.get("params") if isinstance(payload.get("params"), Mapping) else None,
             meta_map.get("params") if isinstance(meta_map.get("params"), Mapping) else None,
         )
-        overlay_specs = _select_overlay_benchmark_specs(raw_benches, preferred_code=pref_bench)
+        overlay_specs = _select_overlay_benchmark_specs(
+            raw_benches,
+            preferred_code=pref_bench,
+            secondary_code=sec_bench,
+        )
         start_d = str(payload.get("start_date") or "").strip()
         end_d = str(payload.get("end_date") or "").strip()
         if start_d and end_d:
@@ -4591,11 +4703,14 @@ def export_backtest_report(
         payload,
         strategy_meta=strategy_meta,
         custom_category_labels=custom_labels,
+        custom_category_slots=custom_slots,
         family_config=fam_cfg,
         stress_2x_summary=stress_2x_summary,
         benchmark_bars_by_code=eff_bench_bars,
         aux_metadata=eff_aux,
         multifactor_links=mf_links,
+        secondary_benchmark_code=sec_bench,
+        custom_stress_windows=custom_stress_wins,
         ctx=ctx,
         now=now,
     )

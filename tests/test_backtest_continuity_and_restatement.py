@@ -178,6 +178,40 @@ class TestSymbolMigrationRulesAndAccountMigration(unittest.TestCase):
         )
         self.assertEqual(active_symbol_migrations("2020-01-01", "2024-12-31"), [])
 
+        # config.toml [[backtest.symbol_migrations]] 自定义换码扩展与去重
+        from backtest.symbol_continuity import resolve_symbol_migrations
+
+        class _DummySettings:
+            def __init__(self, cfg):
+                self.config = cfg
+
+        merged = resolve_symbol_migrations(
+            _DummySettings(
+                {
+                    "backtest": {
+                        "symbol_migrations": [
+                            {
+                                "old_symbol": "600001.sh",
+                                "new_symbol": "601999.sh",
+                                "effective_date": "2024-06-03",
+                                "note": "示例换码",
+                            },
+                            {
+                                "old_symbol": "300114.SZ",
+                                "new_symbol": "302132.SZ",
+                                "effective_date": "2025-02-17",
+                            },
+                        ]
+                    }
+                }
+            )
+        )
+        self.assertEqual(len(merged), 4)
+        self.assertEqual(
+            [r.new_symbol for r in active_symbol_migrations("2024-01-01", "2024-12-31", rules=merged)],
+            ["601999.SH"],
+        )
+
     def test_migrate_account_position_zero_fee_zero_cent_conservation(self) -> None:
         rule = VERIFIED_SYMBOL_MIGRATIONS[2]  # 300114.SZ -> 302132.SZ
         old_pos = PositionState(

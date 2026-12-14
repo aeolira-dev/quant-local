@@ -9,7 +9,7 @@ from typing import Any, Callable, Iterable
 
 from core.config import Settings
 from core.market import SHANGHAI
-from data.http import SourceError, decode_json, fetch
+from data.http import SourceError, decode_json, fetch, resolve_service_endpoint
 from entry.channels.contracts import (
     ChannelError,
     DispatchResult,
@@ -25,8 +25,19 @@ from entry.channels.dedup import (
     mark_dispatch_sent,
 )
 
-TELEGRAM_API_BASE = "https://api.telegram.org"
+_DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
+TELEGRAM_API_BASE = _DEFAULT_TELEGRAM_API_BASE
 TELEGRAM_MAX_UTF16_UNITS = 4096
+
+
+def _resolve_telegram_base(settings: Settings | None) -> str:
+    return resolve_service_endpoint(
+        "telegram",
+        "TELEGRAM_API_BASE_URL",
+        TELEGRAM_API_BASE,
+        _DEFAULT_TELEGRAM_API_BASE,
+        settings=settings,
+    )
 
 
 def utf16_len(text: str) -> int:
@@ -207,7 +218,8 @@ def send_telegram_message(
         )
 
     http_fn = http or fetch
-    url = f"{TELEGRAM_API_BASE}/bot{token}/sendMessage"
+    api_base = _resolve_telegram_base(settings)
+    url = f"{api_base}/bot{token}/sendMessage"
     sent_count = 0
     try:
         for chunk in chunks:
@@ -319,7 +331,8 @@ def get_telegram_updates(
     if offset is not None:
         req_body["offset"] = int(offset)
 
-    url = f"{TELEGRAM_API_BASE}/bot{token}/getUpdates"
+    api_base = _resolve_telegram_base(settings)
+    url = f"{api_base}/bot{token}/getUpdates"
     try:
         raw, _ = http_fn(
             url,

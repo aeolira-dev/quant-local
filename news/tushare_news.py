@@ -10,7 +10,7 @@ from typing import Any, Callable
 from core.config import Settings
 from core.market import now_shanghai
 from core.models import Gap
-from data.http import SourceError, decode_json, fetch
+from data.http import SourceError, decode_json, fetch, resolve_service_endpoint
 from news.models import (
     NewsFetchResult,
     NewsItem,
@@ -23,7 +23,8 @@ from news.models import (
 
 SOURCE_NAME = "tushare_major"
 CREDENTIAL = "TUSHARE_TOKEN"
-API_URL = "https://api.tushare.pro"
+_DEFAULT_API_URL = "https://api.tushare.pro"
+API_URL = _DEFAULT_API_URL
 MAX_ROWS_PER_CALL = 800
 DEFAULT_MIN_INTERVAL_SEC = 0.35
 
@@ -140,9 +141,10 @@ def fetch_tushare_major_news(
     ).encode("utf-8")
 
     http_fn = http or fetch
+    api_url = resolve_service_endpoint("tushare", "TUSHARE_API_URL", API_URL, _DEFAULT_API_URL, settings=settings)
     try:
         raw, received_at = http_fn(
-            API_URL,
+            api_url,
             method="POST",
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             body=body,

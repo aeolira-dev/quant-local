@@ -112,6 +112,7 @@ class StrategySpec:
     timing_risk_rule: tuple[str, ...] = ()
     banned_scope: tuple[str, ...] = ()
     verdict_status: str | None = None
+    slot_kind: str | None = None
 
 
 def _normalize_optional_note_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
@@ -305,6 +306,16 @@ def validate_strategy(
     verdict_status = _normalize_optional_single_line(
         meta.get("verdict_status"), "verdict_status", max_len=64, allow_empty_as_none=True
     )
+    raw_slot_kind = meta.get("slot_kind")
+    slot_kind: str | None = None
+    if raw_slot_kind is not None:
+        from core.config import VALID_CATEGORY_SLOT_KINDS
+
+        if not isinstance(raw_slot_kind, str) or raw_slot_kind.strip().lower() not in VALID_CATEGORY_SLOT_KINDS:
+            raise StrategyRegistryError(
+                f"META.slot_kind 必须为 {sorted(VALID_CATEGORY_SLOT_KINDS)} 之一，收到: {raw_slot_kind!r}"
+            )
+        slot_kind = raw_slot_kind.strip().lower()
 
     return StrategySpec(
         id=sid,
@@ -342,6 +353,7 @@ def validate_strategy(
         timing_risk_rule=timing_risk_rule,
         banned_scope=banned_scope,
         verdict_status=verdict_status,
+        slot_kind=slot_kind,
     )
 
 

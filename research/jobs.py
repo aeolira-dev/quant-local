@@ -236,7 +236,7 @@ def start_factor_study_job(
     factor_id: str,
     *,
     start_date: str | date = "2015-01-01",
-    end_date: str | date = "2026-11-27",
+    end_date: str | date | None = None,
     train_end: str | date = "2020-12-31",
     valid_end: str | date = "2023-12-31",
     top_n: int = 50,
@@ -265,11 +265,11 @@ def start_factor_study_job(
     if not fid:
         raise ValueError("factor_id 不能为空")
     s_iso = parse_iso_date(start_date, "start_date").isoformat()
-    e_iso = parse_iso_date(end_date, "end_date").isoformat()
+    e_iso = parse_iso_date(end_date, "end_date").isoformat() if end_date is not None else None
     tr_e_iso = parse_iso_date(train_end, "train_end").isoformat()
     va_e_iso = parse_iso_date(valid_end, "valid_end").isoformat()
-    if s_iso >= tr_e_iso or tr_e_iso >= va_e_iso or va_e_iso >= e_iso:
-        raise ValueError(f"日期切分必须严格递增: {s_iso} < {tr_e_iso} < {va_e_iso} < {e_iso}")
+    if s_iso >= tr_e_iso or tr_e_iso >= va_e_iso or (e_iso is not None and va_e_iso >= e_iso):
+        raise ValueError(f"日期切分必须严格递增: {s_iso} < {tr_e_iso} < {va_e_iso} < {e_iso or 'latest'}")
     if backend not in ("auto", "rust", "python"):
         raise ValueError(f"backend 必须为 'auto' / 'rust' / 'python': {backend!r}")
     if direction_override is not None and direction_override not in (-1, 1):
@@ -527,7 +527,7 @@ def start_multifactor_study_job(
     *,
     ablation_specs: Sequence[Any] = (),
     start_date: str | date = "2015-01-01",
-    end_date: str | date = "2026-11-27",
+    end_date: str | date | None = None,
     train_end: str | date = "2020-12-31",
     valid_end: str | date = "2023-12-31",
     top_n: int = 50,
@@ -557,11 +557,11 @@ def start_multifactor_study_job(
         raise ValueError("primary_spec.scheme_id 不能为空")
 
     s_iso = parse_iso_date(start_date, "start_date").isoformat()
-    e_iso = parse_iso_date(end_date, "end_date").isoformat()
+    e_iso = parse_iso_date(end_date, "end_date").isoformat() if end_date is not None else None
     tr_e_iso = parse_iso_date(train_end, "train_end").isoformat()
     va_e_iso = parse_iso_date(valid_end, "valid_end").isoformat()
-    if s_iso >= tr_e_iso or tr_e_iso >= va_e_iso or va_e_iso >= e_iso:
-        raise ValueError(f"日期切分必须严格递增: {s_iso} < {tr_e_iso} < {va_e_iso} < {e_iso}")
+    if s_iso >= tr_e_iso or tr_e_iso >= va_e_iso or (e_iso is not None and va_e_iso >= e_iso):
+        raise ValueError(f"日期切分必须严格递增: {s_iso} < {tr_e_iso} < {va_e_iso} < {e_iso or 'latest'}")
     if backend not in ("auto", "rust", "python"):
         raise ValueError(f"backend 必须为 'auto' / 'rust' / 'python': {backend!r}")
     eff_cash_yuan: float | None = None
@@ -785,7 +785,7 @@ def _run_multifactor_job_worker(
             p["primary_spec"],
             ablation_specs=p.get("ablation_specs") or (),
             start_date=str(p["start_date"]),
-            end_date=str(p["end_date"]),
+            end_date=str(p["end_date"]) if p.get("end_date") is not None else None,
             train_end=str(p["train_end"]),
             valid_end=str(p["valid_end"]),
             top_n=int(p.get("top_n", 50)),
@@ -948,7 +948,7 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
             settings,
             str(record["factor_id"]),
             start_date=str(p["start_date"]),
-            end_date=str(p["end_date"]),
+            end_date=str(p["end_date"]) if p.get("end_date") is not None else None,
             train_end=str(p["train_end"]),
             valid_end=str(p["valid_end"]),
             preprocess=bool(p.get("preprocess", True)),

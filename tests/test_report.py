@@ -1298,6 +1298,40 @@ class InteractiveChartsAndBacktestReportStructureTests(unittest.TestCase):
             self.assertNotIn("100000000", html_out)
             self.assertNotIn("market_value_cents", html_out)
 
+        # 5) 验证显式 custom_category_slots、secondary_benchmark_code="none" 与自定义压力窗口覆盖
+        custom_payload = self._build_synthetic_bt_payload(
+            category="my_custom_cat",
+            strategy_id="custom_strat_demo",
+            strategy_name="演示自定义分类策略",
+            span_years=4,
+            params={},
+        )
+        custom_bench_bars = {
+            "H00852.CSI": [
+                {"trade_date": pt["trading_day"], "close": 1000.0 + idx * 0.5}
+                for idx, pt in enumerate(custom_payload["nav_series"])
+            ],
+            "H00300.CSI": [
+                {"trade_date": pt["trading_day"], "close": 4000.0 + idx * 1.0}
+                for idx, pt in enumerate(custom_payload["nav_series"])
+            ],
+        }
+        w_start = custom_payload["nav_series"][2]["trading_day"]
+        w_end = custom_payload["nav_series"][18]["trading_day"]
+        custom_view = build_backtest_report_view(
+            custom_payload,
+            custom_category_labels={"my_custom_cat": ("自定义策略族", "")},
+            custom_category_slots={"my_custom_cat": "mainline_short"},
+            benchmark_bars_by_code=custom_bench_bars,
+            secondary_benchmark_code="none",
+            custom_stress_windows=({"name": "自定义压力关口", "start": w_start, "end": w_end, "tag": "自定义"},),
+        )
+        self.assertEqual(custom_view.category_slot_kind, "mainline_short")
+        self.assertEqual(len(custom_view.benchmark_curves), 1)
+        self.assertEqual(custom_view.benchmark_curves[0]["board_code"], "H00852.CSI")
+        self.assertEqual(len(custom_view.classic_windows), 1)
+        self.assertEqual(custom_view.classic_windows[0]["name"], "自定义压力关口")
+
 
 class BacktestCausalDiagnosisAndAttributionTests(unittest.TestCase):
     """回归与特性验证：回撤修复反推、拒单/因子/参数中文化、顶部体检卡、波段归因、经典窗口、三态、行业与集中度。"""

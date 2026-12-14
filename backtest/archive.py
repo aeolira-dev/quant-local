@@ -1842,16 +1842,43 @@ def _ensure_gdrive_folder(
     return fid
 
 
+def _infer_min_history_date(settings: Settings, fallback_end_iso: str) -> str:
+    hist_dir = _history_root(settings)
+    dk_dir = hist_dir / "daily_k"
+    if dk_dir.is_dir():
+        years = sorted(
+            int(p.stem.split("=", 1)[1])
+            for p in dk_dir.glob("year=*.parquet")
+            if "=" in p.stem and p.stem.split("=", 1)[1].isdigit()
+        )
+        if years:
+            return f"{years[0]}-01-01"
+    return (date.fromisoformat(fallback_end_iso) - timedelta(days=45)).isoformat()
+
+
+_ARCHIVE_UNSET = object()
+
+
 def sync_archive_to_gdrive(
     settings: Settings,
     archive_dir: Path | None = None,
     *,
-    folder_name: str = "quant_data",
-    parent_folder_name: str | None = "Colab Notebooks",
+    folder_name: str | None = None,
+    parent_folder_name: Any = _ARCHIVE_UNSET,
     parent_folder_id: str | None = None,
     runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
 ) -> dict[str, Any]:
     """将云端归档目录按文件 SHA-256 增量同步至 Google Drive（新增 upload / 变更原地 update / 未变跳过）。"""
+    from core.config import _UNSET as _CFG_UNSET, resolve_cloud_archive_folders
+
+    eff_folder, eff_parent = resolve_cloud_archive_folders(
+        settings,
+        folder_name=folder_name,
+        parent_folder_name=_CFG_UNSET if parent_folder_name is _ARCHIVE_UNSET else parent_folder_name,
+    )
+    folder_name = eff_folder
+    parent_folder_name = eff_parent
+
     t0 = time_mod.monotonic()
     src_dir = (archive_dir or (settings.path("data") / "cloud_archive")).resolve()
     if not src_dir.is_dir():
@@ -2010,8 +2037,8 @@ def sync_daily_cloud_pipeline(
     minute_freqs: Iterable[str] = ("5m", "1m"),
     minute_max_workers: int = 6,
     minute_rpm: int = 360,
-    folder_name: str = "quant_data",
-    parent_folder_name: str | None = "Colab Notebooks",
+    folder_name: str | None = None,
+    parent_folder_name: Any = _ARCHIVE_UNSET,
     download: Callable[[str, Path], int | None] | None = None,
     fetcher: Any | None = None,
     minute_fetcher: Any | None = None,
@@ -2019,7 +2046,16 @@ def sync_daily_cloud_pipeline(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """一键串行执行：日线更新 -> 辅助表追平 -> 全库体检门禁 -> 统一字段归档导出 -> Google Drive 增量同步（可选追加分钟线增量）。"""
+    from core.config import _UNSET as _CFG_UNSET, resolve_cloud_archive_folders
     from data.history import manifest as history_manifest, update_history as data_update_history
+
+    eff_folder, eff_parent = resolve_cloud_archive_folders(
+        settings,
+        folder_name=folder_name,
+        parent_folder_name=_CFG_UNSET if parent_folder_name is _ARCHIVE_UNSET else parent_folder_name,
+    )
+    folder_name = eff_folder
+    parent_folder_name = eff_parent
 
     t0 = time_mod.monotonic()
     now_dt = now or now_shanghai()
@@ -2028,8 +2064,9 @@ def sync_daily_cloud_pipeline(
         history_stats = data_update_history(settings, download=download, now=now_dt)
 
     hm = history_manifest(settings)
-    hist_min = str((hm or {}).get("daily_k", {}).get("min_date") or "2024-12-20")
     hist_max = str((hm or {}).get("daily_k", {}).get("max_date") or now_dt.date().isoformat())
+    raw_min = (hm or {}).get("daily_k", {}).get("min_date")
+    hist_min = str(raw_min) if raw_min else _infer_min_history_date(settings, hist_max)
 
     eff_end = parse_iso_date_str(end_date) if end_date is not None else hist_max
     if start_date is not None:

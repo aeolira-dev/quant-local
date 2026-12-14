@@ -328,6 +328,76 @@ class ConfigLoadingTests(unittest.TestCase):
                     with self.assertRaises(ConfigError):
                         load_settings(root).strategy_family_configs()
 
+    def test_cloud_archive_folders_endpoints_and_category_slots(self) -> None:
+        from core.config import resolve_cloud_archive_folders
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "config.toml").write_text(
+                (
+                    "[cloud_archive]\n"
+                    'folder_name = "my_quant_archive"\n'
+                    'parent_folder_name = "MyDriveRootSub"\n'
+                    "\n"
+                    "[data.endpoints]\n"
+                    'fuyao = "https://fuyao-mirror.example.com/"\n'
+                    'tushare = "https://tushare-proxy.example.com"\n'
+                    "\n"
+                    "[channels.endpoints]\n"
+                    'telegram = "https://tg-proxy.example.com/"\n'
+                    "\n"
+                    "[strategy_categories.custom_swing]\n"
+                    'label = "自定义波段"\n'
+                    'slot_kind = "timing_rotation"\n'
+                ),
+                encoding="utf-8",
+            )
+            with self._clean_env():
+                st = load_settings(root)
+
+            self.assertEqual(
+                resolve_cloud_archive_folders(st),
+                ("my_quant_archive", "MyDriveRootSub"),
+            )
+            # Explicit empty parent folder places archive at Google Drive root (None)
+            self.assertEqual(
+                resolve_cloud_archive_folders(st, folder_name="override_dir", parent_folder_name=""),
+                ("override_dir", None),
+            )
+            self.assertEqual(
+                st.endpoint_url("fuyao", "FUYAO_BASE_URL", "https://fuyao.aicubes.cn"),
+                "https://fuyao-mirror.example.com",
+            )
+            self.assertEqual(
+                st.endpoint_url("telegram", "TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
+                "https://tg-proxy.example.com",
+            )
+            self.assertEqual(st.strategy_category_slots(), {"custom_swing": "timing_rotation"})
+
+            # Environment variable overrides config.toml
+            with self._clean_env(
+                {
+                    "QUANT_GDRIVE_FOLDER": "env_archive",
+                    "QUANT_GDRIVE_PARENT_FOLDER": "",
+                    "FUYAO_BASE_URL": "https://fuyao-env.example.com/",
+                }
+            ):
+                st_env = load_settings(root)
+                self.assertEqual(resolve_cloud_archive_folders(st_env), ("env_archive", None))
+                self.assertEqual(
+                    st_env.endpoint_url("fuyao", "FUYAO_BASE_URL", "https://fuyao.aicubes.cn"),
+                    "https://fuyao-env.example.com",
+                )
+
+            # Invalid slot_kind rejected
+            (root / "config.toml").write_text(
+                '[strategy_categories.bad_cat]\nlabel = "坏插槽"\nslot_kind = "invalid_slot"\n',
+                encoding="utf-8",
+            )
+            with self._clean_env():
+                with self.assertRaises(ConfigError):
+                    load_settings(root).strategy_category_labels()
+
 
 if __name__ == "__main__":
     unittest.main()
