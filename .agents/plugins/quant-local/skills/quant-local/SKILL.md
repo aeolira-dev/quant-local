@@ -12,6 +12,7 @@ Drive the decoupled local A-share quantitative system via the `quant-local` MCP 
 1. **No Live Broker Execution**: All plans, confirmations, and simulated accounts are strictly for manual human review and paper tracking. Never imply automated real-money execution.
 2. **Strict PIT & No Zero-Filling**: Missing values stay `null`/`None` with explicit gap reasons (`MISSING_CREDENTIAL`, `NO_DATA`, `CAPABILITY_UNAVAILABLE`, `FIELD_NOT_PROVIDED`). Financial statements enforce announcement-date visibility (`max(ann_date, f_ann_date) < trade_date`); `northbound_flow` isolates pre-`2024-08-19` net buy from post-`2024-08-19` turnover; `southbound_flow` excludes cumulative-stock fields.
 3. **Immutable Archives & Two Ledgers**: Frozen `draft`/`confirm` runs in `runs/` are never overwritten. Price-only `observations` (T+1/T+3/T+5) and fee-adjusted T+1 simulated `accounts/` (100-share main board / 200-share STAR board minimum, stamp tax, commission, slippage) are always reported separately.
+4. **Read-Only Production Plugin Runtime (Upstream-First Sync)**: NEVER edit, hot-patch, or create Git commits inside the installed production plugin runtime directory (`~/.gemini/local-plugins/quant-local` or `QUANT_LOCAL_RUNTIME_DIR`). Treat the production runtime as strictly read-only. All generic engine fixes or features must be authored and pushed in the upstream development repository first, and then pulled one-way via `python -m entry plugin sync`. Private strategies, private factors, credentials, and `config.toml` belong exclusively in `QUANT_PRIVATE_DIR`.
 
 ## Available MCP Tools (31)
 
@@ -37,3 +38,9 @@ Drive the decoupled local A-share quantitative system via the `quant-local` MCP 
 - `quant_research_multifactor_report(...)`: Read-only export of a sanitized 6-section offline HTML multi-factor report and searchable master index (`data/research/multifactor_reports/index.html`, with collapsible in-sample `ablation × rebalance_freq` grid and bidirectional navigation to `../reports/index.html`) from any archived `study_id` or `scheme_id`, supporting `rebuild_index=true` and `backfill_missing=true`.
 - `quant_collect_news(...)`, `quant_news_brief(...)`: Screen CNINFO announcements, Fuyao flashes, and Tushare news with deterministic sentiment/risk checks.
 - `quant_channels_doctor()`, `quant_send_notification(...)`: Check channel readiness and send sanitized, deduplicated notifications.
+
+## Updating the Local Plugin (CLI, One-Way Only)
+
+- Audit drift / isolation state: `uv run python -m entry plugin status --fetch`
+- Pull upstream updates into the read-only production runtime (`uv sync --frozen` + Rust rebuild if needed + atomic `plugin.json`/`SKILL.md`/`mcp_config.json` refresh): `uv run python -m entry plugin sync` (or `--ref v0.2.4` to pin a release tag).
+- Never resolve local runtime drift by committing inside the production directory; either discard unintended local changes with `--reset-to-upstream` (after confirming with the user) or land changes in the upstream repo first.

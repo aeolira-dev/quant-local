@@ -2702,6 +2702,7 @@ def execute_cloud_sync(
     check_calendar: bool = True,
     skip_update: bool = False,
     skip_aux: bool = False,
+    refresh_financial_events: bool = True,
     skip_upload: bool = False,
     include_adjusted_daily: bool = True,
     include_minute: bool | None = None,
@@ -2729,13 +2730,26 @@ def execute_cloud_sync(
         if as_of_date is not None
         else now_dt_preview.date().isoformat()
     )
-    # 晚间 catchup 默认跳过已完成的日线拉取；但若当日盘后 cloud_archive 主同步失败，则自动接手补齐日线
-    prev_main_claim = (
-        get_claim(settings, CLOUD_SYNC_TASK_ID, CLOUD_SYNC_TASK_VERSION, target_iso_preview, "cloud_sync")
-        if catchup and not skip_update
-        else None
-    )
-    recover_daily_on_catchup = bool(prev_main_claim is not None and prev_main_claim.status == "failed")
+    # 晚间 catchup 默认跳过已完成的日线拉取；但若当日盘后 cloud_archive 主同步失败，
+    # 或盘后 local_history 与 cloud_archive 均未完成且本地日线 max_date 落后目标日，则自动接手补齐日线
+    recover_daily_on_catchup = False
+    if catchup and not skip_update:
+        prev_main_claim = get_claim(
+            settings, CLOUD_SYNC_TASK_ID, CLOUD_SYNC_TASK_VERSION, target_iso_preview, "cloud_sync"
+        )
+        if prev_main_claim is not None:
+            recover_daily_on_catchup = prev_main_claim.status == "failed"
+        else:
+            prev_hist_claim = get_claim(
+                settings, HISTORY_UPDATE_TASK_ID, HISTORY_UPDATE_TASK_VERSION, target_iso_preview, "history_update"
+            )
+            hist_done = prev_hist_claim is not None and prev_hist_claim.status == "completed"
+            if not hist_done:
+                from data.history import manifest as data_history_manifest
+
+                hm = data_history_manifest(settings)
+                hist_max = str((hm or {}).get("daily_k", {}).get("max_date") or "").strip()
+                recover_daily_on_catchup = (not hist_max) or (hist_max < target_iso_preview)
     eff_skip_update = (not recover_daily_on_catchup) if (catchup and not skip_update) else skip_update
     eff_include_minute = catchup if include_minute is None else bool(include_minute)
     return _run_scheduled_infra_task(
@@ -2762,6 +2776,7 @@ def execute_cloud_sync(
             end_date=iso if as_of_date is not None else None,
             update_daily_history=not eff_skip_update,
             backfill_aux=not skip_aux,
+            refresh_financial_events=refresh_financial_events,
             include_adjusted_daily=include_adjusted_daily,
             upload=not skip_upload,
             include_minute=eff_include_minute,

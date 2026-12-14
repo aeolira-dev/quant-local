@@ -877,13 +877,18 @@ def supplement_2026_delisted_daily_bars(
     }
 
 
+_QUARTER_ENDS: tuple[tuple[int, int], ...] = ((3, 31), (6, 30), (9, 30), (12, 31))
+
+
 def _default_completed_quarter_periods(ref_date: date | None = None) -> tuple[str, ...]:
+    """返回当年截至 ref_date 已完结的标准季报报告期 YYYYMMDD（若年初尚无则返回上年年报）。"""
     today = ref_date or now_shanghai().date()
-    yr = today.year
-    today_compact = today.strftime("%Y%m%d")
-    candidates = (f"{yr}0331", f"{yr}0630", f"{yr}0930", f"{yr}1231")
-    completed = tuple(p for p in candidates if p <= today_compact)
-    return completed or (f"{yr - 1}1231",)
+    completed = tuple(
+        date(today.year, mm, dd).strftime("%Y%m%d")
+        for mm, dd in _QUARTER_ENDS
+        if date(today.year, mm, dd) <= today
+    )
+    return completed or (f"{today.year - 1}1231",)
 
 
 def supplement_2026_financial_events(
@@ -1167,10 +1172,9 @@ def supplement_2026_financial_events(
 
 def _recent_closed_report_periods(as_of: date, count: int = 4) -> tuple[str, ...]:
     """返回截至 as_of（不含当日未结束季度）最近的 count 个标准季报报告期 YYYYMMDD（升序）。"""
-    quarter_ends = ((3, 31), (6, 30), (9, 30), (12, 31))
     candidates: list[date] = []
     for yr in (as_of.year - 2, as_of.year - 1, as_of.year):
-        for mm, dd in quarter_ends:
+        for mm, dd in _QUARTER_ENDS:
             qd = date(yr, mm, dd)
             if qd < as_of:
                 candidates.append(qd)

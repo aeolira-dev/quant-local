@@ -493,6 +493,195 @@ class ArchiveAndSyncTests(unittest.TestCase):
             ("20260331", "20260630", "20260930", "20261231"),
         )
 
+        # 4) 验证混合大小写瞬时网络错误（Timed out / Connection reset）可正确命中重试
+        net_calls = [0]
+
+        def fake_run_mixed_case(*args, **kwargs):
+            net_calls[0] += 1
+            if net_calls[0] == 1:
+                return _FakeProc(1, "", "dial tcp: Connection Reset by peer")
+            if net_calls[0] == 2:
+                return _FakeProc(1, "", "request Timed Out waiting for response")
+            return _FakeProc(0, '{"id":"ok2"}', "")
+
+        with (
+            patch("backtest.archive.shutil.which", return_value="/usr/bin/gdrive"),
+            patch("backtest.archive.time_mod.sleep", return_value=None),
+            patch("backtest.archive.subprocess.run", side_effect=fake_run_mixed_case),
+        ):
+            rc, out, _ = _default_gdrive_runner(["readonly", "ls", "root"])
+            self.assertEqual(rc, 0)
+            self.assertIn("ok2", out)
+            self.assertEqual(net_calls[0], 3)
+
+    def test_weekly_financial_refresh_graceful_vip_fallback_and_manifest_interval(self) -> None:
+        from backtest.migrate_legacy import refresh_recent_financial_events
+        from data.http import SourceError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_settings = _setup_sample_history(Path(tmp) / "fin_ws")
+            settings = Settings(root=base_settings.root, config={}, _credentials={"TUSHARE_TOKEN": "dummy-token"})
+            # 删除预设 financial_events.parquet 触发首次周频刷新
+            fe_file = settings.path("data") / "history" / "aux" / "financial_events.parquet"
+            if fe_file.is_file():
+                fe_file.unlink()
+
+            # 1) 无 Tushare VIP 权限时显式降级跳过，不阻断主归档导出
+            with patch(
+                "backtest.migrate_legacy.refresh_recent_financial_events",
+                side_effect=SourceError("ACCESS_DENIED", "vip permission required"),
+            ):
+                res = sync_daily_cloud_pipeline(
+                    settings,
+                    aux_datasets=(),
+                    update_daily_history=False,
+                    backfill_aux=True,
+                    refresh_financial_events=True,
+                    upload=False,
+                    now=datetime(2026, 6, 12, 16, 15, tzinfo=SHANGHAI),
+                )
+            self.assertTrue(res["ok"])
+            fe_stat = (res.get("aux_backfill") or {}).get("financial_events") or {}
+            self.assertFalse(fe_stat.get("ok"))
+            self.assertTrue(fe_stat.get("skipped"))
+            self.assertEqual(fe_stat.get("code"), "ACCESS_DENIED")
+
+            # 2) 显式关闭 refresh_financial_events=False 时不触发调用
+            with patch("backtest.migrate_legacy.refresh_recent_financial_events") as mock_refresh:
+                res_off = sync_daily_cloud_pipeline(
+                    settings,
+                    aux_datasets=(),
+                    update_daily_history=False,
+                    backfill_aux=True,
+                    refresh_financial_events=False,
+                    upload=False,
+                    now=datetime(2026, 6, 12, 16, 15, tzinfo=SHANGHAI),
+                )
+            self.assertTrue(res_off["ok"])
+            mock_refresh.assert_not_called()
+
+            # 3) refresh_recent_financial_events 成功后落 manifest，6 日间隔内不重复触发
+            with patch(
+                "backtest.migrate_legacy.supplement_2026_financial_events",
+                return_value={
+                    "periods": ["20250630", "20250930", "20251231", "20260331"],
+                    "new_2026_events": 2,
+                    "new_events": 2,
+                    "total_events": 2,
+                    "max_period": "2026-03-31",
+                    "max_effective_date": "2026-04-30",
+                    "file": str(fe_file),
+                },
+            ) as mock_supp:
+                fe_res = refresh_recent_financial_events(settings, as_of_date="2026-06-12")
+            self.assertEqual(fe_res["total_events"], 2)
+            mock_supp.assert_called_once()
+            fe_file.write_bytes(b"PAR1")  # 仅标记文件存在以检验间隔门禁
+
+            with (
+                patch("backtest.migrate_legacy.refresh_recent_financial_events") as mock_refresh2,
+                patch("backtest.archive.export_cloud_archive", return_value={"archive_dir": tmp, "total_files": 0, "total_bytes": 0}),
+            ):
+                sync_daily_cloud_pipeline(
+                    settings,
+                    aux_datasets=(),
+                    update_daily_history=False,
+                    backfill_aux=True,
+                    refresh_financial_events=True,
+                    financial_refresh_interval_days=6,
+                    upload=False,
+                    end_date="2026-06-12",
+                    now=datetime(2026, 6, 12, 16, 20, tzinfo=SHANGHAI),
+                )
+            mock_refresh2.assert_not_called()
+
+    def test_evening_catchup_recovers_missed_or_failed_afternoon_and_cli_flag(self) -> None:
+        from ledger.store import acquire_claim, mark_claim_completed, mark_claim_failed
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _setup_sample_history(Path(tmp) / "cu_ws")
+            captured: list[dict] = []
+
+            def fake_pipeline(_st, **kwargs):
+                captured.append(kwargs)
+                return {
+                    "ok": True,
+                    "as_of_date": kwargs.get("end_date") or "2026-06-15",
+                    "archive_export": {"archive_dir": tmp, "total_files": 1, "total_bytes": 100},
+                    "aux_backfill": {},
+                    "duration_sec": 0.01,
+                }
+
+            # 1) 盘后任务从未运行（如关机/休眠）且本地 daily_k max_date (2026-06-12) < 目标日 (2026-06-15)：晚间 catchup 自动补日线
+            with patch("entry.workspace.sync_daily_cloud_pipeline", side_effect=fake_pipeline):
+                execute_cloud_sync(
+                    settings,
+                    as_of_date="2026-06-15",
+                    catchup=True,
+                    skip_aux=True,
+                    skip_upload=True,
+                    include_minute=False,
+                    now=datetime(2026, 6, 15, 20, 30, tzinfo=SHANGHAI),
+                )
+            self.assertTrue(captured[-1]["update_daily_history"])
+
+            # 2) 若 16:05 local_history 已完成：晚间 catchup 跳过日线拉取
+            t_hist = datetime(2026, 6, 15, 16, 5, tzinfo=SHANGHAI)
+            self.assertTrue(acquire_claim(settings, "local_history", "1.0.0", "2026-06-15", "history_update", t_hist, now=t_hist))
+            mark_claim_completed(settings, "local_history", "1.0.0", "2026-06-15", "history_update", "hist_20260615", now=t_hist)
+            with patch("entry.workspace.sync_daily_cloud_pipeline", side_effect=fake_pipeline):
+                execute_cloud_sync(
+                    settings,
+                    as_of_date="2026-06-15",
+                    catchup=True,
+                    skip_aux=True,
+                    skip_upload=True,
+                    include_minute=False,
+                    now=datetime(2026, 6, 15, 20, 31, tzinfo=SHANGHAI),
+                )
+            self.assertFalse(captured[-1]["update_daily_history"])
+
+            # 3) 若 16:12 cloud_archive 失败：晚间 catchup 接手补日线
+            t_main = datetime(2026, 6, 15, 16, 12, tzinfo=SHANGHAI)
+            self.assertTrue(acquire_claim(settings, "cloud_archive", "1.0.0", "2026-06-15", "cloud_sync", t_main, now=t_main))
+            mark_claim_failed(settings, "cloud_archive", "1.0.0", "2026-06-15", "cloud_sync", "network error", now=t_main)
+            with patch("entry.workspace.sync_daily_cloud_pipeline", side_effect=fake_pipeline):
+                execute_cloud_sync(
+                    settings,
+                    as_of_date="2026-06-15",
+                    catchup=True,
+                    skip_aux=True,
+                    skip_upload=True,
+                    include_minute=False,
+                    now=datetime(2026, 6, 15, 20, 32, tzinfo=SHANGHAI),
+                )
+            self.assertTrue(captured[-1]["update_daily_history"])
+
+            # 4) CLI --no-refresh-financial-events 与 --skip-update 正确透传
+            buf = io.StringIO()
+            with (
+                patch("entry.workspace.sync_daily_cloud_pipeline", side_effect=fake_pipeline),
+                patch("sys.stdout", buf),
+            ):
+                rc = cli_main(
+                    [
+                        "--root",
+                        str(settings.root),
+                        "backtest",
+                        "cloud-sync",
+                        "--date",
+                        "2026-06-12",
+                        "--skip-update",
+                        "--skip-aux",
+                        "--skip-upload",
+                        "--no-refresh-financial-events",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertFalse(captured[-1]["refresh_financial_events"])
+            self.assertFalse(captured[-1]["update_daily_history"])
+
 
 if __name__ == "__main__":
     unittest.main()

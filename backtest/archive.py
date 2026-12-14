@@ -1723,20 +1723,20 @@ def export_cloud_archive(
 
 
 _GDRIVE_TRANSIENT_MARKERS = (
-    "rateLimitExceeded",
-    "RATE_LIMIT_EXCEEDED",
-    "userRateLimitExceeded",
-    "Quota exceeded",
-    "quotaExceeded",
-    "QUOTA_EXCEEDED",
-    "Requests per minute",
-    "defaultPerMinute",
+    "ratelimitexceeded",
+    "rate_limit_exceeded",
+    "userratelimitexceeded",
+    "quota exceeded",
+    "quotaexceeded",
+    "quota_exceeded",
+    "requests per minute",
+    "defaultperminute",
     "quota_limit",
-    "Too Many Requests",
-    "Error 429",
-    "Error 500",
-    "Error 502",
-    "Error 503",
+    "too many requests",
+    "error 429",
+    "error 500",
+    "error 502",
+    "error 503",
     "timed out",
     "connection reset",
 )
@@ -1759,8 +1759,8 @@ def _default_gdrive_runner(args: list[str]) -> tuple[int, str, str]:
         last_res = (proc.returncode, proc.stdout, proc.stderr)
         if proc.returncode == 0:
             return last_res
-        combined = f"{proc.stderr}\n{proc.stdout}"
-        if not any(marker in combined for marker in _GDRIVE_TRANSIENT_MARKERS):
+        combined_low = f"{proc.stderr}\n{proc.stdout}".lower()
+        if not any(marker in combined_low for marker in _GDRIVE_TRANSIENT_MARKERS):
             return last_res
     return last_res
 
@@ -2162,6 +2162,7 @@ def sync_daily_cloud_pipeline(
         if refresh_financial_events and fetcher is None and settings.credential("TUSHARE_TOKEN"):
             from backtest.backfill import _load_aux_manifest
             from backtest.migrate_legacy import refresh_recent_financial_events
+            from data.http import SourceError
 
             aux_root = aux_dir(settings)
             fe_path = aux_root / "financial_events.parquet"
@@ -2176,9 +2177,20 @@ def sync_daily_cloud_pipeline(
                 or (date.fromisoformat(eff_end) - date.fromisoformat(last_fe_iso)).days >= max(1, int(financial_refresh_interval_days))
             )
             if due_fe:
-                backfill_stats["financial_events"] = _run_with_transient_retry(
-                    lambda: refresh_recent_financial_events(settings, as_of_date=eff_end)
-                )
+                try:
+                    backfill_stats["financial_events"] = _run_with_transient_retry(
+                        lambda: refresh_recent_financial_events(settings, as_of_date=eff_end)
+                    )
+                except SourceError as exc:
+                    if exc.code in ("ACCESS_DENIED", "MISSING_CREDENTIAL"):
+                        backfill_stats["financial_events"] = {
+                            "ok": False,
+                            "skipped": True,
+                            "code": exc.code,
+                            "reason": f"Tushare VIP 财报接口无权限或凭据不足，已跳过周频 financial_events 刷新: {exc.message}",
+                        }
+                    else:
+                        raise
 
     export_stats = export_cloud_archive(
         settings,

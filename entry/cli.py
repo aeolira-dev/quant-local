@@ -918,6 +918,7 @@ def _cmd_backtest_cloud_sync(args: argparse.Namespace) -> int:
         check_calendar=not args.no_check_calendar,
         skip_update=args.skip_update,
         skip_aux=args.skip_aux,
+        refresh_financial_events=not args.no_refresh_financial_events,
         skip_upload=args.skip_upload,
         include_adjusted_daily=not args.no_adjusted,
         include_minute=True if args.include_minute else None,
@@ -935,6 +936,7 @@ def _cmd_backtest_cloud_sync(args: argparse.Namespace) -> int:
     exp = res.get("archive_export") or {}
     gds = res.get("gdrive_sync") or {}
     ms = res.get("minute_sync")
+    fe = (res.get("aux_backfill") or {}).get("financial_events")
     print(
         f"云端统一字段归档与增量同步完成（截止 {res.get('as_of_date')}｜耗时 {res.get('duration_sec')}s）："
     )
@@ -942,6 +944,8 @@ def _cmd_backtest_cloud_sync(args: argparse.Namespace) -> int:
         f"- 归档目录：{exp.get('archive_dir')}（{exp.get('total_files', 0)} 个文件，"
         f"{round(float(exp.get('total_bytes', 0)) / (1024 * 1024), 2)} MB）"
     )
+    if isinstance(fe, dict) and fe.get("skipped") and fe.get("reason"):
+        print(f"- 周频财报事件提示：{fe.get('reason')}")
     if gds:
         print(
             f"- Google Drive（{gds.get('folder_path')}）：新增 {gds.get('uploaded_count', 0)}｜"
@@ -1869,6 +1873,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt_cloud.add_argument("--no-check-calendar", action="store_true", help="定时模式下跳过交易日历检查")
     p_bt_cloud.add_argument("--skip-update", action="store_true", help="跳过本地日线更新步骤")
     p_bt_cloud.add_argument("--skip-aux", action="store_true", help="跳过 aux 辅助表增量补数步骤")
+    p_bt_cloud.add_argument("--no-refresh-financial-events", action="store_true", help="跳过周频 PIT 财报事件表 financial_events 自动刷新")
     p_bt_cloud.add_argument("--skip-upload", action="store_true", help="仅体检并导出本地统一字段云端归档目录，不上传网盘")
     p_bt_cloud.add_argument("--no-adjusted", action="store_true", help="归档不包含 adjusted_daily 后复权宽表")
     p_bt_cloud.add_argument("--include-minute", action="store_true", help="同步追加近期 5m/1m 分钟线增量至 Google Drive")

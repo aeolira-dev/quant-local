@@ -155,7 +155,7 @@ META = {
 ## 5. 双账本与防重设计
 
 - **不可变运行档案（`runs/`，`ledger/store.py`）**：每次 `draft` 或 `confirm` 成功后以排他创建模式写入唯一 `run_id` 目录下的 `plan.json` 并登记至 `runs/ledger.sqlite`（`run_index`），禁止原地覆盖；重复执行生成新 `run_id`（`retrospective` 与 `source_run_id` 可溯源）。
-- **定时防重声明（`claim`，`ledger/store.py`）**：借鉴 `daily_stock_analysis` 的防重模式，在 `scheduled_claims` 表以 `(strategy_id, strategy_version, trading_day, stage)` 为主键通过 `INSERT OR IGNORE` 原子认领，记录 `running / completed / failed` 状态与 `retrospective` 标记；永久保留认领记录且失败后不释放，避免定时重试重复建单或发送。
+- **定时防重声明（`claim`，`ledger/store.py`）**：借鉴 `daily_stock_analysis` 的防重模式，在 `scheduled_claims` 表以 `(strategy_id, strategy_version, trading_day, stage)` 为主键通过 `INSERT OR IGNORE` 原子认领，记录 `running / completed / failed` 状态与 `retrospective` 标记；永久保留认领记录且交易策略（`draft`/`confirm`）失败后绝不释放，避免定时重试重复建单或发送；仅本地历史库更新与云端同步等基础设施定时任务（`history_update`/`cloud_sync`）允许通过 `allow_retry_failed=True` 将 `failed` 记录原子接管为 `running` 恢复补跑（`running`/`completed` 仍严格防重）。
 - **原名单跟踪表（`ledger/review.py`）**：在 `observations` 表以 `(run_id, symbol, horizon, revision)` 追加修订版追踪 T+1 / T+3 / T+5 复权观察收益与 T+1 最高买入价触发状态，固定标注“原名单价格观察，非扣费模拟账户收益”，绝不改写原名单或触碰模拟账本。
 - **独立前向模拟账本（`accounts/`，`ledger/account.py`）**：每个策略版本绑定独立目录（`<strategy_id>__v<version>/`：`state.json`、`events.jsonl`、`nav_history.jsonl`），采用纯确定性整数分（`Decimal` + `ROUND_HALF_UP`）状态转换函数（`rollover_day`、`apply_order`、`compute_snapshot`），严格执行 A 股 T+1 可卖约束、100 股整手买入、涨停不买/跌停不卖/停牌拒单、资金不足拒单、佣金（默认万一最低 5 元）、卖出印花税（默认万五）与双边滑点（默认 0.1%），支持仅从 `events.jsonl` 从头重放重建完整状态。
 
