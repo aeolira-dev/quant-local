@@ -822,32 +822,39 @@ def archive_minute_bars_to_gdrive(
                 month_parquet = tmp_root / freq / f"year={yr_str}" / f"month={ym}.parquet"
 
                 seed_parquet: Path | None = None
+                seed_is_temp = False
                 seed_dates: set[str] = set()
                 if not overwrite:
                     seed_candidate = month_shard_dir / "_seed_existing.parquet"
-                    seed_fid: str | None = str(prev_rec["file_id"]) if (prev_rec is not None and prev_rec.get("file_id")) else None
-                    if seed_fid is None and upload:
-                        _rp_id, _r_listing = _resolve_minute_folder((freq, f"year={yr_str}"))
-                        _r_entry = _r_listing.get(f"month={ym}.parquet")
-                        if isinstance(_r_entry, dict) and _r_entry.get("id"):
-                            seed_fid = str(_r_entry["id"])
                     if eff_sync_local and local_month_path.is_file():
-                        shutil.copy2(local_month_path, seed_candidate)
-                        seed_parquet = seed_candidate
+                        # 零拷贝只读复用本地月表；异常兜底分支绝不删除 local_month_path
+                        seed_parquet = local_month_path
+                        seed_is_temp = False
                     elif month_parquet.is_file():
                         shutil.copy2(month_parquet, seed_candidate)
                         seed_parquet = seed_candidate
-                    elif upload and seed_fid:
-                        rc_dl, _, _ = run_fn(
-                            ["readonly", "download", seed_fid, "--out", str(seed_candidate)]
+                        seed_is_temp = True
+                    elif upload:
+                        seed_fid: str | None = (
+                            str(prev_rec["file_id"]) if (prev_rec is not None and prev_rec.get("file_id")) else None
                         )
-                        if rc_dl == 0 and seed_candidate.is_file():
-                            seed_parquet = seed_candidate
-                        elif seed_candidate.is_file():
-                            try:
-                                seed_candidate.unlink()
-                            except OSError:
-                                pass
+                        if seed_fid is None:
+                            _rp_id, _r_listing = _resolve_minute_folder((freq, f"year={yr_str}"))
+                            _r_entry = _r_listing.get(f"month={ym}.parquet")
+                            if isinstance(_r_entry, dict) and _r_entry.get("id"):
+                                seed_fid = str(_r_entry["id"])
+                        if seed_fid:
+                            rc_dl, _, _ = run_fn(
+                                ["readonly", "download", seed_fid, "--out", str(seed_candidate)]
+                            )
+                            if rc_dl == 0 and seed_candidate.is_file():
+                                seed_parquet = seed_candidate
+                                seed_is_temp = True
+                            elif seed_candidate.is_file():
+                                try:
+                                    seed_candidate.unlink()
+                                except OSError:
+                                    pass
                     if seed_parquet is not None and seed_parquet.is_file():
                         try:
                             seed_td_df = (
@@ -859,11 +866,13 @@ def archive_minute_bars_to_gdrive(
                             seed_dates = {str(d) for d in seed_td_df["_td"].to_list() if d}
                         except Exception:
                             seed_dates = set()
-                            try:
-                                seed_parquet.unlink()
-                            except OSError:
-                                pass
+                            if seed_is_temp:
+                                try:
+                                    seed_parquet.unlink()
+                                except OSError:
+                                    pass
                             seed_parquet = None
+                            seed_is_temp = False
 
                 try:
                     # 按交易日分片拉取并原子写入本地日分片（支持月内断电续传与未完结月份增量追加）
@@ -913,6 +922,77 @@ def archive_minute_bars_to_gdrive(
                         del day_df
 
                     shard_files = sorted(month_shard_dir.glob("day_*.parquet"))
+                    # 两阶段快路径：本地月表已覆盖全部目标交易日且与已体检 SHA-256 一致时，跳过重合并与覆写，直接上传校验
+                    if (
+                        not overwrite
+                        and not shard_files
+                        and eff_sync_local
+                        and local_month_path.is_file()
+                        and prev_rec is not None
+                        and bool(prev_rec.get("audit_ok"))
+                        and set(target_days).issubset(seed_dates)
+                    ):
+                        local_sha = _sha256_file(local_month_path)
+                        if prev_rec.get("sha256") == local_sha:
+                            file_bytes = int(local_month_path.stat().st_size)
+                            fast_rows = int(prev_rec.get("rows") or 0)
+                            fid_fast: str | None = (
+                                str(prev_rec["file_id"]) if prev_rec.get("file_id") else None
+                            )
+                            if upload:
+                                remote_parent_id, listing = _resolve_minute_folder((freq, f"year={yr_str}"))
+                                fid_fast, _act = _upload_and_verify_gdrive_file(
+                                    local_month_path, remote_parent_id, listing, run_fn
+                                )
+                            covered_fast = (
+                                list(prev_rec["covered_days"])
+                                if isinstance(prev_rec.get("covered_days"), list) and prev_rec.get("covered_days")
+                                else sorted(seed_dates)
+                            )
+                            synced_files[rel_posix] = {
+                                **prev_rec,
+                                "freq": freq,
+                                "month": ym,
+                                "file_id": fid_fast,
+                                "sha256": local_sha,
+                                "bytes": file_bytes,
+                                "rows": fast_rows,
+                                "covered_days": covered_fast,
+                                "audit_ok": True,
+                                "synced_at": now_shanghai().isoformat(),
+                            }
+                            _flush_state()
+                            completed_months.append(rel_posix)
+                            total_uploaded_bytes += file_bytes
+                            total_rows += fast_rows
+                            if upload and len(completed_months) % 5 == 0:
+                                _sync_remote_manifest()
+                            if cleanup_local:
+                                if month_shard_dir.is_dir():
+                                    shutil.rmtree(month_shard_dir, ignore_errors=True)
+                                if upload:
+                                    if month_parquet.is_file():
+                                        month_parquet.unlink()
+                                    try:
+                                        if month_parquet.parent.is_dir() and not any(month_parquet.parent.iterdir()):
+                                            month_parquet.parent.rmdir()
+                                    except OSError:
+                                        pass
+                            if progress_callback is not None:
+                                progress_callback(
+                                    {
+                                        "phase": "uploaded" if upload else "built",
+                                        "freq": freq,
+                                        "month": ym,
+                                        "rows": fast_rows,
+                                        "bytes": file_bytes,
+                                        "completed": step_idx,
+                                        "total": total_steps,
+                                        "elapsed_sec": round(time_mod.monotonic() - t0, 2),
+                                    }
+                                )
+                            continue
+
                     merge_sources: list[str] = []
                     if seed_parquet is not None and seed_parquet.is_file():
                         merge_sources.append(str(seed_parquet))

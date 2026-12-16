@@ -1197,6 +1197,67 @@ def _execute_dataset_probes(
     return out
 
 
+def _derived_year_sort_key(path: Path) -> tuple[int, str]:
+    stem = path.stem
+    if "=" in stem:
+        raw_yr = stem.split("=", 1)[1]
+        try:
+            return (int(raw_yr), path.name)
+        except ValueError:
+            pass
+    return (-1, path.name)
+
+
+def _scan_derived_datasets(settings: Settings) -> dict[str, dict[str, Any]]:
+    """只读扫描 `data/history/_derived/<name>/year=*.parquet` 最新覆盖日期（惰性加载 polars）。"""
+    derived_root = settings.path("data") / "history" / "_derived"
+    if not derived_root.is_dir():
+        return {}
+
+    candidates: list[tuple[str, list[Path]]] = []
+    try:
+        entries = sorted(derived_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {}
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        try:
+            parts = sorted(entry.glob("year=*.parquet"), key=_derived_year_sort_key)
+        except OSError:
+            continue
+        if parts:
+            candidates.append((entry.name, parts))
+
+    if not candidates:
+        return {}
+
+    try:
+        import polars as pl
+    except ImportError:
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    for name, parts in candidates:
+        try:
+            max_date: str | None = None
+            for part in reversed(parts):
+                lf = pl.scan_parquet(str(part))
+                cols = lf.collect_schema().names()
+                if "trade_date" not in cols:
+                    break
+                raw_max = lf.select(pl.col("trade_date").max()).collect().item()
+                if raw_max is not None:
+                    text = str(raw_max).strip()
+                    if text:
+                        max_date = text[:10]
+                        break
+            out[name] = {"files": len(parts), "max_date": max_date}
+        except Exception:
+            continue
+    return out
+
+
 def doctor(settings: Settings, *, probe: bool = False) -> dict[str, Any]:
     """返回各数据集的可用渠道、不可用原因、生效渠道、健康状态及可选实时探测结果。"""
     now_dt = now_shanghai()
@@ -1300,6 +1361,7 @@ def _doctor_impl(
         "checked_at": now_dt.isoformat(),
         "datasets": dataset_rows,
         "history": history.manifest(settings),
+        "derived_datasets": _scan_derived_datasets(settings),
         "health_file": str(h_path),
         "notes": health_notes,
     }

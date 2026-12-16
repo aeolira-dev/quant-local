@@ -682,6 +682,326 @@ class ArchiveAndSyncTests(unittest.TestCase):
             self.assertFalse(captured[-1]["refresh_financial_events"])
             self.assertFalse(captured[-1]["update_daily_history"])
 
+    def test_cross_year_export_preserves_unchanged_mtime_and_manifest_idempotency(self) -> None:
+        import os
+        import time as time_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "cross_yr_ws"
+            init_workspace(ws)
+            settings = Settings(root=ws, config={}, _credentials={})
+            src_dir = ws / "_src"
+            src_dir.mkdir(parents=True, exist_ok=True)
+
+            d25_a, d25_b = date(2025, 12, 30), date(2025, 12, 31)
+            d26_a, d26_b = date(2026, 1, 5), date(2026, 1, 6)
+
+            def _dk_row(d: date, close_px: float) -> dict:
+                return {
+                    "thscode": "603883.SH",
+                    "currency": "CNY",
+                    "interval": "1d",
+                    "adjusted": "none",
+                    "date_ms": _ms(d),
+                    "open_price": close_px,
+                    "high_price": round(close_px + 0.2, 2),
+                    "low_price": round(close_px - 0.2, 2),
+                    "close_price": close_px,
+                    "volume": 1000.0,
+                    "turnover": round(close_px * 1000.0, 2),
+                }
+
+            pl.DataFrame([_dk_row(d25_a, 20.0), _dk_row(d25_b, 20.4), _dk_row(d26_a, 20.8)]).write_parquet(
+                src_dir / "dk.parquet"
+            )
+            pl.DataFrame(
+                [],
+                schema={
+                    "thscode": pl.String,
+                    "ex_date_ms": pl.Int64,
+                    "dividend_per_share": pl.Float64,
+                    "per_share_bonus": pl.Float64,
+                    "allotment_ratio": pl.Float64,
+                    "allotment_price": pl.Float64,
+                },
+            ).write_parquet(src_dir / "adj.parquet")
+
+            update_history(
+                settings,
+                download=lambda k, d: d.write_bytes(
+                    (src_dir / ("dk.parquet" if k == "daily-k" else "adj.parquet")).read_bytes()
+                ),
+                now=datetime(2026, 1, 5, 16, 5, tzinfo=SHANGHAI),
+            )
+
+            aux = settings.path("data") / "history" / "aux"
+            aux.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame(
+                {"trade_date": ["2025-12-30", "2025-12-31", "2026-01-05"], "is_open": [1, 1, 1]},
+                schema={"trade_date": pl.String, "is_open": pl.Int8},
+            ).write_parquet(aux / "trade_cal.parquet")
+            pl.DataFrame(
+                [
+                    {
+                        "symbol": "603883.SH",
+                        "name": "老百姓",
+                        "industry": "医药",
+                        "list_date": "2015-04-23",
+                        "delist_date": None,
+                        "list_status": "L",
+                    }
+                ],
+                schema={
+                    "symbol": pl.String,
+                    "name": pl.String,
+                    "industry": pl.String,
+                    "list_date": pl.String,
+                    "delist_date": pl.String,
+                    "list_status": pl.String,
+                },
+            ).write_parquet(aux / "stock_list_full.parquet")
+            pl.DataFrame(
+                [
+                    {
+                        "symbol": "603883.SH",
+                        "name": "老百姓",
+                        "start_date": "2025-01-01",
+                        "end_date": None,
+                        "ann_date": "2024-12-31",
+                        "change_reason": "其他",
+                        "is_st": False,
+                        "is_delisting_period": False,
+                        "is_risk_warning": False,
+                    }
+                ],
+                schema={
+                    "symbol": pl.String,
+                    "name": pl.String,
+                    "start_date": pl.String,
+                    "end_date": pl.String,
+                    "ann_date": pl.String,
+                    "change_reason": pl.String,
+                    "is_st": pl.Boolean,
+                    "is_delisting_period": pl.Boolean,
+                    "is_risk_warning": pl.Boolean,
+                },
+            ).write_parquet(aux / "stock_st.parquet")
+
+            exp1 = export_cloud_archive(settings, include_adjusted_daily=True, run_audit=True)
+            self.assertTrue(exp1["audit"]["ok"])
+            arch = Path(exp1["archive_dir"])
+            derived_2025 = settings.path("data") / "history" / "_derived" / "adjusted_daily" / "year=2025.parquet"
+            arch_adj_2025 = arch / "adjusted_daily" / "year=2025.parquet"
+            arch_slf = arch / "aux" / "stock_list_full.parquet"
+            mtime_der_2025_1 = derived_2025.stat().st_mtime_ns
+            mtime_arch_2025_1 = arch_adj_2025.stat().st_mtime_ns
+            mtime_arch_slf_1 = arch_slf.stat().st_mtime_ns
+
+            time_mod.sleep(0.02)
+            # 仅向 2026 追加 1 个交易日、同步更新 trade_cal，并触碰未变 aux/stock_list_full.parquet 的 mtime
+            dk_2026 = settings.path("data") / "history" / "daily_k" / "year=2026.parquet"
+            old_2026 = pl.read_parquet(dk_2026)
+            extra_2026 = pl.DataFrame([_dk_row(d26_b, 21.1)]).select(old_2026.columns)
+            pl.concat([old_2026, extra_2026]).write_parquet(dk_2026)
+            pl.DataFrame(
+                {"trade_date": ["2025-12-30", "2025-12-31", "2026-01-05", "2026-01-06"], "is_open": [1, 1, 1, 1]},
+                schema={"trade_date": pl.String, "is_open": pl.Int8},
+            ).write_parquet(aux / "trade_cal.parquet")
+            src_slf = aux / "stock_list_full.parquet"
+            st_slf = src_slf.stat()
+            os.utime(src_slf, ns=(st_slf.st_atime_ns, st_slf.st_mtime_ns + 5_000_000_000))
+
+            exp2 = export_cloud_archive(settings, include_adjusted_daily=True, run_audit=True)
+            self.assertTrue(exp2["audit"]["ok"])
+            self.assertEqual(derived_2025.stat().st_mtime_ns, mtime_der_2025_1)
+            self.assertEqual(arch_adj_2025.stat().st_mtime_ns, mtime_arch_2025_1)
+            self.assertEqual(arch_slf.stat().st_mtime_ns, mtime_arch_slf_1)
+            self.assertIn("adjusted_daily/year=2025.parquet", exp2["skipped_files"])
+            self.assertIn("aux/stock_list_full.parquet", exp2["skipped_files"])
+            self.assertIn("adjusted_daily/year=2026.parquet", exp2["written_files"])
+            self.assertIn("archive_manifest.json", exp2["written_files"])
+
+            manifest_2 = json.loads((arch / "archive_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest_2["max_trade_date"], "2026-01-06")
+            self.assertEqual(manifest_2["files"]["adjusted_daily/year=2026.parquet"]["rows"], 2)
+            self.assertEqual(manifest_2["files"]["adjusted_daily/year=2026.parquet"]["max_date"], "2026-01-06")
+
+            # 无变动再导出一次：archive_manifest.json 也必须被跳过且 written_files == []
+            manifest_path = arch / "archive_manifest.json"
+            mtime_mf_2 = manifest_path.stat().st_mtime_ns
+            time_mod.sleep(0.02)
+            exp3 = export_cloud_archive(settings, include_adjusted_daily=True, run_audit=True)
+            self.assertEqual(exp3["written_files"], [])
+            self.assertIn("archive_manifest.json", exp3["skipped_files"])
+            self.assertEqual(manifest_path.stat().st_mtime_ns, mtime_mf_2)
+
+    def test_sync_daily_cloud_pipeline_prioritizes_5m_before_gdrive_and_merges_1m(self) -> None:
+        from backtest.minute_archive import MinuteDailyQuotaError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _setup_sample_history(Path(tmp) / "order_ws")
+            order: list[str] = []
+
+            def fake_minute_sync(_st, *, freqs, **kwargs):
+                freq_list = list(freqs)
+                order.append("minute:" + ",".join(freq_list))
+                if freq_list == ["5m"]:
+                    return {
+                        "ok": True,
+                        "freqs": ["5m"],
+                        "sync_local_history": True,
+                        "completed_count": 1,
+                        "skipped_count": 0,
+                        "failed_count": 0,
+                        "completed_months": ["minute_bars/5m/year=2026/month=2026-06.parquet"],
+                        "skipped_months": [],
+                        "failed_months": [],
+                        "total_rows_processed": 120,
+                        "total_bytes_processed": 2048,
+                        "total_archived_files": 1,
+                        "quota_exhausted": None,
+                        "duration_sec": 1.25,
+                    }
+                return {
+                    "ok": True,
+                    "freqs": freq_list,
+                    "sync_local_history": True,
+                    "completed_count": 0,
+                    "skipped_count": 1,
+                    "failed_count": 0,
+                    "completed_months": [],
+                    "skipped_months": ["minute_bars/1m/year=2026/month=2026-06.parquet"],
+                    "failed_months": [],
+                    "total_rows_processed": 60,
+                    "total_bytes_processed": 1024,
+                    "total_archived_files": 2,
+                    "quota_exhausted": None,
+                    "duration_sec": 2.5,
+                }
+
+            def fake_gdrive_sync(_st, archive_dir, **kwargs):
+                order.append("sync_archive_to_gdrive")
+                return {
+                    "archive_dir": str(archive_dir),
+                    "uploaded_count": 1,
+                    "updated_count": 0,
+                    "skipped_count": 0,
+                    "uploaded_bytes": 512,
+                }
+
+            with (
+                patch("backtest.minute_archive.archive_minute_bars_to_gdrive", side_effect=fake_minute_sync),
+                patch("backtest.archive.sync_archive_to_gdrive", side_effect=fake_gdrive_sync),
+            ):
+                res = sync_daily_cloud_pipeline(
+                    settings,
+                    update_daily_history=False,
+                    backfill_aux=False,
+                    upload=True,
+                    include_minute=True,
+                    minute_freqs=("5m", "1m"),
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(order, ["minute:5m", "sync_archive_to_gdrive", "minute:1m"])
+            ms = res["minute_sync"]
+            self.assertTrue(ms["ok"])
+            self.assertEqual(ms["freqs"], ["5m", "1m"])
+            self.assertEqual(ms["completed_count"], 1)
+            self.assertEqual(ms["skipped_count"], 1)
+            self.assertEqual(ms["failed_count"], 0)
+            self.assertEqual(ms["completed_months"], ["minute_bars/5m/year=2026/month=2026-06.parquet"])
+            self.assertEqual(ms["skipped_months"], ["minute_bars/1m/year=2026/month=2026-06.parquet"])
+            self.assertEqual(ms["total_rows_processed"], 180)
+            self.assertEqual(ms["total_bytes_processed"], 3072)
+            self.assertEqual(ms["total_archived_files"], 2)
+            self.assertEqual(ms["duration_sec"], 3.75)
+            self.assertIsNone(ms["quota_exhausted"])
+
+            # 若 5m 触发配额耗尽：仍执行 sync_archive_to_gdrive，但跳过 1m
+            order.clear()
+
+            def fake_minute_quota(_st, *, freqs, **kwargs):
+                order.append("minute:" + ",".join(freqs))
+                raise MinuteDailyQuotaError(
+                    "daily quota hit",
+                    summary={"ok": False, "freqs": list(freqs), "completed_count": 0, "skipped_count": 0, "failed_count": 1},
+                )
+
+            with (
+                patch("backtest.minute_archive.archive_minute_bars_to_gdrive", side_effect=fake_minute_quota),
+                patch("backtest.archive.sync_archive_to_gdrive", side_effect=fake_gdrive_sync),
+            ):
+                res_q = sync_daily_cloud_pipeline(
+                    settings,
+                    update_daily_history=False,
+                    backfill_aux=False,
+                    upload=True,
+                    include_minute=True,
+                    minute_freqs=("5m", "1m"),
+                )
+            self.assertTrue(res_q["ok"])
+            self.assertEqual(order, ["minute:5m", "sync_archive_to_gdrive"])
+            self.assertFalse(res_q["minute_sync"]["ok"])
+            self.assertIn("daily quota hit", res_q["minute_sync"]["quota_exhausted"])
+
+    def test_data_doctor_scans_derived_datasets_with_zero_top_level_polars(self) -> None:
+        from data.router import doctor
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, data, data.router; assert 'polars' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _setup_sample_history(Path(tmp) / "doc_ws")
+            der_root = settings.path("data") / "history" / "_derived"
+
+            adj_dir = der_root / "adjusted_daily"
+            adj_dir.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame({"symbol": ["603883.SH"], "trade_date": ["2025-12-31"]}).write_parquet(
+                adj_dir / "year=2025.parquet"
+            )
+            pl.DataFrame({"symbol": ["603883.SH"], "trade_date": ["2026-06-12"]}).write_parquet(
+                adj_dir / "year=2026.parquet"
+            )
+
+            feat_dir = der_root / "sample_features"
+            feat_dir.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame({"symbol": ["603883.SH"], "trade_date": ["2026-06-11 15:00:00"]}).write_parquet(
+                feat_dir / "year=2026.parquet"
+            )
+
+            hidden_dir = der_root / ".hidden_temp"
+            hidden_dir.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame({"symbol": ["603883.SH"], "trade_date": ["2026-06-12"]}).write_parquet(
+                hidden_dir / "year=2026.parquet"
+            )
+
+            broken_dir = der_root / "broken_cache"
+            broken_dir.mkdir(parents=True, exist_ok=True)
+            (broken_dir / "year=2026.parquet").write_bytes(b"corrupt parquet bytes")
+
+            doc = doctor(settings, probe=False)
+            self.assertEqual(
+                doc["derived_datasets"],
+                {
+                    "adjusted_daily": {"files": 2, "max_date": "2026-06-12"},
+                    "sample_features": {"files": 1, "max_date": "2026-06-11"},
+                },
+            )
+            self.assertIn("datasets", doc)
+            self.assertIn("history", doc)
+            self.assertIn("health_file", doc)
+            self.assertIn("notes", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

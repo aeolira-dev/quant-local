@@ -36,6 +36,7 @@ from backtest.data_feed import (
     _atomic_write_text,
     _compute_history_fingerprint,
     _derived_cache_dir,
+    _files_identical_bytes,
     _history_root,
     _load_derived_cache_meta,
     load_history_panel,
@@ -117,6 +118,24 @@ def _write_csv_atomic(rows: list[dict[str, Any]], fieldnames: list[str], dest: P
             for row in rows:
                 writer.writerow({k: row.get(k, "") for k in fieldnames})
         os.replace(tmp, dest)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_copy_if_changed(src: Path, dest: Path) -> bool:
+    """仅在目标不存在或字节内容发生变化时原子拷贝文件；未变化时保留原文件与 mtime_ns 返回 False。"""
+    if dest.is_file() and _files_identical_bytes(src, dest):
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{time_mod.time_ns()}.tmp")
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+        return True
     finally:
         if tmp.exists():
             try:
@@ -1483,6 +1502,28 @@ def export_cloud_archive(
             meta["max_date"] = max_date
         exported_files_meta[rel_path] = meta
 
+    def _scan_parquet_meta(pq_path: Path) -> tuple[int, list[str], str | None, str | None]:
+        lf_m = pl.scan_parquet(str(pq_path))
+        cols_m = list(lf_m.collect_schema().names())
+        if "trade_date" in cols_m:
+            st_m = (
+                lf_m.select(
+                    [
+                        pl.len().alias("_rows"),
+                        pl.col("trade_date").min().alias("_min_d"),
+                        pl.col("trade_date").max().alias("_max_d"),
+                    ]
+                )
+                .collect()
+                .to_dicts()[0]
+            )
+            rows_m = int(st_m["_rows"])
+            min_m = str(st_m["_min_d"]) if rows_m > 0 and st_m.get("_min_d") is not None else None
+            max_m = str(st_m["_max_d"]) if rows_m > 0 and st_m.get("_max_d") is not None else None
+            return rows_m, cols_m, min_m, max_m
+        rows_m = int(lf_m.select(pl.len()).collect().item())
+        return rows_m, cols_m, None, None
+
     # 1. 导出统一字段版 daily_k/year=YYYY.parquet
     dk_dir = hist_dir / "daily_k"
     out_dk_dir = out_dir / "daily_k"
@@ -1522,8 +1563,11 @@ def export_cloud_archive(
             )
             .sort(["symbol", "trade_date"])
         )
-        _atomic_write_parquet(uni_df, dest_part)
-        written_rel_paths.append(rel)
+        wrote = _atomic_write_parquet(uni_df, dest_part, skip_if_unchanged=True)
+        if wrote:
+            written_rel_paths.append(rel)
+        else:
+            skipped_rel_paths.append(rel)
         _record_exported(
             rel,
             dest_part,
@@ -1577,8 +1621,11 @@ def export_cloud_archive(
             )
             .sort(["symbol", "ex_date"])
         )
-        _atomic_write_parquet(uni_ev, dest_p)
-        written_rel_paths.append(src_name)
+        wrote = _atomic_write_parquet(uni_ev, dest_p, skip_if_unchanged=True)
+        if wrote:
+            written_rel_paths.append(src_name)
+        else:
+            skipped_rel_paths.append(src_name)
         _record_exported(
             src_name,
             dest_p,
@@ -1588,7 +1635,7 @@ def export_cloud_archive(
             max_date=str(uni_ev["ex_date"].max()) if uni_ev.height > 0 else None,
         )
 
-    # 3. 导出统一字段版派生后复权表 adjusted_daily/
+    # 3. 导出统一字段版派生后复权表 adjusted_daily/（源表已标准化，仅在字节变动时原子拷贝）
     if include_adjusted_daily:
         der_src = _derived_cache_dir(hist_dir)
         out_der = out_dir / "adjusted_daily"
@@ -1602,17 +1649,33 @@ def export_cloud_archive(
                 skipped_rel_paths.append(rel)
                 _record_exported(rel, dest_p)
                 continue
-            df_d = pl.read_parquet(src_p)
-            _atomic_write_parquet(df_d, dest_p)
-            written_rel_paths.append(rel)
-            _record_exported(
-                rel,
-                dest_p,
-                rows=df_d.height,
-                columns=df_d.columns,
-                min_date=str(df_d["trade_date"].min()) if "trade_date" in df_d.columns and df_d.height > 0 else None,
-                max_date=str(df_d["trade_date"].max()) if "trade_date" in df_d.columns and df_d.height > 0 else None,
-            )
+            wrote = _atomic_copy_if_changed(src_p, dest_p)
+            if wrote:
+                written_rel_paths.append(rel)
+                rows_d, cols_d, min_d, max_d = _scan_parquet_meta(dest_p)
+                _record_exported(
+                    rel,
+                    dest_p,
+                    rows=rows_d,
+                    columns=cols_d,
+                    min_date=min_d,
+                    max_date=max_d,
+                )
+            else:
+                skipped_rel_paths.append(rel)
+                prev_meta = (prev_state.get("manifest_files") or {}).get(rel)
+                if prev_meta and prev_meta.get("bytes") == int(dest_p.stat().st_size):
+                    _record_exported(rel, dest_p)
+                else:
+                    rows_d, cols_d, min_d, max_d = _scan_parquet_meta(dest_p)
+                    _record_exported(
+                        rel,
+                        dest_p,
+                        rows=rows_d,
+                        columns=cols_d,
+                        min_date=min_d,
+                        max_date=max_d,
+                    )
 
     # 4. 导出 aux/ 全部标准化 Parquet 表（跳过 manifest.json 与隐藏文件）
     aux_src = hist_dir / "aux"
@@ -1634,8 +1697,11 @@ def export_cloud_archive(
             df_aux = pl.read_parquet(item)
             if item.name == "sw_industry.parquet" and {"in_date", "out_date"}.issubset(df_aux.columns):
                 df_aux = df_aux.filter(pl.col("out_date").is_null() | (pl.col("in_date") <= pl.col("out_date")))
-            _atomic_write_parquet(df_aux, dest_p)
-            written_rel_paths.append(rel)
+            wrote = _atomic_write_parquet(df_aux, dest_p, skip_if_unchanged=True)
+            if wrote:
+                written_rel_paths.append(rel)
+            else:
+                skipped_rel_paths.append(rel)
             _record_exported(
                 rel,
                 dest_p,
@@ -1683,6 +1749,7 @@ def export_cloud_archive(
         if rel != "archive_manifest.json" and rel not in expected_rel_paths:
             existing.unlink()
 
+    manifest_path = out_dir / "archive_manifest.json"
     manifest_payload = {
         "schema_version": ARCHIVE_SCHEMA_VERSION,
         "generated_at": now_shanghai().isoformat(),
@@ -1698,11 +1765,24 @@ def export_cloud_archive(
         "total_bytes": sum(int(m["bytes"]) for m in exported_files_meta.values()),
         "files": {k: exported_files_meta[k] for k in sorted(exported_files_meta)},
     }
-    _atomic_write_text(
-        out_dir / "archive_manifest.json",
-        json.dumps(manifest_payload, ensure_ascii=False, indent=2),
-    )
-    written_rel_paths.append("archive_manifest.json")
+    skip_manifest = False
+    if manifest_path.is_file() and not written_rel_paths:
+        existing_manifest = _load_json_dict(manifest_path)
+        if existing_manifest:
+            existing_cmp = {k: v for k, v in existing_manifest.items() if k != "generated_at"}
+            new_cmp = json.loads(
+                json.dumps({k: v for k, v in manifest_payload.items() if k != "generated_at"}, ensure_ascii=False)
+            )
+            if existing_cmp == new_cmp:
+                skip_manifest = True
+    if skip_manifest:
+        skipped_rel_paths.append("archive_manifest.json")
+    else:
+        _atomic_write_text(
+            manifest_path,
+            json.dumps(manifest_payload, ensure_ascii=False, indent=2),
+        )
+        written_rel_paths.append("archive_manifest.json")
 
     _assert_archive_sanitized(out_dir)
     _atomic_write_text(
@@ -2054,6 +2134,37 @@ def _run_with_transient_retry(
     raise AssertionError("unreachable")
 
 
+def _merge_minute_sync_results(part_a: dict[str, Any], part_b: dict[str, Any]) -> dict[str, Any]:
+    """合并分阶段执行的分钟线同步摘要，保持与 archive_minute_bars_to_gdrive 返回结构一致。"""
+    freqs = list(dict.fromkeys([*(part_a.get("freqs") or ()), *(part_b.get("freqs") or ())]))
+    completed = [*(part_a.get("completed_months") or ()), *(part_b.get("completed_months") or ())]
+    skipped = [*(part_a.get("skipped_months") or ()), *(part_b.get("skipped_months") or ())]
+    failed = [*(part_a.get("failed_months") or ()), *(part_b.get("failed_months") or ())]
+    quota_msg = part_a.get("quota_exhausted") or part_b.get("quota_exhausted")
+    return {
+        "ok": bool(part_a.get("ok")) and bool(part_b.get("ok")),
+        "freqs": freqs,
+        "sync_local_history": bool(part_b.get("sync_local_history", part_a.get("sync_local_history", False))),
+        "completed_count": len(completed),
+        "skipped_count": len(skipped),
+        "failed_count": len(failed),
+        "completed_months": completed,
+        "skipped_months": skipped,
+        "failed_months": failed,
+        "total_rows_processed": int(part_a.get("total_rows_processed") or 0) + int(part_b.get("total_rows_processed") or 0),
+        "total_bytes_processed": int(part_a.get("total_bytes_processed") or 0) + int(part_b.get("total_bytes_processed") or 0),
+        "total_archived_files": max(
+            int(part_a.get("total_archived_files") or 0),
+            int(part_b.get("total_archived_files") or 0),
+        ),
+        "quota_exhausted": quota_msg,
+        "duration_sec": round(
+            float(part_a.get("duration_sec") or 0.0) + float(part_b.get("duration_sec") or 0.0),
+            3,
+        ),
+    }
+
+
 def sync_daily_cloud_pipeline(
     settings: Settings,
     *,
@@ -2078,7 +2189,7 @@ def sync_daily_cloud_pipeline(
     gdrive_runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """一键串行执行：日线更新 -> 辅助表与周频财报事件追平 -> 全库体检门禁 -> 统一字段归档导出 -> Google Drive 增量同步（可选追加分钟线增量）。"""
+    """一键串行执行：日线更新 -> 辅助表与周频财报事件追平 -> 体检导出 -> 优先 5m 分钟线 -> Drive 主归档同步 -> 其余分钟周期。"""
     from core.config import _UNSET as _CFG_UNSET, resolve_cloud_archive_folders
     from data.history import manifest as history_manifest, update_history as data_update_history
 
@@ -2198,26 +2309,23 @@ def sync_daily_cloud_pipeline(
         run_audit=True,
     )
 
-    sync_stats: dict[str, Any] | None = None
-    if upload:
-        sync_stats = sync_archive_to_gdrive(
-            settings,
-            Path(export_stats["archive_dir"]),
-            folder_name=folder_name,
-            parent_folder_name=parent_folder_name,
-            runner=gdrive_runner,
-        )
-
     minute_stats: dict[str, Any] | None = None
+    minute_start: str | None = None
+    req_minute_freqs: list[str] = []
+    rest_minute_freqs: list[str] = []
     if include_minute:
-        from backtest.minute_archive import MinuteDailyQuotaError, archive_minute_bars_to_gdrive
-
         eff_start_d = date.fromisoformat(eff_start)
         minute_start = date(eff_start_d.year, eff_start_d.month, 1).isoformat()
+        req_minute_freqs = list(dict.fromkeys(str(f).strip().lower() for f in minute_freqs if str(f).strip()))
+        rest_minute_freqs = [f for f in req_minute_freqs if f != "5m"]
+
+    def _run_minute_phase(freqs_batch: list[str]) -> dict[str, Any]:
+        from backtest.minute_archive import MinuteDailyQuotaError, archive_minute_bars_to_gdrive
+
         try:
-            minute_stats = archive_minute_bars_to_gdrive(
+            return archive_minute_bars_to_gdrive(
                 settings,
-                freqs=list(minute_freqs),
+                freqs=freqs_batch,
                 start_date=minute_start,
                 end_date=eff_end,
                 max_workers=minute_max_workers,
@@ -2229,8 +2337,35 @@ def sync_daily_cloud_pipeline(
                 gdrive_runner=gdrive_runner,
             )
         except MinuteDailyQuotaError as q_exc:
-            minute_stats = dict(q_exc.summary or {})
-            minute_stats.update({"ok": False, "quota_exhausted": str(q_exc)})
+            res = dict(q_exc.summary or {})
+            res.update({"ok": False, "quota_exhausted": str(q_exc)})
+            return res
+
+    # 优先落盘本地 5m 分钟线，避免被耗时云端主归档上传阻塞下游盘后特征与初筛
+    if include_minute and "5m" in req_minute_freqs:
+        minute_stats = _run_minute_phase(["5m"])
+
+    sync_stats: dict[str, Any] | None = None
+    if upload:
+        sync_stats = sync_archive_to_gdrive(
+            settings,
+            Path(export_stats["archive_dir"]),
+            folder_name=folder_name,
+            parent_folder_name=parent_folder_name,
+            runner=gdrive_runner,
+        )
+
+    if include_minute:
+        if rest_minute_freqs:
+            if not (minute_stats and minute_stats.get("quota_exhausted")):
+                rest_stats = _run_minute_phase(rest_minute_freqs)
+                minute_stats = (
+                    _merge_minute_sync_results(minute_stats, rest_stats)
+                    if minute_stats is not None
+                    else rest_stats
+                )
+        elif minute_stats is None:
+            minute_stats = _run_minute_phase([])
 
     return {
         "ok": True,

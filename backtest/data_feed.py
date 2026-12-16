@@ -366,12 +366,38 @@ def _atomic_write_text(dest: Path, text: str) -> None:
                 pass
 
 
-def _atomic_write_parquet(df: Any, dest: Path) -> None:
+def _files_identical_bytes(path_a: Path, path_b: Path, *, chunk_size: int = 1024 * 1024) -> bool:
+    """比较两个文件大小与逐块字节内容是否完全一致。"""
+    try:
+        st_a = path_a.stat()
+        st_b = path_b.stat()
+    except OSError:
+        return False
+    if st_a.st_size != st_b.st_size:
+        return False
+    step = max(4096, int(chunk_size))
+    try:
+        with path_a.open("rb") as fa, path_b.open("rb") as fb:
+            while True:
+                ba = fa.read(step)
+                bb = fb.read(step)
+                if ba != bb:
+                    return False
+                if not ba:
+                    return True
+    except OSError:
+        return False
+
+
+def _atomic_write_parquet(df: Any, dest: Path, *, skip_if_unchanged: bool = False) -> bool:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{time_mod.time_ns()}.tmp")
     try:
         df.write_parquet(tmp)
+        if skip_if_unchanged and dest.is_file() and _files_identical_bytes(tmp, dest):
+            return False
         os.replace(tmp, dest)
+        return True
     finally:
         if tmp.exists():
             try:
@@ -520,7 +546,7 @@ def _write_derived_cache(
         year_set = set(years)
         for yr in years:
             part_df = parts[(yr,)]
-            _atomic_write_parquet(part_df, cache_dir / f"year={yr}.parquet")
+            _atomic_write_parquet(part_df, cache_dir / f"year={yr}.parquet", skip_if_unchanged=True)
         for existing in cache_dir.glob("year=*.parquet"):
             try:
                 eyr = int(existing.stem.split("=", 1)[1])
@@ -532,7 +558,7 @@ def _write_derived_cache(
                 except OSError:
                     pass
 
-        _atomic_write_parquet(full_events_df, cache_dir / "mapped_events.parquet")
+        _atomic_write_parquet(full_events_df, cache_dir / "mapped_events.parquet", skip_if_unchanged=True)
         meta: dict[str, Any] = {
             "version": _DERIVED_CACHE_VERSION,
             "continuity_rules": _continuity_rules_signature(rules),

@@ -879,6 +879,139 @@ class BackfillExtAndMinuteArchiveTests(unittest.TestCase):
                 ["2026-12-01", "2026-12-02"],
             )
 
+    def test_minute_archive_two_stage_local_then_upload_fast_path(self) -> None:
+        import time as time_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws_two_stage_min"
+            settings = _setup_ws_with_history(
+                ws,
+                days=[date(2026, 12, 1), date(2026, 12, 2)],
+                symbols=("600519.SH", "000001.SZ"),
+            )
+            # 启用本地 history/minute_bars 双端目录
+            local_min_root = settings.path("data") / "history" / "minute_bars"
+            local_min_root.mkdir(parents=True, exist_ok=True)
+            local_p = local_min_root / "5m" / "year=2026" / "month=2026-12.parquet"
+
+            fetch_calls: list[str] = []
+
+            def fake_min_fetcher(syms, day_iso: str, ts_freq: str) -> list[dict]:
+                fetch_calls.append(day_iso)
+                return [
+                    {
+                        "ts_code": s,
+                        "trade_time": f"{day_iso} 09:35:00",
+                        "open": 10.0,
+                        "high": 10.5,
+                        "low": 9.8,
+                        "close": 10.2,
+                        "vol": 1000.0,
+                        "amount": 10100.0,
+                    }
+                    for s in syms
+                ]
+
+            remote_items: dict[str, dict[str, dict]] = {"root": {}}
+            file_blobs: dict[str, bytes] = {}
+            next_id = [1]
+
+            def fake_gdrive(args: list[str]) -> tuple[int, str, str]:
+                if args[:2] == ["readonly", "ls"]:
+                    pid = args[2] if len(args) > 2 and not args[2].startswith("-") else "root"
+                    return 0, json.dumps(list(remote_items.get(pid, {}).values())), ""
+                if args[:2] == ["mutate", "mkdir"]:
+                    name = args[2]
+                    pid = args[args.index("--parent") + 1] if "--parent" in args else "root"
+                    nid = f"fld_{next_id[0]}"
+                    next_id[0] += 1
+                    remote_items.setdefault(pid, {})[name] = {
+                        "id": nid,
+                        "name": name,
+                        "mimeType": "application/vnd.google-apps.folder",
+                    }
+                    remote_items[nid] = {}
+                    return 0, f"Created folder: {name} (ID: {nid})", ""
+                if args[:2] == ["mutate", "upload"]:
+                    fpath = Path(args[2])
+                    pid = args[args.index("--parent") + 1]
+                    nid = f"file_{next_id[0]}"
+                    next_id[0] += 1
+                    blob = fpath.read_bytes()
+                    file_blobs[nid] = blob
+                    remote_items[pid][fpath.name] = {
+                        "id": nid,
+                        "name": fpath.name,
+                        "mimeType": "application/octet-stream",
+                        "size": str(len(blob)),
+                    }
+                    return 0, f"Uploaded: {fpath.name} (ID: {nid})", ""
+                if args[:2] == ["mutate", "update"]:
+                    fid = args[2]
+                    fpath = Path(args[3])
+                    blob = fpath.read_bytes()
+                    file_blobs[fid] = blob
+                    return 0, json.dumps({"id": fid, "updated": True}), ""
+                if args[:2] == ["readonly", "info"]:
+                    fid = args[2]
+                    return 0, json.dumps({"id": fid, "size": str(len(file_blobs[fid]))}), ""
+                raise AssertionError(f"unexpected args: {args}")
+
+            # 阶段 1：仅本地落盘 (upload=False)
+            res1 = archive_minute_bars_to_gdrive(
+                settings,
+                freqs=("5m",),
+                upload=False,
+                minute_fetcher=fake_min_fetcher,
+            )
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["completed_count"], 1)
+            self.assertTrue(local_p.is_file())
+            self.assertEqual(fetch_calls, ["2026-12-01", "2026-12-02"])
+            mtime_stage1 = local_p.stat().st_mtime_ns
+            state1 = json.loads((settings.path("data") / ".gdrive_minute_sync_state.json").read_text(encoding="utf-8"))
+            rec1 = state1["files"]["minute_bars/5m/year=2026/month=2026-12.parquet"]
+            self.assertIsNone(rec1["file_id"])
+            self.assertTrue(rec1["audit_ok"])
+
+            # 阶段 2：upload=True 补传云端 -> 0 次上游请求、跳过重合并/重体检、本地 mtime_ns 原封不动、记录真实 file_id
+            fetch_calls.clear()
+            time_mod.sleep(0.02)
+            with patch(
+                "backtest.minute_archive.audit_minute_month_parquet",
+                side_effect=AssertionError("fast path should skip re-auditing local parquet"),
+            ):
+                res2 = archive_minute_bars_to_gdrive(
+                    settings,
+                    freqs=("5m",),
+                    upload=True,
+                    minute_fetcher=fake_min_fetcher,
+                    gdrive_runner=fake_gdrive,
+                )
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["completed_count"], 1)
+            self.assertEqual(fetch_calls, [])
+            self.assertEqual(local_p.stat().st_mtime_ns, mtime_stage1)
+            self.assertFalse((settings.path("data") / "_tmp_minute_archive").exists())
+
+            state2 = json.loads((settings.path("data") / ".gdrive_minute_sync_state.json").read_text(encoding="utf-8"))
+            rec2 = state2["files"]["minute_bars/5m/year=2026/month=2026-12.parquet"]
+            self.assertTrue(rec2["file_id"])
+            self.assertIn(rec2["file_id"], file_blobs)
+            self.assertEqual(file_blobs[rec2["file_id"]], local_p.read_bytes())
+
+            # 阶段 3：已上传且本地覆盖完整 -> 直接跳过
+            res3 = archive_minute_bars_to_gdrive(
+                settings,
+                freqs=("5m",),
+                upload=True,
+                minute_fetcher=fake_min_fetcher,
+                gdrive_runner=fake_gdrive,
+            )
+            self.assertEqual(res3["completed_count"], 0)
+            self.assertEqual(res3["skipped_count"], 1)
+            self.assertEqual(fetch_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
