@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from core.config import SOURCE_ROOT, SUBDIRS, ConfigError, Settings, load_settings
 from core.market import SHANGHAI
-from core.models import CandidateItem, DataResult, ExitAdvice, PlanResult
+from core.models import CandidateItem, CheckEvidence, DataResult, ExitAdvice, PlanResult
 from entry import (
     HISTORY_UPDATE_TASK_ID,
     HISTORY_UPDATE_TASK_VERSION,
@@ -2059,6 +2059,273 @@ class EntryIsolationTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_scheduled_confirm_earliest_time_guardrail_skips_without_claim_or_rejected_orders(self) -> None:
+        from entry.scheduler import earliest_datetime_for
+
+        self.assertEqual(WINDOW_SPECS["post_auction_0926"]["earliest_time"], (9, 25))
+        self.assertEqual(WINDOW_SPECS["pre_open_auction"]["earliest_time"], (9, 15))
+        self.assertEqual(WINDOW_SPECS["pre_close_1450"]["earliest_time"], (14, 40))
+        self.assertEqual(
+            earliest_datetime_for("2026-11-26", "post_auction_0926"),
+            datetime(2026, 11, 26, 9, 25, tzinfo=SHANGHAI),
+        )
+
+        def _make_early_strategy(sid: str, confirm_window: str):
+            meta = {
+                "id": sid,
+                "name": f"早触发护栏测试 {sid}",
+                "version": "1.0.0",
+                "visibility": "public",
+                "schedule": {"draft": "post_close", "confirm": confirm_window},
+                "factors": (),
+                "datasets": ("stock_list", "realtime_quote"),
+                "uses_ai_evidence": False,
+                "params": {"single_weight_pct": 20.0},
+                "description": "测试定时早触发保护",
+            }
+
+            def screen_fn(ctx, params) -> PlanResult:
+                ts = datetime(2026, 11, 25, 16, 15, tzinfo=SHANGHAI)
+                chk = CheckEvidence("初选", "passed", 1, ">=1", "count", "通过", "stub", ts)
+                return PlanResult(
+                    strategy_id=meta["id"],
+                    strategy_name=meta["name"],
+                    strategy_version=meta["version"],
+                    strategy_sha256="e" * 64,
+                    stage="draft",
+                    as_of_date=ctx.as_of_date,
+                    generated_at=ts,
+                    params=dict(params),
+                    universe_count=1,
+                    candidates=[
+                        CandidateItem(
+                            symbol="600000.SH",
+                            name="浦发银行",
+                            action="consider",
+                            score=90.0,
+                            summary="初选入选",
+                            checks=(chk,),
+                            entry_condition="<=11.0",
+                            max_entry_price=11.0,
+                            target_weight_pct=20.0,
+                            exit_rules=("-5%止损",),
+                            reference_price=10.0,
+                        )
+                    ],
+                    rejected_summary=[],
+                    data_sources={"stock_list": "stub"},
+                )
+
+            def confirm_fn(ctx, draft_plan, params) -> PlanResult:
+                ts = datetime(2026, 11, 26, 9, 26, tzinfo=SHANGHAI)
+                chk = CheckEvidence("复核", "passed", 10.2, "<=11.0", "CNY/share", "通过", "stub", ts)
+                return PlanResult(
+                    strategy_id=meta["id"],
+                    strategy_name=meta["name"],
+                    strategy_version=meta["version"],
+                    strategy_sha256="e" * 64,
+                    stage="confirm",
+                    as_of_date=ctx.as_of_date,
+                    generated_at=ts,
+                    params=dict(params),
+                    universe_count=1,
+                    candidates=[
+                        CandidateItem(
+                            symbol="600000.SH",
+                            name="浦发银行",
+                            action="consider",
+                            score=90.0,
+                            summary="竞价通过",
+                            checks=(chk,),
+                            entry_condition="<=11.0",
+                            max_entry_price=11.0,
+                            target_weight_pct=20.0,
+                            exit_rules=("-5%止损",),
+                            reference_price=10.2,
+                        )
+                    ],
+                    rejected_summary=[],
+                    data_sources={"realtime_quote": "stub"},
+                    source_draft_date=draft_plan.as_of_date,
+                )
+
+            return validate_strategy(
+                meta,
+                screen_post_close=screen_fn,
+                confirm_before_trade=confirm_fn,
+                check_exit=lambda ctx, positions, params: [],
+            )
+
+        reg = StrategyRegistry()
+        reg.register(_make_early_strategy("strat_early_guard", "post_auction_0926"))
+        reg.register(_make_early_strategy("strat_close_guard", "pre_close_1450"))
+
+        fetch_calls: list[str] = []
+
+        def guard_fetcher(dataset: str, _s: Settings, **kwargs) -> DataResult:
+            fetch_calls.append(dataset)
+            now_ts = datetime(2026, 11, 26, 9, 26, tzinfo=SHANGHAI)
+            if dataset == "trade_calendar":
+                return DataResult(
+                    dataset=dataset,
+                    source="stub",
+                    endpoint="cal",
+                    requested_at=now_ts,
+                    records=[{"trade_date": "2026-11-25"}, {"trade_date": "2026-11-26"}],
+                )
+            if dataset == "stock_list":
+                return DataResult(
+                    dataset=dataset,
+                    source="stub",
+                    endpoint="list",
+                    requested_at=now_ts,
+                    records=[{"symbol": "600000.SH", "name": "浦发银行"}],
+                )
+            if dataset == "realtime_quote":
+                return DataResult(
+                    dataset=dataset,
+                    source="stub",
+                    endpoint="quote",
+                    requested_at=now_ts,
+                    records=[
+                        {
+                            "symbol": "600000.SH",
+                            "name": "浦发银行",
+                            "last": 10.2,
+                            "prev_close": 10.0,
+                            "limit_up": 11.0,
+                            "limit_down": 9.0,
+                            "suspended": False,
+                        }
+                    ],
+                )
+            raise AssertionError(f"unexpected dataset: {dataset}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "early_guard_ws"
+            init_workspace(ws)
+            settings = load_settings(ws)
+
+            for sid in ("strat_early_guard", "strat_close_guard"):
+                execute_account_init(settings, sid, initial_cash_yuan=500_000, trading_day="2026-11-25", strategy_registry=reg)
+                execute_draft(
+                    settings,
+                    sid,
+                    "2026-11-25",
+                    strategy_registry=reg,
+                    fetcher=guard_fetcher,
+                    now=datetime(2026, 11, 25, 16, 15, tzinfo=SHANGHAI),
+                )
+
+            # 1) 09:11 定时早触发 post_auction_0926（earliest_time=09:25）：不认领、不拉数、不写 order_rejected
+            fetch_calls.clear()
+            early_res = execute_confirm(
+                settings,
+                "strat_early_guard",
+                "2026-11-26",
+                scheduled=True,
+                auto_sim=True,
+                strategy_registry=reg,
+                fetcher=guard_fetcher,
+                now=datetime(2026, 11, 26, 9, 11, tzinfo=SHANGHAI),
+            )
+            self.assertTrue(early_res["skipped"])
+            self.assertFalse(early_res["claimed"])
+            self.assertEqual(early_res["stage"], "confirm")
+            self.assertIn("早于窗口最早执行时间", early_res["reason"])
+            self.assertEqual(fetch_calls, [])
+            self.assertIsNone(get_claim(settings, "strat_early_guard", "1.0.0", "2026-11-26", "confirm"))
+            events_after_early = load_account_events(settings, "strat_early_guard", "1.0.0")
+            self.assertEqual([ev for ev in events_after_early if ev.event_type == "order_rejected"], [])
+            self.assertEqual(len(list_runs(settings, strategy_id="strat_early_guard", stage="confirm")), 0)
+
+            # 2) 14:35 定时早触发 pre_close_1450（earliest_time=14:40）：同样跳过且不认领
+            early_close = execute_confirm(
+                settings,
+                "strat_close_guard",
+                "2026-11-26",
+                scheduled=True,
+                auto_sim=True,
+                strategy_registry=reg,
+                fetcher=guard_fetcher,
+                now=datetime(2026, 11, 26, 14, 35, tzinfo=SHANGHAI),
+            )
+            self.assertTrue(early_close["skipped"])
+            self.assertFalse(early_close["claimed"])
+            self.assertIsNone(get_claim(settings, "strat_close_guard", "1.0.0", "2026-11-26", "confirm"))
+
+            # 3) 当日 09:26 到达窗口后再次定时触发，正常认领并成交（防重认领未被早触发烧掉）
+            on_time = execute_confirm(
+                settings,
+                "strat_early_guard",
+                "2026-11-26",
+                scheduled=True,
+                auto_sim=True,
+                strategy_registry=reg,
+                fetcher=guard_fetcher,
+                now=datetime(2026, 11, 26, 9, 26, tzinfo=SHANGHAI),
+            )
+            self.assertFalse(on_time["skipped"])
+            self.assertTrue(on_time["claimed"])
+            self.assertEqual(on_time["sim"]["filled_count"], 1)
+            claim = get_claim(settings, "strat_early_guard", "1.0.0", "2026-11-26", "confirm")
+            self.assertIsNotNone(claim)
+            assert claim is not None
+            self.assertEqual(claim.status, "completed")
+
+            # 4) 非定时手动复核（scheduled=False）在 09:11 不受早触发护栏阻断
+            manual_early = execute_confirm(
+                settings,
+                "strat_close_guard",
+                "2026-11-26",
+                scheduled=False,
+                auto_sim=False,
+                strategy_registry=reg,
+                fetcher=guard_fetcher,
+                now=datetime(2026, 11, 26, 9, 11, tzinfo=SHANGHAI),
+            )
+            self.assertFalse(manual_early["skipped"])
+            self.assertFalse(manual_early["claimed"])
+
+            # 5) retrospective=True 即使 scheduled=True 且时刻早于 earliest_time 也不受阻断
+            retro_res = execute_confirm(
+                settings,
+                "strat_close_guard",
+                "2026-11-26",
+                scheduled=True,
+                retrospective=True,
+                auto_sim=False,
+                strategy_registry=reg,
+                fetcher=guard_fetcher,
+                now=datetime(2026, 11, 26, 9, 11, tzinfo=SHANGHAI),
+            )
+            self.assertFalse(retro_res["skipped"])
+            self.assertTrue(retro_res["claimed"])
+
+            # 6) 历史补跑（as_of_date != today）即使 scheduled=True 且当前时刻早于 earliest_time 也不受阻断
+            reg.register(_make_early_strategy("strat_hist_guard", "post_auction_0926"))
+            execute_draft(
+                settings,
+                "strat_hist_guard",
+                "2026-11-25",
+                strategy_registry=reg,
+                fetcher=guard_fetcher,
+                now=datetime(2026, 11, 25, 16, 15, tzinfo=SHANGHAI),
+            )
+            hist_res = execute_confirm(
+                settings,
+                "strat_hist_guard",
+                "2026-11-26",
+                scheduled=True,
+                auto_sim=False,
+                strategy_registry=reg,
+                fetcher=guard_fetcher,
+                now=datetime(2026, 11, 27, 9, 11, tzinfo=SHANGHAI),
+            )
+            self.assertFalse(hist_res["skipped"])
+            self.assertTrue(hist_res["claimed"])
+            self.assertTrue(hist_res["retrospective"])
 
 
 if __name__ == "__main__":

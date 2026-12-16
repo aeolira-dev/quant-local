@@ -709,7 +709,13 @@ def render_nav_svg(
     height: int = 230,
     title: str = "归一化净值曲线（基准 1.0000）",
 ) -> str:
-    """生成纯内联 SVG 归一化净值曲线（零外链 JS/CSS，支持单策略与多策略叠加）。"""
+    """生成纯内联 SVG 归一化净值曲线（零外链 JS/CSS，支持单策略与多策略叠加）。
+
+    规则：
+    - 横轴直接使用真实交易日并集，严禁为较晚建账策略在最左端强行插入 1.0000 锚点跨日拉线；
+    - 多日叠加图中仅 1 条净值快照的新开户仅绘制单点标记，不拉出贯穿全图的假横线；
+    - 单策略且全局仅 1 个交易日时，保留其自身起点 1.0000 到首日的合法折线，确保无除零且单日可读。
+    """
     valid_series: list[dict[str, Any]] = []
     for idx, item in enumerate(series_list):
         raw_pts = item.get("nav_history") or []
@@ -729,10 +735,16 @@ def render_nav_svg(
             '<div class="empty">尚无日终盯市净值快照，待首个交易日盘后盯市后自动绘制归一化净值曲线（基准 1.0000）。</div>'
         )
 
+    single_series = len(valid_series) == 1
     all_days = sorted({str(p["trading_day"]) for s in valid_series for p in s["points"]})
-    # 始终保留初始基准点（基准 1.0000），保证仅 1 个交易日时仍形成有效折线
-    x_labels = ["基准", *all_days]
-    day_to_idx = {d: i + 1 for i, d in enumerate(all_days)}
+    # 仅单策略且仅 1 个交易日时，补自身建账起点 1.0000 构成合法单策略首日折线
+    use_single_day_anchor = single_series and len(all_days) == 1
+    if use_single_day_anchor:
+        x_labels = ["建账起点", all_days[0]]
+        day_to_idx = {all_days[0]: 1}
+    else:
+        x_labels = list(all_days)
+        day_to_idx = {d: i for i, d in enumerate(all_days)}
 
     all_navs = [1.0]
     for s in valid_series:
@@ -757,8 +769,9 @@ def render_nav_svg(
     plot_h = max(80, height - pad_top - pad_bottom)
 
     def x_pos(idx: int) -> float:
-        denom = max(1, len(x_labels) - 1)
-        return pad_left + (idx / denom) * plot_w
+        if len(x_labels) <= 1:
+            return pad_left + plot_w * 0.5
+        return pad_left + (idx / float(len(x_labels) - 1)) * plot_w
 
     def y_pos(nav: float) -> float:
         ratio = (nav - y_min) / (y_max - y_min)
@@ -784,53 +797,62 @@ def render_nav_svg(
             f'font-size="11" fill="#64748b" font-family="ui-monospace,Consolas,monospace">{val:.4f}</text>'
         )
 
-    # 1.0000 基准虚线
+    # 1.0000 水平参考虚线
     y_base = y_pos(1.0)
     svg_parts.append(
         f'<line x1="{pad_left}" y1="{y_base:.1f}" x2="{pad_left + plot_w}" y2="{y_base:.1f}" '
         f'stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 4"/>'
     )
 
-    # X 轴日期标签（首、中、尾）
-    x_tick_indices = sorted({0, len(x_labels) // 2, len(x_labels) - 1})
+    # X 轴日期标签（最多 6 个均匀真实日期）
+    n_x = len(x_labels)
+    if n_x == 1:
+        x_tick_indices = [0]
+    else:
+        x_tick_indices = sorted({0, n_x - 1, *[int(round(k * (n_x - 1) / 5.0)) for k in range(1, 5)]})
     for x_idx in x_tick_indices:
         xx = x_pos(x_idx)
-        anchor = "start" if x_idx == 0 else ("end" if x_idx == len(x_labels) - 1 else "middle")
+        anchor = "middle" if n_x == 1 else ("start" if x_idx == 0 else ("end" if x_idx == n_x - 1 else "middle"))
         svg_parts.append(
             f'<text x="{xx:.1f}" y="{height - 10}" text-anchor="{anchor}" '
             f'font-size="11" fill="#64748b" font-family="ui-monospace,Consolas,monospace">{_esc(x_labels[x_idx])}</text>'
         )
 
-    # 曲线与数据点
-    single_series = len(valid_series) == 1
+    # 曲线与数据点（严格从各自首条有效净值日开始绘制，绝不跨建账日强行拉线）
     for s in valid_series:
         pts = s["points"]
         latest_ret = float(pts[-1]["total_return_pct"])
         stroke_color = ("#e11d48" if latest_ret >= 0 else "#16a34a") if single_series else s["color"]
 
-        coords: list[tuple[float, float, str, float, float]] = [(x_pos(0), y_pos(1.0), "初始基准", 1.0, 0.0)]
+        coords: list[tuple[float, float, str, float, float]] = []
+        if use_single_day_anchor:
+            coords.append((x_pos(0), y_pos(1.0), "建账起点", 1.0, 0.0))
         for p in pts:
             day = str(p["trading_day"])
             ret = float(p["total_return_pct"])
             nav = round(1.0 + ret / 100.0, 4)
             coords.append((x_pos(day_to_idx[day]), y_pos(nav), day, nav, ret))
 
-        poly_points = " ".join(f"{cx:.1f},{cy:.1f}" for cx, cy, _, _, _ in coords)
-        if single_series:
-            area_points = (
-                f"{coords[0][0]:.1f},{y_base:.1f} {poly_points} {coords[-1][0]:.1f},{y_base:.1f}"
-            )
-            fill_rgba = "rgba(225,29,72,0.10)" if latest_ret >= 0 else "rgba(22,163,74,0.10)"
-            svg_parts.append(f'<polygon points="{area_points}" fill="{fill_rgba}"/>')
+        if len(coords) >= 2:
+            poly_points = " ".join(f"{cx:.1f},{cy:.1f}" for cx, cy, _, _, _ in coords)
+            if single_series:
+                area_points = (
+                    f"{coords[0][0]:.1f},{y_base:.1f} {poly_points} {coords[-1][0]:.1f},{y_base:.1f}"
+                )
+                fill_rgba = "rgba(225,29,72,0.10)" if latest_ret >= 0 else "rgba(22,163,74,0.10)"
+                svg_parts.append(f'<polygon points="{area_points}" fill="{fill_rgba}"/>')
 
-        svg_parts.append(
-            f'<polyline fill="none" stroke="{_esc(stroke_color)}" stroke-width="2.4" '
-            f'stroke-linejoin="round" stroke-linecap="round" points="{poly_points}"/>'
-        )
-        for cx, cy, day, nav, ret in coords[1:]:
+            svg_parts.append(
+                f'<polyline fill="none" stroke="{_esc(stroke_color)}" stroke-width="2.4" '
+                f'stroke-linejoin="round" stroke-linecap="round" points="{poly_points}"/>'
+            )
+
+        dot_coords = coords[1:] if use_single_day_anchor else coords
+        dot_r = "4.2" if len(coords) == 1 else "3.4"
+        for cx, cy, day, nav, ret in dot_coords:
             tip = f"{s['label']} | {day} | 净值 {nav:.4f} ({ret:+.2f}%)"
             svg_parts.append(
-                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="3.4" fill="{_esc(stroke_color)}" stroke="#ffffff" stroke-width="1.2">'
+                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{dot_r}" fill="{_esc(stroke_color)}" stroke="#ffffff" stroke-width="1.2">'
                 f"<title>{_esc(tip)}</title></circle>"
             )
 

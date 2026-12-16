@@ -56,6 +56,7 @@ from entry.scheduler import (
     CLOUD_SYNC_TASK_VERSION,
     HISTORY_UPDATE_TASK_ID,
     HISTORY_UPDATE_TASK_VERSION,
+    earliest_datetime_for,
     is_retrospective_run,
     scheduled_datetime_for,
 )
@@ -1850,6 +1851,29 @@ def execute_confirm(
     reg = strategy_registry if strategy_registry is not None else discover_strategies(settings)
     spec = reg.require(strategy_id)
 
+    window = spec.confirm_window if spec.confirm_window != "none" else "pre_open_auction"
+    is_retro = (
+        retrospective
+        if retrospective is not None
+        else is_retrospective_run("confirm", window, as_of_iso, now=now_dt)
+    )
+
+    if scheduled and not is_retro and as_of_iso == now_dt.date().isoformat():
+        earliest_dt = earliest_datetime_for(as_of_iso, window)
+        if earliest_dt is not None and now_dt < earliest_dt:
+            return {
+                "strategy_id": spec.id,
+                "strategy_version": spec.version,
+                "stage": "confirm",
+                "as_of_date": as_of_iso,
+                "claimed": False,
+                "skipped": True,
+                "reason": (
+                    f"早于窗口最早执行时间 {earliest_dt.strftime('%H:%M')}（窗口 {window}，"
+                    f"当前 {now_dt.strftime('%H:%M:%S')}），跳过执行且不占用当日防重认领"
+                ),
+            }
+
     if draft_run_id is not None:
         draft_arch = load_run(settings, draft_run_id)
         if draft_arch.strategy_id != spec.id or draft_arch.stage != "draft":
@@ -1870,13 +1894,6 @@ def execute_confirm(
             reverse=True,
         )
         draft_arch = load_run(settings, str(candidates[0]["run_id"]))
-
-    window = spec.confirm_window if spec.confirm_window != "none" else "pre_open_auction"
-    is_retro = (
-        retrospective
-        if retrospective is not None
-        else is_retrospective_run("confirm", window, as_of_iso, now=now_dt)
-    )
 
     if scheduled:
         if check_calendar:

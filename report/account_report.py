@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import html
+import math
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
@@ -34,9 +35,15 @@ from ledger import (
 )
 from report.backtest_report import (
     find_latest_backtest_links_by_strategy,
+    get_benchmark_bars_provider,
     get_strategy_meta_from_provider,
 )
 from report.builder import ACCOUNT_DISCLAIMER, STAGE_LABELS
+from report.charts import (
+    CHART_INTERACTIVE_CSS,
+    CHART_SYNC_SCRIPT,
+    render_line_chart_svg,
+)
 from report.html_renderer import EVENT_TYPE_LABELS
 from report.sanitize import (
     ReportError,
@@ -46,14 +53,12 @@ from report.sanitize import (
     sanitize_text,
 )
 from report.site_export import (
-    _SERIES_COLORS,
     _SITE_CSS,
     STANDARD_OBSERVATION_HORIZONS,
     _aggregate_observations,
     _atomic_write_text,
     _render_bucket_bars,
     compute_max_drawdown_pct,
-    render_nav_svg,
 )
 from report.site_nav import (
     SITE_NAV_CSS,
@@ -67,6 +72,155 @@ PRIVATE_ACCOUNT_REPORT_DISCLAIMER = (
     "全部账本数据均为本地前向模拟扣费记录，非真实券商资金，系统永不自动实盘下单。"
 )
 _REPORT_REV_RE = re.compile(r"^(?P<run_id>.+?)(?:_r(?P<rev>\d+))?\.html$")
+
+# 模拟盘默认叠加宽基价格指数（与当日日线同步更新，不依赖常滞后 1 日的 .CSI 全收益指数）
+PAPER_BENCHMARK_SPECS: tuple[tuple[str, str, str, bool], ...] = (
+    # (board_code, short_name, color, default_visible_on_dashboard)
+    ("000852.SH", "中证1000", "#2563eb", True),
+    ("000300.SH", "沪深300", "#64748b", False),
+)
+
+
+def _opt_pos_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if (math.isfinite(fv) and fv > 0.0) else None
+
+
+def _resolve_paper_primary_benchmark_code(meta_map: Mapping[str, Any] | None) -> str:
+    if isinstance(meta_map, Mapping):
+        params = meta_map.get("params")
+        if isinstance(params, Mapping):
+            raw = str(params.get("benchmark_index") or "").strip().upper()
+            if raw.startswith(("000300", "H00300")):
+                return "000300.SH"
+    return "000852.SH"
+
+
+def align_paper_benchmark_curves(
+    settings: Settings,
+    target_days: Sequence[str],
+    *,
+    strategy_nav_by_day: Mapping[str, float] | None = None,
+    benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    primary_code: str = "000852.SH",
+    specs: Sequence[tuple[str, str, str, bool]] = PAPER_BENCHMARK_SPECS,
+) -> dict[str, Any]:
+    """按目标交易日序列对齐并归一化本地宽基基准收盘价（严格只读回调，缺数绝不填零）。
+
+    - 仅当 `target_days` 满 2 个交易日时尝试对齐基准；
+    - 优先使用调用方显式传入的 `benchmark_bars_by_code`，否则复用 `get_benchmark_bars_provider()`；
+    - 若本地缺失指数日线或有效对齐点数不足 2 日，优雅降级不画并在 `missing_benchmarks` 中显式登记。
+    """
+    ordered_days = sorted({str(d).strip() for d in target_days if str(d).strip()})
+    if len(ordered_days) < 2:
+        return {
+            "status": "insufficient_days",
+            "primary_code": primary_code,
+            "timeline_start": ordered_days[0] if ordered_days else None,
+            "timeline_end": ordered_days[-1] if ordered_days else None,
+            "curves": [],
+            "missing_benchmarks": [],
+        }
+
+    start_d = ordered_days[0]
+    end_d = ordered_days[-1]
+    raw_bars: Mapping[str, Sequence[Mapping[str, Any]]] | None = benchmark_bars_by_code
+    if raw_bars is None:
+        provider = get_benchmark_bars_provider()
+        if provider is not None:
+            codes = [code for code, _, _, _ in specs]
+            try:
+                raw_bars = provider(settings, codes, start_d, end_d)
+            except Exception:  # noqa: BLE001
+                raw_bars = None
+
+    bars_upper: dict[str, Sequence[Mapping[str, Any]]] = {}
+    if isinstance(raw_bars, Mapping):
+        for k, v in raw_bars.items():
+            key_u = str(k).strip().upper()
+            if key_u and isinstance(v, Sequence):
+                bars_upper[key_u] = v
+
+    ordered_specs = list(specs)
+    # 主基准排首位，便于摘要卡与 Tooltip 首行展示
+    ordered_specs.sort(key=lambda item: 0 if item[0].upper() == primary_code.upper() else 1)
+
+    curves: list[dict[str, Any]] = []
+    missing_benchmarks: list[dict[str, str]] = []
+    for code, short_name, color, default_vis_dash in ordered_specs:
+        rows = bars_upper.get(code.upper())
+        close_by_day: dict[str, float] = {}
+        if rows:
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                td = str(row.get("trade_date") or "").strip()
+                fv = _opt_pos_float(row.get("close"))
+                if td and fv is not None:
+                    close_by_day[td] = fv
+        aligned_days = [d for d in ordered_days if d in close_by_day]
+        if len(aligned_days) < 2:
+            missing_benchmarks.append({"board_code": code, "name": short_name})
+            continue
+        base_day = aligned_days[0]
+        last_day = aligned_days[-1]
+        base_close = close_by_day[base_day]
+        norm_pts = [(d, round(close_by_day[d] / base_close, 6)) for d in aligned_days]
+        bench_ret_pct = round((norm_pts[-1][1] - 1.0) * 100.0, 2)
+        is_start_aligned = base_day == start_d
+        is_end_aligned = last_day == end_d
+
+        strat_period_ret_pct: float | None = None
+        excess_ret_pct: float | None = None
+        if strategy_nav_by_day is not None:
+            strat_end = strategy_nav_by_day.get(last_day)
+            strat_start = strategy_nav_by_day.get(base_day)
+            if strat_end is not None:
+                if is_start_aligned:
+                    strat_period_ret_pct = round((strat_end - 1.0) * 100.0, 2)
+                    excess_ret_pct = round((strat_end - norm_pts[-1][1]) * 100.0, 2)
+                elif strat_start is not None and strat_start > 0.0:
+                    strat_period_ret_pct = round((strat_end / strat_start - 1.0) * 100.0, 2)
+                    excess_ret_pct = round(strat_period_ret_pct - bench_ret_pct, 2)
+
+        curves.append(
+            {
+                "board_code": code,
+                "name": short_name,
+                "color": color,
+                "is_primary": code.upper() == primary_code.upper(),
+                "default_visible_dashboard": default_vis_dash,
+                "start_day": base_day,
+                "end_day": last_day,
+                "is_start_aligned": is_start_aligned,
+                "is_end_aligned": is_end_aligned,
+                "bench_return_pct": bench_ret_pct,
+                "strat_period_return_pct": strat_period_ret_pct,
+                "excess_return_pct": excess_ret_pct,
+                "points": norm_pts,
+            }
+        )
+
+    if curves and not missing_benchmarks:
+        status = "ok"
+    elif curves and missing_benchmarks:
+        status = "partial"
+    else:
+        status = "missing"
+
+    return {
+        "status": status,
+        "primary_code": primary_code,
+        "timeline_start": start_d,
+        "timeline_end": end_d,
+        "curves": curves,
+        "missing_benchmarks": missing_benchmarks,
+    }
 
 
 def default_account_reports_dir(settings: Settings) -> Path:
@@ -187,6 +341,7 @@ def build_account_report_data(
     multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
     run_report_map: Mapping[str, str] | None = None,
     report_dir: Path | None = None,
+    benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """只读聚合单个策略版本自上线以来的完整前向模拟档案、持仓、成交、观察复盘与历史操作单。"""
     now_dt = _ensure_tz(now)
@@ -384,6 +539,20 @@ def build_account_report_data(
         total_runs_count=len(all_runs),
     )
 
+    nav_days = [p["trading_day"] for p in nav_points]
+    strat_nav_by_day = {
+        p["trading_day"]: round(1.0 + float(p["total_return_pct"]) / 100.0, 6)
+        for p in nav_points
+    }
+    primary_bench_code = _resolve_paper_primary_benchmark_code(meta_map)
+    benchmarks = align_paper_benchmark_curves(
+        settings,
+        nav_days,
+        strategy_nav_by_day=strat_nav_by_day,
+        benchmark_bars_by_code=benchmark_bars_by_code,
+        primary_code=primary_bench_code,
+    )
+
     return {
         "account_id": state.account_id,
         "strategy_id": state.strategy_id,
@@ -417,6 +586,7 @@ def build_account_report_data(
         "filled_sells": filled_sells,
         "rejected_count": rejected_count,
         "nav_history": nav_points,
+        "benchmarks": benchmarks,
         "positions": positions_rows,
         "trades": trade_rows,
         "observations": obs_summary,
@@ -427,6 +597,14 @@ def build_account_report_data(
 
 _ACCOUNT_EXTRA_CSS = f"""
 {SITE_NAV_CSS}
+.svg-box{{border:1px solid var(--line);border-radius:10px;background:#fff;padding:12px 14px;margin:14px 0}}
+.svg-head{{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}}
+.svg-title{{font-weight:700;font-size:13.5px;color:var(--ink)}}
+.svg-legend{{display:flex;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--ink2)}}
+.lg-item{{display:inline-flex;align-items:center;gap:5px}}
+.lg-swatch{{display:inline-block;width:14px;height:3px;border-radius:2px}}
+.chart-svg{{width:100%;height:auto;display:block}}
+{CHART_INTERACTIVE_CSS}
 .pill-local{{display:inline-block;background:rgba(251,191,36,.22);color:#fef3c7;border:1px solid rgba(251,191,36,.45);font-size:11.5px;font-weight:700;padding:2px 9px;border-radius:999px}}
 .b-cat{{background:#ede9fe;color:#5b21b6}}
 .b-lock{{background:#fef3c7;color:#92400e}}
@@ -435,6 +613,11 @@ _ACCOUNT_EXTRA_CSS = f"""
 .b-sell{{background:#dcfce7;color:#166534}}
 .b-rej{{background:#fee2e2;color:#991b1b}}
 .sub-line{{font-size:11.8px;color:var(--ink3);margin-top:2px}}
+.bench-strip{{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin:10px 0 12px}}
+.bench-card{{background:#f8fafc;border:1px solid var(--line);border-radius:9px;padding:10px 13px}}
+.bench-card .bv{{font-size:16px;font-weight:800;font-variant-numeric:tabular-nums}}
+.bench-card .bk{{font-size:12px;color:var(--ink3);margin-top:2px;line-height:1.45}}
+.notice-missing{{border:1px dashed #cbd5e1;background:#f8fafc;border-radius:8px;padding:9px 13px;font-size:12.5px;color:var(--ink2);margin:8px 0 12px}}
 .bt-compare-box{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:10px 0}}
 .bt-compare-card{{background:#f8fbff;border:1px solid #bfdbfe;border-radius:9px;padding:11px 13px}}
 .bt-compare-card .v{{font-size:18px;font-weight:800;color:var(--ink)}}
@@ -516,22 +699,138 @@ def render_account_report_html(
         else ""
     )
 
-    # 1. 独立归一化净值曲线
+    # 1. 独立归一化净值曲线（含宽基基准叠加与超额对比）
     nav_history = data.get("nav_history") or []
+    bench_info = data.get("benchmarks") if isinstance(data.get("benchmarks"), Mapping) else {}
+    bench_curves = list(bench_info.get("curves") or ())
+    missing_benches = list(bench_info.get("missing_benchmarks") or ())
+    has_unsettled = bool(data.get("has_unsettled_activity"))
+
     nav_parts: list[str] = [
         f'<p class="notice-bar"><strong>扣费模拟账本口径</strong>：{_esc(ACCOUNT_DISCLAIMER)}。'
-        + ("当前账户存在当日尚未日终盯市的新成交，收盘净值将在盘后盯市后更新。" if data.get("has_unsettled_activity") else "")
+        + (
+            " <strong>含今日新成交·待盘后盯市</strong>：当前账户存在当日尚未日终盯市的新成交，收盘净值将在盘后盯市后更新。"
+            if has_unsettled
+            else ""
+        )
         + "</p>"
     ]
     if nav_history:
-        series = [
+        latest_ret = float(nav_history[-1]["total_return_pct"])
+        latest_nav_idx = round(1.0 + latest_ret / 100.0, 4)
+        strat_pts = [
+            (str(p["trading_day"]), round(1.0 + float(p["total_return_pct"]) / 100.0, 6))
+            for p in nav_history
+        ]
+        strat_color = "#e11d48" if latest_ret >= 0 else "#16a34a"
+        strat_fill = "rgba(225,29,72,0.08)" if latest_ret >= 0 else "rgba(22,163,74,0.08)"
+        legend_badge = (
+            "含今日新成交·待盘后盯市"
+            if has_unsettled
+            else ("仅 1 日快照" if len(nav_history) == 1 else None)
+        )
+        legend_badge_cls = "lg-badge-warn" if has_unsettled else "lg-badge-muted"
+        chart_series: list[dict[str, Any]] = [
             {
                 "label": f"{sname} v{sver}",
-                "color": _SERIES_COLORS[0],
-                "nav_history": nav_history,
+                "points": strat_pts,
+                "color": strat_color,
+                "fill_rgba": strat_fill if len(strat_pts) >= 2 else None,
+                "stroke_width": 2.3,
+                "role": "strategy",
+                "show_cum_return": True,
+                "visible": True,
+                "legend_value": f"{latest_nav_idx:.4f} ({latest_ret:+.2f}%)",
+                "legend_badge": legend_badge,
+                "legend_badge_class": legend_badge_cls,
+                "tooltip_note": "含今日新成交·待盘后盯市" if has_unsettled else None,
+                "series_key": f"account:{data.get('account_id') or sid}",
+                "group": "strategy",
             }
         ]
-        nav_parts.append(render_nav_svg(series, width=1040, height=260, title=f"{sname} v{sver} 前向模拟归一化净值曲线（基准 1.0000）"))
+        for bc in bench_curves:
+            bc_pts = list(bc.get("points") or ())
+            if len(bc_pts) < 2:
+                continue
+            bc_code = str(bc["board_code"])
+            bc_name = str(bc["name"])
+            bc_start = str(bc["start_day"])
+            bc_ret = float(bc["bench_return_pct"])
+            chart_series.append(
+                {
+                    "label": f"{bc_name} {bc_code}",
+                    "short_label": bc_name,
+                    "points": bc_pts,
+                    "color": str(bc.get("color") or "#2563eb"),
+                    "dashed": True,
+                    "stroke_width": 1.8 if bc.get("is_primary") else 1.5,
+                    "role": "benchmark",
+                    "is_primary_benchmark": bool(bc.get("is_primary")),
+                    "show_cum_return": True,
+                    "visible": True,
+                    "legend_value": f"(自 {bc_start} 起 {bc_ret:+.2f}%)",
+                    "series_key": f"bench:{bc_code}",
+                    "group": "benchmark",
+                }
+            )
+
+        first_day = str(nav_history[0]["trading_day"])
+        last_day = str(nav_history[-1]["trading_day"])
+        if bench_curves:
+            chart_title = f"{sname} v{sver} 归一化净值与宽基基准对比（{first_day} 至 {last_day}，起点 1.0000）"
+            chart_caption = (
+                f"各宽基指数按本策略首条有效净值日（{first_day}）收盘价归一化为 1.0000；"
+                "鼠标悬停查看逐日净值与相对可见基准超额，点击上方图例可独立显隐任意曲线。"
+            )
+        elif len(nav_history) == 1:
+            chart_title = f"{sname} v{sver} 归一化净值首日快照（{first_day}）"
+            chart_caption = "当前仅 1 个日终盯市交易日，满 2 个交易日后自动绘制折线并叠加中证1000 / 沪深300 宽基基准。"
+        else:
+            chart_title = f"{sname} v{sver} 归一化净值曲线（{first_day} 至 {last_day}，参考线 1.0000）"
+            chart_caption = "鼠标悬停查看逐日净值，点击图例可切换曲线显隐。"
+
+        nav_parts.append(
+            render_line_chart_svg(
+                chart_series,
+                width=1040,
+                height=280,
+                title=chart_title,
+                y_format="{:.4f}",
+                ref_line=1.0,
+                ref_label="1.0000 参考线",
+                interactive=True,
+                allow_single_point=True,
+                toggleable_legend=True,
+                caption=chart_caption,
+            )
+        )
+
+        # 同期宽基基准累计超额条 / 缺失显式提示（严禁静默填零）
+        if bench_curves:
+            b_cards: list[str] = []
+            for bc in bench_curves:
+                bc_name = str(bc["name"])
+                bc_code = str(bc["board_code"])
+                ex_pct = bc.get("excess_return_pct")
+                b_ret = float(bc["bench_return_pct"])
+                range_note = f"{bc['start_day']} ~ {bc['end_day']}"
+                if not bc.get("is_end_aligned", True):
+                    range_note += f"（基准尾部暂止于 {bc['end_day']}）"
+                b_cards.append(
+                    '<div class="bench-card">'
+                    f'<div class="bv">{_fmt_pct_span(ex_pct)}</div>'
+                    f'<div class="bk">相对 <b>{_esc(bc_name)}</b>（<code>{_esc(bc_code)}</code>）累计超额 · '
+                    f'同期基准 {_fmt_pct_span(b_ret)} · 对齐区间 {_esc(range_note)}</div>'
+                    '</div>'
+                )
+            nav_parts.append(f'<div class="bench-strip">{"".join(b_cards)}</div>')
+        if len(nav_history) >= 2 and missing_benches:
+            miss_txt = "、".join(f"{m['name']}（{m['board_code']}）" for m in missing_benches)
+            nav_parts.append(
+                f'<p class="notice-missing"><strong>宽基基准缺数提示</strong>：本地 <code>board_index_bars</code> 缺少 '
+                f'{_esc(miss_txt)} 覆盖当前区间的有效日线，已优雅降级不绘制对应基准曲线与超额，绝不静默填零。</p>'
+            )
+
         nav_rows = "".join(
             f'<tr><td>{_esc(p["trading_day"])}</td>'
             f'<td class="num">{_esc(_fmt_yuan(p["equity_cents"]))}</td>'
@@ -742,6 +1041,34 @@ def render_account_report_html(
         )
 
     dd_txt = f"-{data['max_drawdown_pct']:.2f}%" if data.get("max_drawdown_pct") is not None else "—"
+    if bench_curves:
+        primary_bc = bench_curves[0]
+        ex_val_html = _fmt_pct_span(primary_bc.get("excess_return_pct"))
+        sub_bits = [f"同期基准 {float(primary_bc['bench_return_pct']):+.2f}%"]
+        for sec_bc in bench_curves[1:]:
+            sec_ex = sec_bc.get("excess_return_pct")
+            if sec_ex is not None:
+                sub_bits.append(f"相对{sec_bc['name']} {float(sec_ex):+.2f}%")
+        bench_env_card = (
+            f'<div class="env"><div class="v">{ex_val_html}</div>'
+            f'<div class="k">相对 {_esc(primary_bc["name"])} 累计超额（{_esc(" · ".join(sub_bits))}）</div></div>'
+        )
+    elif len(nav_history) == 1:
+        bench_env_card = (
+            '<div class="env"><div class="v"><span class="muted">待满 2 日</span></div>'
+            '<div class="k">相对中证1000 / 沪深300 累计超额（满 2 个盯市日自动核算）</div></div>'
+        )
+    elif len(nav_history) >= 2:
+        bench_env_card = (
+            '<div class="env"><div class="v"><span class="muted">缺基准数据</span></div>'
+            '<div class="k">本地缺少 000852.SH / 000300.SH 日线（board_index_bars），未填零</div></div>'
+        )
+    else:
+        bench_env_card = (
+            '<div class="env"><div class="v"><span class="muted">—</span></div>'
+            '<div class="k">相对中证1000 / 沪深300 累计超额（尚无日终盯市快照）</div></div>'
+        )
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -782,6 +1109,7 @@ def render_account_report_html(
 
   <div class="env-grid">
     <div class="env gold"><div class="v">{_fmt_pct_span(data.get('total_return_pct'))}</div><div class="k">累计收盘收益率（最新总资产 {_esc(_fmt_yuan(data.get('latest_equity_cents')))} / 初始 {_esc(_fmt_yuan(data['initial_cash_cents']))}）</div></div>
+    {bench_env_card}
     <div class="env"><div class="v">{_esc(dd_txt)}</div><div class="k">前向最大回撤（已实现 {_esc(_fmt_yuan(data['realized_pnl_cents'], signed=True))} / 浮盈亏 {_esc(_fmt_yuan(data.get('latest_unrealized_pnl_cents'), signed=True))}）</div></div>
     <div class="env"><div class="v">{data['positions_count']} 只</div><div class="k">当前持仓（T+1 锁 {data['locked_positions_count']} 只 · 成本 {_esc(_fmt_yuan(data['cost_basis_total_cents']))} · 现金 {_esc(_fmt_yuan(data['cash_cents']))}）</div></div>
     <div class="env"><div class="v">{data['filled_buys']}买 / {data['filled_sells']}卖</div><div class="k">累计成交与拒单 {data['rejected_count']} 笔（累计费用 {_esc(_fmt_yuan(data['total_fees_cents']))}：佣 {_esc(_fmt_yuan(data['total_commission_cents']))} / 税 {_esc(_fmt_yuan(data['total_stamp_tax_cents']))} / 滑 {_esc(_fmt_yuan(data['total_slippage_cents']))}）</div></div>
@@ -824,6 +1152,7 @@ def render_account_report_html(
   </footer>
 </div>
 <script>
+{CHART_SYNC_SCRIPT}
 {_ACCOUNT_SCRIPT}
 </script>
 </body>
@@ -844,6 +1173,7 @@ def export_account_report(
     backtests: Sequence[Mapping[str, Any]] | None = None,
     multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
     run_report_map: Mapping[str, str] | None = None,
+    benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> ExportedAccountReport:
     """生成并原子落盘单策略累计模拟盘离线 HTML 报告（`<private>/reports/accounts/<account_id>.html`）。"""
     now_dt = _ensure_tz(now)
@@ -869,6 +1199,7 @@ def export_account_report(
         multifactor_studies=multifactor_studies,
         run_report_map=run_report_map,
         report_dir=dest.parent,
+        benchmark_bars_by_code=benchmark_bars_by_code,
     )
     html_text = render_account_report_html(data, include_site_nav=is_default_dir)
 
@@ -899,6 +1230,7 @@ def export_all_account_reports(
     backtests: Sequence[Mapping[str, Any]] | None = None,
     multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
     account_keys: Sequence[tuple[str, str]] | None = None,
+    benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> list[ExportedAccountReport]:
     """批量或增量只读刷新前向模拟账户的单策略累计模拟盘报告（account_keys 非空时仅重绘命中账户及缺失 HTML）。"""
     now_dt = _ensure_tz(now)
@@ -945,6 +1277,7 @@ def export_all_account_reports(
                 latest_backtest=bt_links.get(sid),
                 latest_backtest_resolved=True,
                 run_report_map=run_report_map,
+                benchmark_bars_by_code=benchmark_bars_by_code,
             )
         )
     return exported

@@ -28,6 +28,7 @@ from ledger import (
     load_run,
 )
 from report.account_report import (
+    align_paper_benchmark_curves,
     default_account_reports_dir,
     export_all_account_reports,
     scan_account_report_files,
@@ -38,6 +39,11 @@ from report.backtest_report import (
     get_strategy_meta_from_provider,
 )
 from report.builder import ACCOUNT_DISCLAIMER, STAGE_LABELS
+from report.charts import (
+    CHART_INTERACTIVE_CSS,
+    CHART_SYNC_SCRIPT,
+    render_line_chart_svg,
+)
 from report.html_renderer import EVENT_TYPE_LABELS
 from report.sanitize import (
     ReportError,
@@ -55,7 +61,6 @@ from report.site_export import (
     _atomic_write_text,
     _render_bucket_bars,
     compute_max_drawdown_pct,
-    render_nav_svg,
 )
 from report.site_nav import (
     SITE_NAV_CSS,
@@ -265,6 +270,7 @@ def build_dashboard_data(
     strategy_meta: Mapping[str, Mapping[str, Any]] | None = None,
     backtests: Sequence[Mapping[str, Any]] | None = None,
     multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
+    benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """仅从 ledger 公开只读接口与 reports/ 目录聚合本机私人多策略看板数据。"""
     now_dt = _ensure_tz(now)
@@ -530,6 +536,22 @@ def build_dashboard_data(
     for r in run_cards:
         strategy_catalog.setdefault(r["strategy_id"], r["strategy_name"])
 
+    all_nav_days = sorted(
+        {
+            str(p["trading_day"])
+            for a in accounts
+            for p in (a.get("nav_history") or ())
+            if p.get("trading_day")
+        }
+    )
+    benchmarks = align_paper_benchmark_curves(
+        settings,
+        all_nav_days,
+        strategy_nav_by_day=None,
+        benchmark_bars_by_code=benchmark_bars_by_code,
+        primary_code="000852.SH",
+    )
+
     return {
         "title": sanitize_text(title or DEFAULT_DASHBOARD_TITLE, ctx),
         "generated_at": now_dt.isoformat(),
@@ -556,6 +578,7 @@ def build_dashboard_data(
                 key=lambda kv: (0 if (featured_sid and kv[0] == featured_sid) else 1, kv[0]),
             )
         ],
+        "benchmarks": benchmarks,
         "accounts": accounts,
         "positions": positions_rows,
         "recent_trades": recent_trades,
@@ -569,6 +592,16 @@ def build_dashboard_data(
 
 _DASHBOARD_EXTRA_CSS = f"""
 {SITE_NAV_CSS}
+.svg-box{{border:1px solid var(--line);border-radius:10px;background:#fff;padding:12px 14px;margin:14px 0}}
+.svg-head{{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}}
+.svg-title{{font-weight:700;font-size:13.5px;color:var(--ink)}}
+.svg-legend{{display:flex;gap:7px;flex-wrap:wrap;font-size:12px;color:var(--ink2)}}
+.lg-item{{display:inline-flex;align-items:center;gap:5px}}
+.lg-swatch{{display:inline-block;width:14px;height:3px;border-radius:2px}}
+.chart-svg{{width:100%;height:auto;display:block}}
+{CHART_INTERACTIVE_CSS}
+.notice-unsettled{{border:1px solid #f59e0b;background:#fffbeb;border-radius:8px;padding:9px 13px;font-size:12.8px;color:#92400e;margin:8px 0 12px}}
+.notice-missing{{border:1px dashed #cbd5e1;background:#f8fafc;border-radius:8px;padding:9px 13px;font-size:12.5px;color:var(--ink2);margin:8px 0 12px}}
 .pill-local{{display:inline-block;background:rgba(251,191,36,.22);color:#fef3c7;border:1px solid rgba(251,191,36,.45);font-size:11.5px;font-weight:700;padding:2px 9px;border-radius:999px}}
 .b-leader{{background:#fef3c7;color:#92400e;border:1px solid #f59e0b}}
 .b-cat{{background:#ede9fe;color:#5b21b6}}
@@ -596,6 +629,37 @@ tr.leader-row:hover{{background:#fef9e7}}
 _DASHBOARD_SCRIPT = """
 (() => {
   document.documentElement.classList.add('js');
+
+  const navBox = document.getElementById('paper-nav-chart');
+  const chartViewBtns = Array.from(document.querySelectorAll('[data-chart-view]'));
+  const applyChartPreset = (mode) => {
+    if (!navBox || typeof navBox.__setChartVisibility !== 'function') return;
+    const ctrl = navBox.querySelector('.chart-controls');
+    const hasMultiActive = Boolean(ctrl && ctrl.dataset.hasMultiActive === '1');
+    const hasAnyActive = Boolean(ctrl && ctrl.dataset.hasAnyActive === '1');
+    const hasAnyMulti = Boolean(ctrl && ctrl.dataset.hasAnyMulti === '1');
+    navBox.__setChartVisibility((s) => {
+      const grp = (s && s.group) || '';
+      if (grp === 'benchmark') return undefined;
+      if (mode === 'all') return true;
+      if (mode === 'idle') return grp === 'idle';
+      if (hasMultiActive) return grp === 'active_multi';
+      if (hasAnyActive) return grp === 'active_multi' || grp === 'active_single';
+      if (hasAnyMulti) return grp !== 'active_single';
+      return true;
+    });
+    for (const cb of chartViewBtns) {
+      const isAct = (cb.dataset.chartView || '') === mode;
+      cb.classList.toggle('active', isAct);
+      cb.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+    }
+  };
+  for (const cb of chartViewBtns) {
+    cb.addEventListener('click', () => {
+      applyChartPreset(cb.dataset.chartView || 'focus');
+    });
+  }
+
   const accRoot = document.getElementById('accounts-table');
   if (accRoot) {
     const viewBtns = Array.from(document.querySelectorAll('[data-acc-view]'));
@@ -640,6 +704,7 @@ _DASHBOARD_SCRIPT = """
       b.addEventListener('click', () => {
         curView = b.dataset.accView || 'all';
         applyAcc();
+        applyChartPreset(curView === 'active' ? 'focus' : curView);
       });
     }
     if (accSearch) accSearch.addEventListener('input', applyAcc);
@@ -650,6 +715,7 @@ _DASHBOARD_SCRIPT = """
         if (accSearch) accSearch.value = '';
         if (accCatSel) accCatSel.value = '';
         applyAcc();
+        applyChartPreset('all');
       });
     }
     applyAcc();
@@ -740,30 +806,193 @@ def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = Tr
         for c in catalog
     )
 
-    # 1. 多策略归一化净值对比曲线
+    # 1. 多策略归一化净值对比曲线（可交互 SVG + 宽基基准叠加 + 默认聚焦活跃≥2日策略）
     nav_accounts = [a for a in accounts if a.get("nav_history")]
+    unsettled_accounts = [a for a in accounts if a.get("has_unsettled_activity")]
+    bench_info = data.get("benchmarks") if isinstance(data.get("benchmarks"), Mapping) else {}
+    bench_curves = list(bench_info.get("curves") or ())
+    missing_benches = list(bench_info.get("missing_benchmarks") or ())
+
     nav_parts: list[str] = [
         f'<p class="notice-bar"><strong>扣费模拟账本口径</strong>：{_esc(ACCOUNT_DISCLAIMER)}。'
-        '各策略资金完全独立核算，不跨策略合并虚构总资金；若账户标注“含未结算新成交”，表示盘中刚完成新买入/卖出，收盘净值将在盘后盯市时更新。</p>'
+        '各策略资金完全独立核算，不跨策略合并虚构总资金；每条策略严格从自身首条有效净值日开始绘制，建账前留空不拉线。</p>'
     ]
+    if unsettled_accounts:
+        unsettled_labels = "、".join(
+            f"{a['strategy_name']} v{a['strategy_version']}" for a in unsettled_accounts
+        )
+        nav_parts.append(
+            f'<p class="notice-unsettled"><strong>盘中未结算提醒（含今日新成交·待盘后盯市）</strong>：'
+            f'{_esc(unsettled_labels)} 今日盘中已有新成交；下方净值曲线仅反映截至最近盯市日的收盘净值，待今日盘后盯市后更新最新净值。</p>'
+        )
+
     if nav_accounts:
-        series = [
-            {
-                "label": f"{a['strategy_name']} v{a['strategy_version']}",
-                "color": _SERIES_COLORS[idx % len(_SERIES_COLORS)],
-                "nav_history": a["nav_history"],
-            }
-            for idx, a in enumerate(nav_accounts)
-        ]
-        legend_items = []
-        for s, a in zip(series, nav_accounts):
-            ret_str = f"{a['total_return_pct']:+.2f}%" if a["total_return_pct"] is not None else "—"
-            legend_items.append(
-                f'<span class="legend-item"><i class="legend-dot" style="background:{_esc(s["color"])}"></i>'
-                f'{_esc(s["label"])} ({_esc(ret_str)})</span>'
+        has_multi_active = any(
+            bool(a.get("is_active")) and len(a.get("nav_history") or ()) >= 2 for a in nav_accounts
+        )
+        has_any_active = any(bool(a.get("is_active")) for a in nav_accounts)
+        has_any_multi = any(len(a.get("nav_history") or ()) >= 2 for a in nav_accounts)
+        idle_nav_cnt = sum(1 for a in nav_accounts if not a.get("is_active"))
+        focus_cnt = sum(
+            1
+            for a in nav_accounts
+            if (
+                (bool(a.get("is_active")) and len(a.get("nav_history") or ()) >= 2)
+                if has_multi_active
+                else (
+                    bool(a.get("is_active"))
+                    if has_any_active
+                    else (len(a.get("nav_history") or ()) >= 2 if has_any_multi else True)
+                )
             )
-        nav_parts.append(f'<div class="legend">{"".join(legend_items)}</div>')
-        nav_parts.append(render_nav_svg(series, width=1040, height=270, title="多策略前向模拟归一化净值曲线（基准 1.0000）"))
+        )
+
+        chart_series: list[dict[str, Any]] = []
+        for idx, a in enumerate(nav_accounts):
+            hist = a["nav_history"]
+            pts = [
+                (str(p["trading_day"]), round(1.0 + float(p["total_return_pct"]) / 100.0, 6))
+                for p in hist
+            ]
+            n_days = len(pts)
+            is_active = bool(a.get("is_active"))
+            is_unsettled = bool(a.get("has_unsettled_activity"))
+            if is_active and n_days >= 2:
+                grp = "active_multi"
+            elif is_active:
+                grp = "active_single"
+            else:
+                grp = "idle"
+
+            if has_multi_active:
+                default_vis = is_active and n_days >= 2
+            elif has_any_active:
+                default_vis = is_active
+            elif has_any_multi:
+                default_vis = n_days >= 2
+            else:
+                default_vis = True
+
+            if is_unsettled:
+                lg_badge = "含今日新成交·待盘后盯市"
+                lg_badge_cls = "lg-badge-warn"
+            elif not is_active:
+                lg_badge = "空仓归档"
+                lg_badge_cls = "lg-badge-muted"
+            elif n_days < 2:
+                lg_badge = "仅1日快照"
+                lg_badge_cls = "lg-badge-muted"
+            else:
+                lg_badge = None
+                lg_badge_cls = ""
+
+            ret_str = f"{a['total_return_pct']:+.2f}%" if a["total_return_pct"] is not None else "—"
+            chart_series.append(
+                {
+                    "label": f"{a['strategy_name']} v{a['strategy_version']}",
+                    "points": pts,
+                    "color": _SERIES_COLORS[idx % len(_SERIES_COLORS)],
+                    "stroke_width": 2.2 if is_active else 1.6,
+                    "show_cum_return": True,
+                    "visible": default_vis,
+                    "legend_value": f"({ret_str})",
+                    "legend_badge": lg_badge,
+                    "legend_badge_class": lg_badge_cls,
+                    "tooltip_note": "含今日新成交·待盘后盯市" if is_unsettled else None,
+                    "series_key": f"account:{a['account_id']}",
+                    "group": grp,
+                }
+            )
+
+        for bc in bench_curves:
+            bc_pts = list(bc.get("points") or ())
+            if len(bc_pts) < 2:
+                continue
+            bc_code = str(bc["board_code"])
+            bc_name = str(bc["name"])
+            bc_start = str(bc["start_day"])
+            bc_ret = float(bc["bench_return_pct"])
+            chart_series.append(
+                {
+                    "label": f"{bc_name} {bc_code}",
+                    "short_label": bc_name,
+                    "points": bc_pts,
+                    "color": str(bc.get("color") or "#2563eb"),
+                    "dashed": True,
+                    "stroke_width": 1.8 if bc.get("default_visible_dashboard", True) else 1.5,
+                    "show_cum_return": True,
+                    "visible": bool(bc.get("default_visible_dashboard", True)),
+                    "legend_value": f"(自 {bc_start} 起 {bc_ret:+.2f}%)",
+                    "legend_badge": "宽基基准",
+                    "legend_badge_class": "lg-badge-bench",
+                    "series_key": f"bench:{bc_code}",
+                    "group": "benchmark",
+                }
+            )
+
+        idle_chart_btn = (
+            f'<button type="button" class="view-btn" data-chart-view="idle" aria-pressed="false">仅看空仓归档 ({idle_nav_cnt})</button>'
+            if idle_nav_cnt > 0
+            else ""
+        )
+        focus_label = (
+            f"活跃≥2日 ({focus_cnt})"
+            if has_multi_active
+            else (f"活跃账户 ({focus_cnt})" if has_any_active else f"默认聚焦 ({focus_cnt})")
+        )
+        controls_html = (
+            f'<div class="chart-controls" data-has-multi-active="{1 if has_multi_active else 0}" '
+            f'data-has-any-active="{1 if has_any_active else 0}" '
+            f'data-has-any-multi="{1 if has_any_multi else 0}">'
+            '<div class="view-switch" role="group" aria-label="净值曲线快速聚焦">'
+            f'<button type="button" class="view-btn active" data-chart-view="focus" aria-pressed="true">{_esc(focus_label)}</button>'
+            f'<button type="button" class="view-btn" data-chart-view="all" aria-pressed="false">全部账户 ({len(nav_accounts)})</button>'
+            f'{idle_chart_btn}'
+            '</div>'
+            '<span class="small muted">点击图例胶囊可单独显隐任意策略或宽基基准曲线，悬停查看逐日详情（建账前自动跳过）。</span>'
+            '</div>'
+        )
+
+        timeline_start = bench_info.get("timeline_start")
+        timeline_end = bench_info.get("timeline_end")
+        if bench_curves and timeline_start and timeline_end:
+            chart_title = f"多策略前向模拟归一化净值与宽基基准对比（{timeline_start} 至 {timeline_end}）"
+            chart_caption = (
+                f"宽基基准按主时间轴起始交易日（{timeline_start}）收盘价归一化为 1.0000；"
+                "各策略曲线严格从自身首条有效净值日开始绘制，建账前不拉线；"
+                "跨策略因上线日期不同，精确超额以各单策略累计报告为准。"
+            )
+        else:
+            chart_title = "多策略前向模拟归一化净值对比（参考线 1.0000）"
+            chart_caption = (
+                "各策略曲线严格从自身首条有效净值日开始绘制，建账前不拉线；"
+                "跨策略因上线日期不同，精确超额以各单策略累计报告为准。"
+            )
+
+        nav_parts.append(
+            render_line_chart_svg(
+                chart_series,
+                width=1040,
+                height=295,
+                title=chart_title,
+                y_format="{:.4f}",
+                ref_line=1.0,
+                ref_label="1.0000 参考线",
+                interactive=True,
+                allow_single_point=True,
+                toggleable_legend=True,
+                box_id="paper-nav-chart",
+                controls_html=controls_html,
+                caption=chart_caption,
+            )
+        )
+        all_nav_days_count = len({str(p["trading_day"]) for a in nav_accounts for p in a["nav_history"]})
+        if all_nav_days_count >= 2 and missing_benches:
+            miss_txt = "、".join(f"{m['name']}（{m['board_code']}）" for m in missing_benches)
+            nav_parts.append(
+                f'<p class="notice-missing"><strong>宽基基准缺数提示</strong>：本地 <code>board_index_bars</code> 缺少 '
+                f'{_esc(miss_txt)} 覆盖当前区间的有效日线，已优雅降级不绘制对应基准曲线，绝不静默填零。</p>'
+            )
     else:
         nav_parts.append('<div class="empty">尚无日终盯市净值快照，待首个交易日盘后盯市后自动绘制归一化净值对比曲线。</div>')
 
@@ -1136,6 +1365,7 @@ def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = Tr
   </footer>
 </div>
 <script>
+{CHART_SYNC_SCRIPT}
 {_DASHBOARD_SCRIPT}
 </script>
 </body>
@@ -1158,6 +1388,7 @@ def export_dashboard(
     backtests: Sequence[Mapping[str, Any]] | None = None,
     multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
     dashboard_data: Mapping[str, Any] | None = None,
+    benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> ExportedDashboard:
     """聚合全部前向模拟账户、持仓、成交、观察复盘与研报索引，原子导出单文件离线看板 HTML。"""
     now_dt = _ensure_tz(now)
@@ -1194,6 +1425,7 @@ def export_dashboard(
             backtests=eff_bt,
             multifactor_studies=eff_mf,
             account_keys=account_keys,
+            benchmark_bars_by_code=benchmark_bars_by_code,
         )
 
     data = (
@@ -1209,6 +1441,7 @@ def export_dashboard(
             strategy_meta=eff_meta,
             backtests=eff_bt,
             multifactor_studies=eff_mf,
+            benchmark_bars_by_code=benchmark_bars_by_code,
         )
     )
     html_text = render_dashboard_html(data, allow_report_links=allow_links)

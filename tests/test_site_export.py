@@ -7,6 +7,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -524,6 +525,61 @@ class PublicSiteExportAndSeparationTests(unittest.TestCase):
         )
         self.assertEqual(dd, 10.0)
         self.assertIsNone(compute_max_drawdown_pct([]))
+
+    def test_render_nav_svg_respects_different_launch_dates_and_single_day_accounts(self) -> None:
+        svg_multi = render_nav_svg(
+            [
+                {
+                    "label": "早期策略",
+                    "color": "#b91c1c",
+                    "nav_history": [
+                        {"trading_day": "2026-11-20", "total_return_pct": 0.0},
+                        {"trading_day": "2026-11-23", "total_return_pct": 1.5},
+                        {"trading_day": "2026-11-24", "total_return_pct": 2.0},
+                        {"trading_day": "2026-11-25", "total_return_pct": 3.0},
+                        {"trading_day": "2026-11-26", "total_return_pct": 4.0},
+                    ],
+                },
+                {
+                    "label": "晚建账策略",
+                    "color": "#1d4ed8",
+                    "nav_history": [
+                        {"trading_day": "2026-11-24", "total_return_pct": 0.0},
+                        {"trading_day": "2026-11-25", "total_return_pct": 1.0},
+                        {"trading_day": "2026-11-26", "total_return_pct": 2.2},
+                    ],
+                },
+                {
+                    "label": "首日新开户",
+                    "color": "#047857",
+                    "nav_history": [
+                        {"trading_day": "2026-11-26", "total_return_pct": 0.0},
+                    ],
+                },
+            ],
+            width=960,
+            height=260,
+        )
+        # 横轴直接使用真实日期，不插入全局“基准”占位列
+        self.assertNotIn(">基准<", svg_multi)
+        self.assertIn(">2026-11-20<", svg_multi)
+        self.assertIn(">2026-11-26<", svg_multi)
+
+        # 仅 2 条策略有 >=2 日快照应绘制 polyline，首日新开户绝不拉出假横线
+        polylines = re.findall(r'<polyline[^>]*stroke="([^"]+)"[^>]*points="([^"]+)"', svg_multi)
+        self.assertEqual(len(polylines), 2)
+        poly_by_color = {color: pts for color, pts in polylines}
+        self.assertIn("#b91c1c", poly_by_color)
+        self.assertIn("#1d4ed8", poly_by_color)
+        self.assertNotIn("#047857", poly_by_color)
+
+        # 早期策略从左边界 x=60.0 起绘，晚建账策略从 2026-11-24 位置起绘（严格 > 60.0）
+        early_first_x = float(poly_by_color["#b91c1c"].split()[0].split(",")[0])
+        late_first_x = float(poly_by_color["#1d4ed8"].split()[0].split(",")[0])
+        self.assertAlmostEqual(early_first_x, 60.0, places=1)
+        self.assertGreater(late_first_x, 400.0)
+        # 首日新开户以单点标记保留在末尾真实日期
+        self.assertIn("首日新开户 | 2026-11-26 | 净值 1.0000 (+0.00%)", svg_multi)
 
 
 class VisibilityAndPrivacyIsolationTests(unittest.TestCase):

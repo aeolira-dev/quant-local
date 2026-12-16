@@ -54,18 +54,21 @@ WINDOW_SPECS: dict[str, dict[str, Any]] = {
     "pre_open_auction": {
         "stage": "confirm",
         "trigger_time": "09:16",
+        "earliest_time": (9, 15),
         "cutoff_time": (9, 30),
         "description": "早盘集合竞价窗口前实时复核",
     },
     "post_auction_0926": {
         "stage": "confirm",
         "trigger_time": "09:26",
+        "earliest_time": (9, 25),
         "cutoff_time": (9, 30),
         "description": "集合竞价出价后、开盘前复核与模拟买入",
     },
     "pre_close_1450": {
         "stage": "confirm",
         "trigger_time": "14:48",
+        "earliest_time": (14, 40),
         "cutoff_time": (15, 0),
         "description": "尾盘交易窗口前实时复核",
     },
@@ -110,6 +113,18 @@ def scheduled_datetime_for(trading_day: str | date, window: str) -> datetime:
     day_d = parse_iso_date(trading_day, "trading_day")
     hh_str, mm_str = str(WINDOW_SPECS[window]["trigger_time"]).split(":", 1)
     return datetime.combine(day_d, time(int(hh_str), int(mm_str)), tzinfo=SHANGHAI)
+
+
+def earliest_datetime_for(trading_day: str | date, window: str) -> datetime | None:
+    """计算指定交易日与策略窗口对应的最早允许执行上海时间（未配置 earliest_time 返回 None）。"""
+    spec = WINDOW_SPECS.get(window)
+    if spec is None:
+        return None
+    earliest = spec.get("earliest_time")
+    if not isinstance(earliest, (tuple, list)) or len(earliest) != 2:
+        return None
+    day_d = parse_iso_date(trading_day, "trading_day")
+    return datetime.combine(day_d, time(int(earliest[0]), int(earliest[1])), tzinfo=SHANGHAI)
 
 
 def is_retrospective_run(

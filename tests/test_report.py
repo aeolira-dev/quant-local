@@ -856,9 +856,12 @@ class PrivateDashboardTests(unittest.TestCase):
             self.assertIn("对外精选", html_text)
             self.assertIn("共振 ×2", html_text)
             self.assertIn("含当日未结算新成交", html_text)
+            self.assertIn("含今日新成交·待盘后盯市", html_text)
             self.assertIn("T+1 锁定", html_text)
             self.assertIn("风控拒单", html_text)
-            self.assertIn('<svg class="nav-svg"', html_text)
+            self.assertIn('<svg class="chart-svg"', html_text)
+            self.assertIn('class="svg-box chart-interactive"', html_text)
+            self.assertIn('class="chart-crosshair"', html_text)
             self.assertIn('href="20261130_leader_confirm_01.html"', html_text)
             self.assertIn("科达制造", html_text)
 
@@ -2442,6 +2445,242 @@ class UnifiedSpecCardAndHierarchyReportTests(unittest.TestCase):
             parser_cat = _SectionAndAssetParser()
             parser_cat.feed(cat_html)
             self.assertEqual(parser_cat.external_urls, [])
+
+
+class PaperNavBenchmarkAndInteractiveChartTests(unittest.TestCase):
+    """验证模拟盘总览与单策略报告的跨建账日对齐、宽基基准叠加归一化、缺数降级、图例切换与未结算提示。"""
+
+    def test_dashboard_and_account_report_benchmarks_launch_alignment_focus_and_degradation(self) -> None:
+        from report.account_report import export_account_report
+        import report.backtest_report as bt_rep_mod
+        from report.backtest_report import (
+            get_benchmark_bars_provider,
+            register_benchmark_bars_provider,
+        )
+
+        orig_provider = get_benchmark_bars_provider()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "priv_paper_nav"
+                settings = _make_settings(root)
+
+                # 1) 早期活跃策略 A：5 个交易日（2026-11-20 .. 2026-11-26）
+                init_account(settings, "strat_early", "1.0.0", initial_cash_cents=100_000_000, trading_day="2026-11-20")
+                submit_order(
+                    settings,
+                    "strat_early",
+                    "1.0.0",
+                    OrderRequest("600000.SH", "buy", 50_000, "2026-11-20", reason="首日建仓"),
+                    MarketQuote(price=10.0),
+                )
+                for day, px in (
+                    ("2026-11-20", 10.0),
+                    ("2026-11-23", 10.2),
+                    ("2026-11-24", 10.5),
+                    ("2026-11-25", 10.4),
+                    ("2026-11-26", 10.8),
+                ):
+                    mark_to_market(settings, "strat_early", "1.0.0", day, {"600000.SH": px})
+
+                # 2) 晚建账活跃策略 B：仅从 2026-11-24 起有 3 日快照（建账前必须为 None 不拉线）
+                init_account(settings, "strat_late", "1.0.0", initial_cash_cents=100_000_000, trading_day="2026-11-24")
+                submit_order(
+                    settings,
+                    "strat_late",
+                    "1.0.0",
+                    OrderRequest("000001.SZ", "buy", 50_000, "2026-11-24", reason="晚建账买入"),
+                    MarketQuote(price=10.0),
+                )
+                for day, px in (
+                    ("2026-11-24", 10.0),
+                    ("2026-11-25", 10.6),
+                    ("2026-11-26", 11.0),
+                ):
+                    mark_to_market(settings, "strat_late", "1.0.0", day, {"000001.SZ": px})
+
+                # 3) 首日新开户 + 盘中未结算新成交策略 C：仅 2026-11-26 一条快照，2026-11-27 盘中新买未盯市
+                init_account(settings, "strat_new_unsettled", "1.0.0", initial_cash_cents=100_000_000, trading_day="2026-11-26")
+                mark_to_market(settings, "strat_new_unsettled", "1.0.0", "2026-11-26", {})
+                submit_order(
+                    settings,
+                    "strat_new_unsettled",
+                    "1.0.0",
+                    OrderRequest("600036.SH", "buy", 20_000, "2026-11-27", reason="盘中新成交"),
+                    MarketQuote(price=30.0),
+                )
+
+                # 4) 空仓归档策略 D：0 成交但有 5 日 0.00% 快照（默认应未勾选隐藏）
+                init_account(settings, "strat_idle", "1.0.0", initial_cash_cents=100_000_000, trading_day="2026-11-20")
+                for day in ("2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26"):
+                    mark_to_market(settings, "strat_idle", "1.0.0", day, {})
+
+                # 注册只读宽基基准 provider（价格指数 000852.SH 与 000300.SH）
+                bench_bars = {
+                    "000852.SH": [
+                        {"trade_date": "2026-11-20", "close": 5000.0},
+                        {"trade_date": "2026-11-23", "close": 5050.0},
+                        {"trade_date": "2026-11-24", "close": 5000.0},
+                        {"trade_date": "2026-11-25", "close": 5100.0},
+                        {"trade_date": "2026-11-26", "close": 5200.0},
+                    ],
+                    "000300.SH": [
+                        {"trade_date": "2026-11-20", "close": 4000.0},
+                        {"trade_date": "2026-11-23", "close": 4040.0},
+                        {"trade_date": "2026-11-24", "close": 4080.0},
+                        {"trade_date": "2026-11-25", "close": 4060.0},
+                        {"trade_date": "2026-11-26", "close": 4120.0},
+                    ],
+                }
+                provider_calls: list[tuple[tuple[str, ...], str, str]] = []
+
+                def fake_bench_provider(_s, codes, sd, ed):
+                    provider_calls.append((tuple(codes), sd, ed))
+                    return {c: bench_bars[c] for c in codes if c in bench_bars}
+
+                register_benchmark_bars_provider(fake_bench_provider)
+
+                smeta = {
+                    "strat_early": {"name": "早期多日策略"},
+                    "strat_late": {"name": "晚建账多日策略"},
+                    "strat_new_unsettled": {"name": "首日未结算策略"},
+                    "strat_idle": {"name": "空仓观察策略"},
+                }
+
+                # A) 验证模拟盘总览看板（dashboard.py）
+                dash_exp = export_dashboard(
+                    settings,
+                    now=datetime(2026, 11, 27, 10, 0, tzinfo=SHANGHAI),
+                    strategy_meta=smeta,
+                )
+                self.assertTrue(provider_calls, msg="应通过 benchmark_bars_provider 读取宽基基准")
+                dash_html = dash_exp.html_path.read_text(encoding="utf-8")
+
+                # 顶部未结算提醒与图例标注
+                self.assertIn("盘中未结算提醒（含今日新成交·待盘后盯市）", dash_html)
+                self.assertIn("首日未结算策略 v1.0.0", dash_html)
+                self.assertIn("含今日新成交·待盘后盯市", dash_html)
+                self.assertIn("跨策略因上线日期不同，精确超额以各单策略累计报告为准", dash_html)
+                # 基准图例含对齐起止日与累计涨跌：000852.SH 5000->5200 (+4.00%), 000300.SH 4000->4120 (+3.00%)
+                self.assertIn("中证1000 000852.SH", dash_html)
+                self.assertIn("(自 2026-11-20 起 +4.00%)", dash_html)
+                self.assertIn("沪深300 000300.SH", dash_html)
+                self.assertIn("(自 2026-11-20 起 +3.00%)", dash_html)
+
+                m_dash = re.search(r'<script type="application/json" class="chart-data">(.*?)</script>', dash_html, re.S)
+                self.assertIsNotNone(m_dash)
+                dash_payload = json.loads(m_dash.group(1))
+                self.assertEqual(
+                    dash_payload["x_labels"],
+                    ["2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26"],
+                )
+                s_by_key = {s["series_key"]: s for s in dash_payload["series"]}
+
+                # 晚建账策略建账前严格为 None（不强行拉到 2026-11-20 起点）
+                late_vals = s_by_key["account:strat_late__v1.0.0"]["values"]
+                self.assertIsNone(late_vals[0])
+                self.assertIsNone(late_vals[1])
+                self.assertIsNotNone(late_vals[2])
+                self.assertNotIn("visible", s_by_key["account:strat_late__v1.0.0"])  # 默认开启
+
+                # 首日未结算账户仅最后一天有值，默认未勾选隐藏，且 SVG 组内无 polyline（不拉横线）
+                new_s = s_by_key["account:strat_new_unsettled__v1.0.0"]
+                self.assertEqual(new_s["values"][:4], [None, None, None, None])
+                self.assertEqual(new_s["values"][4], 1.0)
+                self.assertFalse(new_s.get("visible", True))
+                m_new_grp = re.search(
+                    r'<g class="([^"]+)"[^>]*data-series-key="account:strat_new_unsettled__v1\.0\.0"[^>]*>(.*?)</g>',
+                    dash_html,
+                    re.S,
+                )
+                self.assertIsNotNone(m_new_grp)
+                self.assertIn("is-hidden", m_new_grp.group(1))
+                self.assertNotIn("<polyline", m_new_grp.group(2))
+                self.assertIn("<circle", m_new_grp.group(2))
+
+                # 空仓归档策略默认未勾选隐藏
+                self.assertFalse(s_by_key["account:strat_idle__v1.0.0"].get("visible", True))
+
+                # 晚建账策略 polyline 首点 X 严格位于 2026-11-24（大于左边界 pad_left=68）
+                m_late_grp = re.search(
+                    r'<g class="[^"]+"[^>]*data-series-key="account:strat_late__v1\.0\.0"[^>]*>(.*?)</g>',
+                    dash_html,
+                    re.S,
+                )
+                self.assertIsNotNone(m_late_grp)
+                m_late_poly = re.search(r'<polyline[^>]*points="([^"]+)"', m_late_grp.group(1))
+                self.assertIsNotNone(m_late_poly)
+                late_first_x = float(m_late_poly.group(1).split()[0].split(",")[0])
+                self.assertGreater(late_first_x, 400.0)
+
+                # 中证1000 默认开启，沪深300 默认未勾选（可选切换），均按主轴首日 2026-11-20 归一化为 1.0
+                self.assertNotIn("visible", s_by_key["bench:000852.SH"])
+                self.assertEqual(s_by_key["bench:000852.SH"]["values"][0], 1.0)
+                self.assertAlmostEqual(s_by_key["bench:000852.SH"]["values"][-1], 1.04, places=4)
+                self.assertFalse(s_by_key["bench:000300.SH"].get("visible", True))
+                self.assertEqual(s_by_key["bench:000300.SH"]["values"][0], 1.0)
+                self.assertAlmostEqual(s_by_key["bench:000300.SH"]["values"][-1], 1.03, places=4)
+
+                # 零外链与零泄漏
+                parser_d = _SectionAndAssetParser()
+                parser_d.feed(dash_html)
+                self.assertEqual(parser_d.external_urls, [])
+
+                # B) 验证单策略累计模拟盘报告（account_report.py）按自身首条净值日 2026-11-24 归一化基准
+                acc_late_path = root / "reports" / "accounts" / "strat_late__v1.0.0.html"
+                self.assertTrue(acc_late_path.is_file())
+                acc_late_html = acc_late_path.read_text(encoding="utf-8")
+                m_acc = re.search(r'<script type="application/json" class="chart-data">(.*?)</script>', acc_late_html, re.S)
+                self.assertIsNotNone(m_acc)
+                acc_payload = json.loads(m_acc.group(1))
+                self.assertEqual(acc_payload["x_labels"], ["2026-11-24", "2026-11-25", "2026-11-26"])
+                acc_s = {s["series_key"]: s for s in acc_payload["series"]}
+                self.assertEqual(acc_s["account:strat_late__v1.0.0"]["role"], "strategy")
+                self.assertEqual(acc_s["bench:000852.SH"]["role"], "benchmark")
+                self.assertEqual(acc_s["bench:000300.SH"]["role"], "benchmark")
+                # 000852.SH 从 2026-11-24(5000) -> 2026-11-26(5200) = 1.0400 (+4.00%)
+                self.assertEqual(acc_s["bench:000852.SH"]["values"][0], 1.0)
+                self.assertAlmostEqual(acc_s["bench:000852.SH"]["values"][-1], 1.04, places=4)
+                # 000300.SH 从 2026-11-24(4080) -> 2026-11-26(4120) = 1.009804 (+0.98%)
+                self.assertEqual(acc_s["bench:000300.SH"]["values"][0], 1.0)
+                self.assertAlmostEqual(acc_s["bench:000300.SH"]["values"][-1], round(4120.0 / 4080.0, 6), places=5)
+                self.assertIn("(自 2026-11-24 起 +4.00%)", acc_late_html)
+                self.assertIn("(自 2026-11-24 起 +0.98%)", acc_late_html)
+                self.assertIn("相对 中证1000 累计超额", acc_late_html)
+                self.assertIn("沪深300", acc_late_html)
+
+                parser_a = _SectionAndAssetParser()
+                parser_a.feed(acc_late_html)
+                self.assertEqual(parser_a.external_urls, [])
+
+                # C) 验证本地缺少基准指数数据时优雅降级不报错、显式提示缺失、绝不静默填零
+                register_benchmark_bars_provider(lambda _s, _codes, _sd, _ed: {})
+                dash_deg = export_dashboard(
+                    settings,
+                    output_path=root / "reports" / "dash_no_bench.html",
+                    sync_account_reports=False,
+                    now=datetime(2026, 11, 27, 10, 5, tzinfo=SHANGHAI),
+                    strategy_meta=smeta,
+                )
+                dash_deg_html = dash_deg.html_path.read_text(encoding="utf-8")
+                self.assertIn("宽基基准缺数提示", dash_deg_html)
+                self.assertIn("绝不静默填零", dash_deg_html)
+                self.assertNotIn("bench:000852.SH", dash_deg_html)
+
+                acc_deg = export_account_report(
+                    settings,
+                    "strat_late",
+                    "1.0.0",
+                    output_path=root / "reports" / "accounts" / "strat_late_nobench.html",
+                    now=datetime(2026, 11, 27, 10, 5, tzinfo=SHANGHAI),
+                    strategy_meta=smeta["strat_late"],
+                )
+                acc_deg_html = acc_deg.html_path.read_text(encoding="utf-8")
+                self.assertIn("缺基准数据", acc_deg_html)
+                self.assertIn("宽基基准缺数提示", acc_deg_html)
+                self.assertIn("绝不静默填零", acc_deg_html)
+                self.assertNotIn("bench:000852.SH", acc_deg_html)
+        finally:
+            bt_rep_mod._BENCHMARK_BARS_PROVIDER = orig_provider
 
 
 if __name__ == "__main__":
