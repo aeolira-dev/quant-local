@@ -39,6 +39,7 @@ from report.dashboard import (
     build_dashboard_data,
     export_dashboard,
 )
+from report.report_index import scan_account_report_paths
 from report.sanitize import (
     ReportError,
     build_sanitize_context,
@@ -261,14 +262,14 @@ def build_root_portal_data(
         )
     )
     dash_sum = dash_data["summary"]
-    acc_dir = default_account_reports_dir(settings)
+    account_report_paths = scan_account_report_paths(settings)
     paper_highlights: list[dict[str, Any]] = []
     for a in dash_data["accounts"]:
         if len(paper_highlights) >= 6:
             break
         acc_href_from_root: str | None = None
-        acc_file = acc_dir / f"{a['account_id']}.html"
-        if acc_file.is_file():
+        acc_file = account_report_paths.get(a["account_id"])
+        if acc_file is not None and acc_file.is_file():
             acc_href_from_root = rel_href(eff_root, acc_file)
         paper_highlights.append(
             {
@@ -289,6 +290,8 @@ def build_root_portal_data(
     return {
         "title": sanitize_text(title or DEFAULT_PORTAL_TITLE, ctx),
         "generated_at": now_dt.isoformat(),
+        "home_href": DEFAULT_PORTAL_FILENAME,
+        "hide_technical_ids": settings.report_display_config().hide_technical_ids,
         "backtest_center": {
             "href": hub_href,
             "total_records": hub_view.total_records,
@@ -379,8 +382,15 @@ def render_root_portal_html(data: Mapping[str, Any]) -> str:
     title = str(data["title"])
     bt = data["backtest_center"]
     pp = data["paper_center"]
+    hide_ids = bool(data.get("hide_technical_ids"))
 
-    nav_html = render_site_nav("", active="home")
+    nav_html = render_site_nav(
+        "",
+        active="home",
+        home_href=str(data.get("home_href") or DEFAULT_PORTAL_FILENAME),
+        backtest_href=str(bt.get("href") or "data/backtests/index.html"),
+        paper_href=str(pp.get("href") or "reports/dashboard.html"),
+    )
 
     cat_pills_html = "".join(
         f'<a class="cat-pill" href="{_esc(c["href"])}" title="进入大分类独立总览页">'
@@ -427,16 +437,18 @@ def render_root_portal_html(data: Mapping[str, Any]) -> str:
 
     pp_items_html: list[str] = []
     for item in pp.get("highlights") or ():
+        tech_tip = f' title="{_esc(item["strategy_id"])} · v{_esc(item["strategy_version"])}"' if hide_ids else ""
         name_el = (
-            f'<a href="{_esc(item["href"])}">{_esc(item["strategy_name"])} v{_esc(item["strategy_version"])}</a>'
+            f'<a href="{_esc(item["href"])}"{tech_tip}>{_esc(item["strategy_name"])} v{_esc(item["strategy_version"])}</a>'
             if item.get("href")
-            else f'<strong>{_esc(item["strategy_name"])} v{_esc(item["strategy_version"])}</strong>'
+            else f'<strong{tech_tip}>{_esc(item["strategy_name"])} v{_esc(item["strategy_version"])}</strong>'
         )
         status_badge = "" if item.get("is_active") else '<span class="badge badge-idle">空仓归档</span>'
+        meta_prefix = "" if hide_ids else f'<code>{_esc(item["strategy_id"])}</code> · '
         pp_items_html.append(
             '<li class="item-row">'
             f'<div class="item-main">{name_el}{status_badge}'
-            f'<div class="item-meta"><code>{_esc(item["strategy_id"])}</code> · 持仓 {item["positions_count"]} 只 · 最近 {_esc(item.get("last_trading_day") or "—")}</div></div>'
+            f'<div class="item-meta">{meta_prefix}持仓 {item["positions_count"]} 只 · 最近 {_esc(item.get("last_trading_day") or "—")}</div></div>'
             f'<div class="item-right">{_fmt_pct_span(item.get("total_return_pct"))}'
             f'<div class="item-meta">累计收盘收益</div></div>'
             '</li>'

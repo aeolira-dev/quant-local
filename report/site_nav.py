@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
+from core.config import SUBDIRS, Settings
 from core.models import (
     DEFAULT_STRATEGY_CATEGORY,
     NATIVE_MULTIFACTOR_CATEGORY,
@@ -33,8 +34,23 @@ class CategorySubpage:
     key: str
     title: str
     description: str
-    rel_path_from_root: str
+    rel_path_from_root: str = ""
     badge: str = "附属研究子页"
+    subdir: str | None = None
+    rel_path_in_subdir: str | None = None
+
+    def resolve_path(self, settings: Settings) -> Path:
+        """结合 Settings.path(...) 动态解析附属子页真实路径（兼容 subdir 与传统 rel_path_from_root）。"""
+        if self.subdir is not None:
+            base = settings.path(self.subdir)
+            sub_rel = str(self.rel_path_in_subdir or "").replace("\\", "/").lstrip("/")
+            return (base / sub_rel).expanduser().resolve() if sub_rel else base.expanduser().resolve()
+        raw = str(self.rel_path_from_root or "").replace("\\", "/").lstrip("/")
+        for sub in SUBDIRS:
+            prefix = f"{sub}/"
+            if raw.startswith(prefix):
+                return (settings.path(sub) / raw[len(prefix) :]).expanduser().resolve()
+        return (settings.root / raw).expanduser().resolve()
 
 
 BUILTIN_CATEGORY_SUBPAGES: tuple[CategorySubpage, ...] = (
@@ -43,16 +59,18 @@ BUILTIN_CATEGORY_SUBPAGES: tuple[CategorySubpage, ...] = (
         key="single_factor_index",
         title="单因子体检报告总索引",
         description="标准 PIT 初池七步单因子检验、IC 衰减、分层单调性与排雷汇总（多因子合成的底层因子体检子页）。",
-        rel_path_from_root="data/research/reports/index.html",
         badge="底层因子体检",
+        subdir="data",
+        rel_path_in_subdir="research/reports/index.html",
     ),
     CategorySubpage(
         category=NATIVE_MULTIFACTOR_CATEGORY,
         key="multifactor_index",
         title="多因子研究独立总索引（含样本内消融网格）",
         description="保留全部多因子合成方案定性评级、配方拆解与可折叠样本内消融×调仓频率全量网格表。",
-        rel_path_from_root="data/research/multifactor_reports/index.html",
         badge="样本内消融网格",
+        subdir="data",
+        rel_path_in_subdir="research/multifactor_reports/index.html",
     ),
 )
 
@@ -165,19 +183,35 @@ SITE_NAV_CSS = """
 """.strip()
 
 
+def site_nav_hrefs(settings: Settings, from_dir: Path) -> dict[str, str]:
+    """基于当前页面目录与 Settings.path(...) 动态计算全站三大主入口相对链接。"""
+    eff_dir = from_dir.expanduser().resolve()
+    root_idx = settings.root.expanduser().resolve() / "index.html"
+    bt_idx = (settings.path("data") / "backtests" / "index.html").expanduser().resolve()
+    paper_idx = (settings.path("reports") / "dashboard.html").expanduser().resolve()
+    return {
+        "home_href": rel_href(eff_dir, root_idx) or "index.html",
+        "backtest_href": rel_href(eff_dir, bt_idx) or "data/backtests/index.html",
+        "paper_href": rel_href(eff_dir, paper_idx) or "reports/dashboard.html",
+    }
+
+
 def render_site_nav(
-    root_prefix: str,
+    root_prefix: str = "",
     *,
     active: str = "",
     breadcrumbs: Sequence[tuple[str, str | None]] = (),
     extra_links: Sequence[tuple[str, str]] = (),
     extra_html: str = "",
+    home_href: str | None = None,
+    backtest_href: str | None = None,
+    paper_href: str | None = None,
 ) -> str:
     """渲染全站统一顶栏（根入口 + 历史回测中心 | 模拟盘中心）及可选二级面包屑/快捷返回条。"""
     prefix = normalize_root_prefix(root_prefix)
-    home_href = f"{prefix}index.html"
-    bt_href = f"{prefix}data/backtests/index.html"
-    paper_href = f"{prefix}reports/dashboard.html"
+    eff_home = home_href if home_href is not None else f"{prefix}index.html"
+    eff_bt = backtest_href if backtest_href is not None else f"{prefix}data/backtests/index.html"
+    eff_paper = paper_href if paper_href is not None else f"{prefix}reports/dashboard.html"
 
     bt_cls = "site-nav-tab active" if active == "backtest" else "site-nav-tab"
     paper_cls = "site-nav-tab active" if active == "paper" else "site-nav-tab"
@@ -187,12 +221,12 @@ def render_site_nav(
 
     parts: list[str] = [
         '<nav class="site-nav" aria-label="全站主导航">',
-        f'  <a class="site-nav-brand" href="{_esc(home_href)}"{home_aria}>'
+        f'  <a class="site-nav-brand" href="{_esc(eff_home)}"{home_aria}>'
         '<i class="brand-dot" aria-hidden="true"></i>QUANT LOCAL</a>',
         '  <div class="site-nav-tabs">',
-        f'    <a class="{bt_cls}" href="{_esc(bt_href)}"{bt_aria}>历史回测中心</a>',
+        f'    <a class="{bt_cls}" href="{_esc(eff_bt)}"{bt_aria}>历史回测中心</a>',
         '    <span class="site-nav-sep" aria-hidden="true">|</span>',
-        f'    <a class="{paper_cls}" href="{_esc(paper_href)}"{paper_aria}>模拟盘中心</a>',
+        f'    <a class="{paper_cls}" href="{_esc(eff_paper)}"{paper_aria}>模拟盘中心</a>',
         '  </div>',
         '</nav>',
     ]

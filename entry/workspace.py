@@ -16,7 +16,7 @@ import threading
 import time as _time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from core.config import DEFAULT_ROOT, ENV_VAR, SOURCE_ROOT, SUBDIRS, ConfigError, Settings
+from core.config import DEFAULT_ROOT, ENV_VAR, SOURCE_ROOT, SUBDIRS, ConfigError, Settings, load_settings
 from core.market import SHANGHAI, normalize_symbol, now_shanghai
 from core.models import (
     DataResult,
@@ -126,6 +126,7 @@ from report import (
     register_backtest_nav_provider,
     register_benchmark_bars_provider,
     register_strategy_meta_provider,
+    rel_href,
     render_chat_summary,
     resolve_backtest_family_categories,
     scan_backtest_report_files,
@@ -217,6 +218,23 @@ _DEFAULT_CONFIG_TOML = """# 个人量化工作区配置文件（位于源码目�
 # [cloud_archive]
 # folder_name = "quant_data"
 # parent_folder_name = "Colab Notebooks"
+#
+# [paths]
+# # 可选：自定义工作区 6 个逻辑子目录的相对路径（禁止 .. 越界、禁止互相重叠）
+# # factors = "factors"
+# # strategies = "strategies"
+# # data = "_system/data"
+# # runs = "_system/runs"
+# # accounts = "_system/accounts"
+# # reports = "每日报告"
+#
+# [report]
+# # 可选：单日研报按日分类目录、中文易读文件名与技术标识降噪（缺省全部兼容旧行为）
+# # daily_layout = "by_date"          # flat | by_date
+# # daily_subdir = "每日研报"
+# # accounts_subdir = "accounts"
+# # filename_style = "readable"       # run_id | readable
+# # hide_technical_ids = true
 #
 # [report.public_site]
 # site_dir = "~/Documents/QuantPublicSite"
@@ -840,6 +858,19 @@ def _refresh_backtest_portal(
     return hub
 
 
+def _workspace_rel(settings: Settings, target: Path | None, fallback: str | None = None) -> str | None:
+    """计算 target 相对工作区根目录的 POSIX 路径；若越界或不可计算则返回 fallback。"""
+    if target is None:
+        return fallback
+    resolved_root = settings.root.expanduser().resolve()
+    resolved_target = target.expanduser().resolve()
+    if resolved_target == resolved_root or resolved_root in resolved_target.parents:
+        rel = rel_href(resolved_root, resolved_target)
+        if rel and not rel.startswith("../"):
+            return rel
+    return fallback
+
+
 def init_workspace(target: str | Path | None = None) -> dict[str, Any]:
     """在源码仓库之外初始化私人工作区骨架；绝不覆盖已有 config.toml 与 .env。"""
     if target is not None:
@@ -857,18 +888,6 @@ def init_workspace(target: str | Path | None = None) -> dict[str, Any]:
         raise ConfigError(f"私人工作区路径已存在且不是目录: {root}")
 
     root.mkdir(parents=True, exist_ok=True)
-    created_dirs: list[str] = []
-    existing_dirs: list[str] = []
-    for sub in SUBDIRS:
-        sub_path = root / sub
-        if sub_path.exists():
-            if not sub_path.is_dir():
-                raise ConfigError(f"子路径已存在且不是目录: {sub_path}")
-            existing_dirs.append(sub)
-        else:
-            sub_path.mkdir(parents=True, exist_ok=True)
-            created_dirs.append(sub)
-
     config_path = root / "config.toml"
     if config_path.exists():
         if not config_path.is_file():
@@ -886,6 +905,19 @@ def init_workspace(target: str | Path | None = None) -> dict[str, Any]:
     else:
         env_example_path.write_text(_DEFAULT_ENV_EXAMPLE, encoding="utf-8")
         env_example_status = "created"
+
+    settings = load_settings(root)
+    created_dirs: list[str] = []
+    existing_dirs: list[str] = []
+    for sub in SUBDIRS:
+        sub_path = settings.path(sub)
+        if sub_path.exists():
+            if not sub_path.is_dir():
+                raise ConfigError(f"子路径已存在且不是目录: {sub_path}")
+            existing_dirs.append(sub)
+        else:
+            sub_path.mkdir(parents=True, exist_ok=True)
+            created_dirs.append(sub)
 
     return {
         "root": str(root),
@@ -1006,12 +1038,14 @@ def _format_report_info(
     *,
     include_path: bool = True,
     compact: bool = False,
+    hide_technical_ids: bool = False,
 ) -> dict[str, Any]:
     chat_summary = (
         render_chat_summary(
             exported.bundle,
-            report_filename=exported.html_filename,
+            report_filename=exported.rel_path or exported.html_filename,
             compact=True,
+            hide_technical_ids=hide_technical_ids,
         )
         if compact
         else exported.chat_summary
@@ -1021,6 +1055,8 @@ def _format_report_info(
         "chat_summary": chat_summary,
         "stats": exported.bundle.stats.to_dict(),
     }
+    if exported.rel_path:
+        info["rel_path"] = exported.rel_path
     if include_path:
         info["html_path"] = str(exported.html_path)
     return info
@@ -2384,9 +2420,14 @@ def execute_confirm(
             settings,
             archived.run_id,
             exit_advices=exit_advices or None,
+            confirm_window=spec.confirm_window,
             now=now_dt,
         )
-        out["report"] = _format_report_info(exported, compact=compact)
+        out["report"] = _format_report_info(
+            exported,
+            compact=compact,
+            hide_technical_ids=settings.report_display_config().hide_technical_ids,
+        )
     if refresh_portal and (export_html or auto_sim):
         _refresh_paper_portal(
             settings,
@@ -2911,14 +2952,18 @@ def _auto_export_saved_backtest(
         overwrite=True,
         now=now,
     )
-    _refresh_backtest_portal(settings, now=now)
+    hub_after = _refresh_backtest_portal(settings, now=now)
     return {
         "backtest_id": exported.backtest_id,
         "category_code": exported.category_code,
         "html_filename": exported.html_filename,
         "html_path": str(exported.html_path),
-        "report_rel_path": f"data/backtests/reports/{exported.html_filename}",
-        "hub_rel_path": f"data/backtests/{DEFAULT_BACKTEST_HUB_FILENAME}",
+        "report_rel_path": _workspace_rel(
+            settings, exported.html_path, f"data/backtests/reports/{exported.html_filename}"
+        ),
+        "hub_rel_path": _workspace_rel(
+            settings, hub_after.html_path, f"data/backtests/{DEFAULT_BACKTEST_HUB_FILENAME}"
+        ),
         "portal_rel_path": DEFAULT_PORTAL_FILENAME,
         "chat_summary": exported.chat_summary,
     }
@@ -3370,14 +3415,17 @@ def execute_backtest_report(
         if backfilled_ids:
             act_lbl = "已原位重导/补导策略回测报告" if overwrite else "已零重算补导策略回测报告"
             lines.append(f"- {act_lbl}：{len(backfilled_ids)} 份")
-        lines.append(f"- 历史回测中心：data/backtests/{hub.html_filename}")
+        hub_rel_display = _workspace_rel(
+            settings, hub.html_path, f"data/backtests/{hub.html_filename}"
+        )
+        lines.append(f"- 历史回测中心：{hub_rel_display}")
         if portal_rel:
             lines.append(f"- 全站根入口：{portal_rel}")
         return {
             "mode": "hub_only",
             "hub_html_filename": hub.html_filename,
             "hub_html_path": str(hub.html_path),
-            "hub_rel_path": f"data/backtests/{hub.html_filename}",
+            "hub_rel_path": hub_rel_display,
             "portal_rel_path": portal_rel,
             "total_records": hub.total_records,
             "backtest_records_count": hub.backtest_records_count,
@@ -3448,7 +3496,9 @@ def execute_backtest_report(
     is_default_rep_dir = exported.html_path.parent.resolve() == default_backtest_reports_dir(settings).resolve()
     if rebuild_hub and is_default_rep_dir:
         hub_after = _refresh_backtest_portal(settings, now=now_dt, strategy_registry=strategy_registry)
-        hub_rel = f"data/backtests/{hub_after.html_filename}"
+        hub_rel = _workspace_rel(
+            settings, hub_after.html_path, f"data/backtests/{hub_after.html_filename}"
+        )
         portal_rel = DEFAULT_PORTAL_FILENAME
 
     out: dict[str, Any] = {
@@ -3457,7 +3507,9 @@ def execute_backtest_report(
         "category_code": exported.category_code,
         "html_filename": exported.html_filename,
         "html_path": str(exported.html_path),
-        "report_rel_path": f"data/backtests/reports/{exported.html_filename}",
+        "report_rel_path": _workspace_rel(
+            settings, exported.html_path, f"data/backtests/reports/{exported.html_filename}"
+        ),
         "hub_rel_path": hub_rel,
         "portal_rel_path": portal_rel,
         "chat_summary": exported.chat_summary,
@@ -3547,27 +3599,52 @@ def execute_refresh_portal(
         now=now_dt,
     )
 
+    bt_hub_rel = _workspace_rel(
+        settings, backtest_hub.html_path, f"data/backtests/{backtest_hub.html_filename}"
+    )
+    dash_rel = _workspace_rel(
+        settings, dashboard.html_path, f"reports/{dashboard.html_filename}"
+    )
+    acc_rels = [
+        _workspace_rel(settings, a.html_path, f"reports/accounts/{a.html_filename}") or f"reports/accounts/{a.html_filename}"
+        for a in account_reports
+    ]
+    sf_idx_rel = (
+        _workspace_rel(settings, factor_idx.html_path, f"data/research/reports/{factor_idx.html_filename}")
+        if factor_idx is not None
+        else None
+    )
+    mf_idx_rel = (
+        _workspace_rel(
+            settings,
+            multifactor_idx.html_path,
+            f"data/research/multifactor_reports/{multifactor_idx.html_filename}",
+        )
+        if multifactor_idx is not None
+        else None
+    )
+
     lines = [
         f"【全站双主入口统一门户已刷新】根入口 {root_portal.html_filename}",
-        f"- 主入口一 · 历史回测中心：data/backtests/{backtest_hub.html_filename}（共 {backtest_hub.total_records} 条记录：策略回测 {backtest_hub.backtest_records_count} / 多因子方案 {backtest_hub.multifactor_records_count}，已关联报告 {backtest_hub.with_report_count} 份，大分类总览页 {backtest_hub.category_pages_count} 份，策略家族专页 {backtest_hub.family_pages_count} 份）",
-        f"- 主入口二 · 模拟盘中心：reports/{dashboard.html_filename}（独立模拟账户 {dashboard.accounts_count} 个，已刷新单策略累计模拟报告 {len(account_reports)} 份，持仓 {dashboard.active_positions_count} 笔）",
+        f"- 主入口一 · 历史回测中心：{bt_hub_rel}（共 {backtest_hub.total_records} 条记录：策略回测 {backtest_hub.backtest_records_count} / 多因子方案 {backtest_hub.multifactor_records_count}，已关联报告 {backtest_hub.with_report_count} 份，大分类总览页 {backtest_hub.category_pages_count} 份，策略家族专页 {backtest_hub.family_pages_count} 份）",
+        f"- 主入口二 · 模拟盘中心：{dash_rel}（独立模拟账户 {dashboard.accounts_count} 个，已刷新单策略累计模拟报告 {len(account_reports)} 份，持仓 {dashboard.active_positions_count} 笔）",
     ]
     if backfilled_bt_ids:
         act_lbl = "已原位重导/补导历史回测报告" if overwrite_backtests else "已零重算补导历史回测报告"
         lines.append(f"- {act_lbl}：{len(backfilled_bt_ids)} 份")
     if factor_idx is not None and multifactor_idx is not None:
         lines.append(
-            f"- 多因子附属子索引已同步：data/research/reports/{factor_idx.html_filename}（{factor_idx.total_factors} 因子）｜"
-            f"data/research/multifactor_reports/{multifactor_idx.html_filename}（{multifactor_idx.total_schemes} 方案）"
+            f"- 多因子附属子索引已同步：{sf_idx_rel}（{factor_idx.total_factors} 因子）｜"
+            f"{mf_idx_rel}（{multifactor_idx.total_schemes} 方案）"
         )
 
     return {
         "generated_at": now_dt.isoformat(),
         "portal_rel_path": DEFAULT_PORTAL_FILENAME,
         "portal_html_path": str(root_portal.html_path),
-        "backtest_hub_rel_path": f"data/backtests/{backtest_hub.html_filename}",
+        "backtest_hub_rel_path": bt_hub_rel,
         "backtest_hub_html_path": str(backtest_hub.html_path),
-        "dashboard_rel_path": f"reports/{dashboard.html_filename}",
+        "dashboard_rel_path": dash_rel,
         "dashboard_html_path": str(dashboard.html_path),
         "backtest_total_records": backtest_hub.total_records,
         "backtest_records_count": backtest_hub.backtest_records_count,
@@ -3583,13 +3660,9 @@ def execute_refresh_portal(
         "paper_accounts_count": dashboard.accounts_count,
         "paper_active_accounts_count": root_portal.paper_active_accounts_count,
         "account_reports_count": len(account_reports),
-        "account_report_rel_paths": [f"reports/accounts/{a.html_filename}" for a in account_reports],
-        "factor_index_rel_path": f"data/research/reports/{factor_idx.html_filename}" if factor_idx is not None else None,
-        "multifactor_index_rel_path": (
-            f"data/research/multifactor_reports/{multifactor_idx.html_filename}"
-            if multifactor_idx is not None
-            else None
-        ),
+        "account_report_rel_paths": acc_rels,
+        "factor_index_rel_path": sf_idx_rel,
+        "multifactor_index_rel_path": mf_idx_rel,
         "chat_summary": "\n".join(lines),
     }
 
@@ -3748,7 +3821,10 @@ def execute_notify(
         if body is not None:
             raise EntryError("text 与 run_id 不能同时指定")
         bundle = build_report_bundle(settings, run_id, include_account=True, include_account_amounts=False, now=now)
-        body = render_chat_summary(bundle)
+        body = render_chat_summary(
+            bundle,
+            hide_technical_ids=settings.report_display_config().hide_technical_ids,
+        )
         if eff_day is None:
             eff_day = bundle.run.as_of_date
         if eff_stage is None:
@@ -4073,12 +4149,15 @@ def execute_research_factor_report(
         if backfilled_ids:
             action_lbl = "已重导/补导单因子报告" if overwrite else "已补导缺失单因子报告"
             summary_lines.append(f"- {action_lbl}：{len(backfilled_ids)} 份")
-        summary_lines.append(f"- 离线总索引页：data/research/reports/{idx.html_filename}")
+        idx_rel_display = _workspace_rel(
+            settings, idx.html_path, f"data/research/reports/{idx.html_filename}"
+        )
+        summary_lines.append(f"- 离线总索引页：{idx_rel_display}")
         return {
             "mode": "index_only",
             "index_html_filename": idx.html_filename,
             "index_html_path": str(idx.html_path),
-            "index_rel_path": f"data/research/reports/{idx.html_filename}",
+            "index_rel_path": idx_rel_display,
             "total_factors": idx.total_factors,
             "public_count": idx.public_count,
             "private_count": idx.private_count,
@@ -4175,10 +4254,16 @@ def execute_research_factor_report(
         "verdict_summary": exported.view.verdict_summary,
         "html_filename": exported.html_filename,
         "html_path": str(exported.html_path),
-        "report_rel_path": f"data/research/reports/{exported.html_filename}",
+        "report_rel_path": _workspace_rel(
+            settings, exported.html_path, f"data/research/reports/{exported.html_filename}"
+        ),
         "index_html_filename": index_filename,
         "index_html_path": str(index_path) if index_path is not None else None,
-        "index_rel_path": f"data/research/reports/{index_filename}" if index_filename else None,
+        "index_rel_path": (
+            _workspace_rel(settings, index_path, f"data/research/reports/{index_filename}")
+            if index_filename
+            else None
+        ),
         "compare_count": len(compare_payloads),
         "chat_summary": exported.chat_summary,
     }
@@ -4404,12 +4489,15 @@ def execute_research_multifactor_report(
         if backfilled_ids:
             action_lbl = "已重导/补导多因子报告" if overwrite else "已补导缺失多因子报告"
             summary_lines.append(f"- {action_lbl}：{len(backfilled_ids)} 份")
-        summary_lines.append(f"- 离线总索引页：data/research/multifactor_reports/{idx.html_filename}")
+        mf_idx_rel_display = _workspace_rel(
+            settings, idx.html_path, f"data/research/multifactor_reports/{idx.html_filename}"
+        )
+        summary_lines.append(f"- 离线总索引页：{mf_idx_rel_display}")
         return {
             "mode": "index_only",
             "index_html_filename": idx.html_filename,
             "index_html_path": str(idx.html_path),
-            "index_rel_path": f"data/research/multifactor_reports/{idx.html_filename}",
+            "index_rel_path": mf_idx_rel_display,
             "total_schemes": idx.total_schemes,
             "with_report_count": idx.with_report_count,
             "in_sample_grid_count": idx.in_sample_grid_count,
@@ -4474,10 +4562,16 @@ def execute_research_multifactor_report(
         "verdict_summary": exported.view.verdict_summary,
         "html_filename": exported.html_filename,
         "html_path": str(exported.html_path),
-        "report_rel_path": f"data/research/multifactor_reports/{exported.html_filename}",
+        "report_rel_path": _workspace_rel(
+            settings, exported.html_path, f"data/research/multifactor_reports/{exported.html_filename}"
+        ),
         "index_html_filename": index_filename,
         "index_html_path": str(index_path) if index_path is not None else None,
-        "index_rel_path": f"data/research/multifactor_reports/{index_filename}" if index_filename else None,
+        "index_rel_path": (
+            _workspace_rel(settings, index_path, f"data/research/multifactor_reports/{index_filename}")
+            if index_filename
+            else None
+        ),
         "chat_summary": exported.chat_summary,
     }
     if backfill_missing:

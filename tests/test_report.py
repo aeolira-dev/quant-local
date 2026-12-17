@@ -2683,5 +2683,401 @@ class PaperNavBenchmarkAndInteractiveChartTests(unittest.TestCase):
             bt_rep_mod._BENCHMARK_BARS_PROVIDER = orig_provider
 
 
+class ReportLayoutReadableFilenameAndDenoisingTests(unittest.TestCase):
+    """覆盖 [report] by_date 分日归档、中文易读文件名、_第2版 冲突递增、机器索引与 <meta> 回退及 hide_technical_ids 降噪。"""
+
+    def _make_plan(
+        self,
+        *,
+        strategy_id: str,
+        strategy_name: str,
+        strategy_version: str = "1.0.0",
+        stage: str = "draft",
+        as_of_date: str = "2026-11-26",
+        generated_at: datetime | None = None,
+    ) -> PlanResult:
+        return PlanResult(
+            strategy_id=strategy_id,
+            strategy_name=strategy_name,
+            strategy_version=strategy_version,
+            strategy_sha256="a" * 64,
+            stage=stage,
+            as_of_date=as_of_date,
+            generated_at=generated_at or datetime(2026, 11, 26, 15, 20, tzinfo=SHANGHAI),
+            universe_count=100,
+            candidates=[
+                CandidateItem(
+                    symbol="000001.SZ",
+                    name="演示银行",
+                    score=88.5,
+                    action="consider",
+                    reference_price=12.30,
+                    max_entry_price=12.60,
+                    target_weight_pct=20.0,
+                    entry_condition="开盘价不高于最高可接受价",
+                    summary="动量与量能达标",
+                    checks=[
+                        _make_check("20日收益", "passed", 12.5, ">= 5%", "%", "趋势强"),
+                    ],
+                )
+            ],
+            rejected_summary=[RejectedSummary(reason="流动性不足", count=99)],
+            params={"top_n": 5},
+            data_sources={"daily_bars": "local_history"},
+        )
+
+    def test_by_date_readable_filenames_confirm_windows_sanitization_and_version_suffix(self) -> None:
+        from report.report_index import META_RUN_ID_NAME, load_report_index
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            settings = _make_settings(
+                root,
+                config={
+                    "report": {
+                        "daily_layout": "by_date",
+                        "daily_subdir": "每日研报",
+                        "accounts_subdir": "账户档案",
+                        "filename_style": "readable",
+                        "hide_technical_ids": False,
+                    }
+                },
+            )
+            # 策略名称特意含 Windows 非法字符，验证自动清洗
+            dirty_name = '演示:策略/测试*?"<>|'
+            p_draft_1 = self._make_plan(
+                strategy_id="demo_win_clean",
+                strategy_name=dirty_name,
+                stage="draft",
+                generated_at=datetime(2026, 11, 26, 15, 10, tzinfo=SHANGHAI),
+            )
+            p_draft_2 = self._make_plan(
+                strategy_id="demo_win_clean",
+                strategy_name=dirty_name,
+                stage="draft",
+                generated_at=datetime(2026, 11, 26, 15, 20, tzinfo=SHANGHAI),
+            )
+            p_draft_3 = self._make_plan(
+                strategy_id="demo_win_clean",
+                strategy_name=dirty_name,
+                stage="draft",
+                generated_at=datetime(2026, 11, 26, 15, 30, tzinfo=SHANGHAI),
+            )
+            run_d1 = archive_plan(settings, p_draft_1)
+            run_d2 = archive_plan(settings, p_draft_2)
+            run_d3 = archive_plan(settings, p_draft_3)
+
+            exp_d1 = export_report(settings, run_d1.run_id)
+            exp_d2 = export_report(settings, run_d2.run_id)
+            exp_d3 = export_report(settings, run_d3.run_id)
+
+            expected_dir = settings.path("reports") / "每日研报" / "2026-11-26"
+            self.assertEqual(exp_d1.html_path.parent, expected_dir)
+            self.assertEqual(exp_d1.html_path.name, "盘后初选_演示_策略_测试.html")
+            self.assertEqual(exp_d2.html_path.name, "盘后初选_演示_策略_测试_第2版.html")
+            self.assertEqual(exp_d3.html_path.name, "盘后初选_演示_策略_测试_第3版.html")
+            for illegal_ch in '<>:"/\\|?*':
+                self.assertNotIn(illegal_ch, exp_d1.html_path.name)
+
+            # 验证 <meta name="quant-run-id"> 与共享顶栏（嵌套目录内仍自动渲染）
+            html_d1 = exp_d1.html_path.read_text(encoding="utf-8")
+            self.assertIn(f'<meta name="{META_RUN_ID_NAME}" content="{run_d1.run_id}">', html_d1)
+            self.assertIn('class="site-nav"', html_d1)
+
+            # 验证 confirm 按 schedule.confirm 细化阶段中文名
+            for win, expected_stage in (
+                ("post_auction_0926", "早盘复核"),
+                ("pre_close_1450", "尾盘复核"),
+                ("pre_open_auction", "交易前复核"),
+                (None, "交易前复核"),
+            ):
+                sid = f"demo_cfm_{win or 'none'}"
+                p_cfm = self._make_plan(
+                    strategy_id=sid,
+                    strategy_name="演示复核策略",
+                    stage="confirm",
+                    generated_at=datetime(2026, 11, 26, 9, 27, tzinfo=SHANGHAI),
+                )
+                r_cfm = archive_plan(settings, p_cfm)
+                exp_cfm = export_report(
+                    settings,
+                    r_cfm.run_id,
+                    strategy_meta={"schedule": {"confirm": win}} if win is not None else None,
+                )
+                self.assertEqual(exp_cfm.html_path.parent, expected_dir)
+                self.assertTrue(
+                    exp_cfm.html_path.name.startswith(f"{expected_stage}_演示复核策略"),
+                    msg=f"confirm_window={win!r} 实际文件名: {exp_cfm.html_path.name}",
+                )
+
+            # 验证 .report_index.json 原子落盘并包含全部 runs 映射
+            idx_path = settings.path("reports") / ".report_index.json"
+            self.assertTrue(idx_path.is_file())
+            idx = load_report_index(settings.path("reports"))
+            self.assertEqual(idx["runs"][run_d1.run_id], "每日研报/2026-11-26/盘后初选_演示_策略_测试.html")
+            self.assertEqual(idx["runs"][run_d2.run_id], "每日研报/2026-11-26/盘后初选_演示_策略_测试_第2版.html")
+            self.assertEqual(idx["runs"][run_d3.run_id], "每日研报/2026-11-26/盘后初选_演示_策略_测试_第3版.html")
+
+    def test_account_report_readable_filenames_and_multi_version_disambiguation(self) -> None:
+        from report.account_report import export_account_report, export_all_account_reports
+        from report.report_index import META_ACCOUNT_ID_NAME, load_report_index
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            settings = _make_settings(
+                root,
+                config={
+                    "report": {
+                        "daily_layout": "by_date",
+                        "accounts_subdir": "账户档案",
+                        "filename_style": "readable",
+                    }
+                },
+            )
+            init_account(settings, "demo_multi_ver", "1.0.0")
+            meta_map = {"demo_multi_ver": {"id": "demo_multi_ver", "name": "演示版本策略"}}
+
+            # 单版本时使用简洁中文名 {策略中文名}.html
+            exp_v1 = export_account_report(
+                settings,
+                "demo_multi_ver",
+                "1.0.0",
+                strategy_meta=meta_map["demo_multi_ver"],
+            )
+            self.assertEqual(exp_v1.html_path, settings.path("reports") / "账户档案" / "演示版本策略.html")
+            html_v1 = exp_v1.html_path.read_text(encoding="utf-8")
+            self.assertIn(f'<meta name="{META_ACCOUNT_ID_NAME}" content="demo_multi_ver__v1.0.0">', html_v1)
+
+            # 新增同策略 2.0.0 版本后，全量刷新自动附 _v{version} 区分且清理旧的未带版本文件
+            init_account(settings, "demo_multi_ver", "2.0.0")
+            exported_all = export_all_account_reports(settings, strategy_meta_map=meta_map)
+            by_aid = {e.account_id: e for e in exported_all}
+            self.assertEqual(by_aid["demo_multi_ver__v1.0.0"].html_filename, "演示版本策略_v1.0.0.html")
+            self.assertEqual(by_aid["demo_multi_ver__v2.0.0"].html_filename, "演示版本策略_v2.0.0.html")
+            self.assertTrue(by_aid["demo_multi_ver__v1.0.0"].html_path.is_file())
+            self.assertTrue(by_aid["demo_multi_ver__v2.0.0"].html_path.is_file())
+            self.assertFalse((settings.path("reports") / "账户档案" / "演示版本策略.html").exists())
+
+            idx = load_report_index(settings.path("reports"))
+            self.assertEqual(idx["accounts"]["demo_multi_ver__v1.0.0"], "账户档案/演示版本策略_v1.0.0.html")
+            self.assertEqual(idx["accounts"]["demo_multi_ver__v2.0.0"], "账户档案/演示版本策略_v2.0.0.html")
+
+    def test_report_index_and_meta_fallback_with_legacy_files(self) -> None:
+        from report.account_report import (
+            build_account_report_data,
+            export_account_report,
+            scan_account_report_files,
+        )
+        from report.report_index import (
+            resolve_account_report_path,
+            scan_account_reports,
+            scan_run_reports,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            settings = _make_settings(
+                root,
+                config={
+                    "report": {
+                        "daily_layout": "by_date",
+                        "daily_subdir": "每日研报",
+                        "accounts_subdir": "账户档案",
+                        "filename_style": "readable",
+                    }
+                },
+            )
+            # 1) 导出新版可读文件名单日研报 + 账户报告（写入 .report_index.json 与 <meta>）
+            init_account(settings, "demo_indexed", "1.0.0")
+            run_new = archive_plan(
+                settings,
+                self._make_plan(strategy_id="demo_indexed", strategy_name="演示索引策略", stage="draft"),
+            )
+            exp_new_run = export_report(settings, run_new.run_id)
+            exp_new_acc = export_account_report(
+                settings,
+                "demo_indexed",
+                "1.0.0",
+                strategy_meta={"id": "demo_indexed", "name": "演示索引策略"},
+            )
+
+            # 2) 放入传统命名（无 <meta>、未登记索引）的存量单日研报与账户页
+            init_account(settings, "demo_legacy", "1.0.0")
+            run_leg = archive_plan(
+                settings,
+                self._make_plan(
+                    strategy_id="demo_legacy",
+                    strategy_name="演示存量策略",
+                    stage="draft",
+                    generated_at=datetime(2026, 11, 25, 15, 10, tzinfo=SHANGHAI),
+                    as_of_date="2026-11-25",
+                ),
+            )
+            legacy_run_file = settings.path("reports") / f"{run_leg.run_id}.html"
+            legacy_run_file.write_text("<!doctype html><html><body>legacy run</body></html>", encoding="utf-8")
+            legacy_acc_dir = settings.path("reports") / "accounts"
+            legacy_acc_dir.mkdir(parents=True, exist_ok=True)
+            legacy_acc_file = legacy_acc_dir / "demo_legacy__v1.0.0.html"
+            legacy_acc_file.write_text("<!doctype html><html><body>legacy account</body></html>", encoding="utf-8")
+
+            reports_dir = settings.path("reports")
+            # A) 有 .report_index.json 时：同时命中索引项与存量未索引文件
+            runs_with_idx = scan_run_reports(reports_dir)
+            self.assertEqual(runs_with_idx[run_new.run_id], "每日研报/2026-11-26/盘后初选_演示索引策略.html")
+            self.assertEqual(runs_with_idx[run_leg.run_id], f"{run_leg.run_id}.html")
+
+            accs_with_idx = scan_account_reports(reports_dir, accounts_dir=reports_dir / "账户档案")
+            self.assertEqual(accs_with_idx["demo_indexed__v1.0.0"], "账户档案/演示索引策略.html")
+            self.assertEqual(accs_with_idx["demo_legacy__v1.0.0"], "accounts/demo_legacy__v1.0.0.html")
+            self.assertEqual(resolve_account_report_path(settings, "demo_indexed__v1.0.0"), exp_new_acc.html_path)
+            self.assertEqual(resolve_account_report_path(settings, "demo_legacy__v1.0.0"), legacy_acc_file)
+
+            # B) 删除 .report_index.json：自动回退递归扫描 <meta> 与传统文件名，100% 找回全部文件
+            (reports_dir / ".report_index.json").unlink()
+            runs_no_idx = scan_run_reports(reports_dir)
+            self.assertEqual(runs_no_idx[run_new.run_id], "每日研报/2026-11-26/盘后初选_演示索引策略.html")
+            self.assertEqual(runs_no_idx[run_leg.run_id], f"{run_leg.run_id}.html")
+
+            accs_no_idx = scan_account_reports(reports_dir, accounts_dir=reports_dir / "账户档案")
+            self.assertEqual(accs_no_idx["demo_indexed__v1.0.0"], "账户档案/演示索引策略.html")
+            self.assertEqual(accs_no_idx["demo_legacy__v1.0.0"], "accounts/demo_legacy__v1.0.0.html")
+            self.assertEqual(
+                scan_account_report_files(reports_dir / "账户档案", reports_dir=reports_dir)["demo_indexed__v1.0.0"],
+                "演示索引策略.html",
+            )
+            self.assertEqual(resolve_account_report_path(settings, "demo_indexed__v1.0.0"), exp_new_acc.html_path)
+            self.assertEqual(resolve_account_report_path(settings, "demo_legacy__v1.0.0"), legacy_acc_file)
+
+            # C) 校验 dashboard 与 account_report 均能自动解析相对跳转链接
+            dash_data = build_dashboard_data(settings)
+            run_href_map = {r["run_id"]: r["report_filename"] for r in dash_data["runs"]}
+            self.assertEqual(run_href_map[run_new.run_id], "每日研报/2026-11-26/盘后初选_演示索引策略.html")
+            self.assertEqual(run_href_map[run_leg.run_id], f"{run_leg.run_id}.html")
+
+            acc_data = build_account_report_data(
+                settings,
+                "demo_indexed",
+                "1.0.0",
+                report_dir=exp_new_acc.html_path.parent,
+            )
+            self.assertEqual(
+                acc_data["runs"][0]["report_href"],
+                "../每日研报/2026-11-26/盘后初选_演示索引策略.html",
+            )
+            self.assertTrue((exp_new_acc.html_path.parent / acc_data["runs"][0]["report_href"]).resolve() == exp_new_run.html_path)
+
+    def test_hide_technical_ids_dashboard_account_daily_and_chat_summary_with_find_leaks(self) -> None:
+        from report.account_report import export_account_report
+        from report.report_index import short_batch_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            secret_tok = "tok_demo_secret_xyz987654"
+            cfg = {
+                "paths": {
+                    "data": "_system/data",
+                    "runs": "_system/runs",
+                    "accounts": "_system/accounts",
+                    "reports": "每日报告/总览",
+                },
+                "report": {
+                    "daily_layout": "by_date",
+                    "daily_subdir": "每日研报",
+                    "accounts_subdir": "账户档案",
+                    "filename_style": "readable",
+                    "hide_technical_ids": True,
+                },
+            }
+            for sub in ("factors", "strategies", "_system/data", "_system/runs", "_system/accounts", "每日报告/总览"):
+                (root / sub).mkdir(parents=True, exist_ok=True)
+            settings = Settings(root=root, config=cfg, _credentials={"TUSHARE_TOKEN": secret_tok})
+
+            sid = "demo_denoise_strat"
+            sname = "演示降噪策略"
+            sver = "1.0.0"
+            aid = f"{sid}__v{sver}"
+
+            init_account(settings, sid, sver, trading_day="2026-11-25")
+            submit_order(
+                settings,
+                sid,
+                sver,
+                OrderRequest("000001.SZ", "buy", 1000, "2026-11-26"),
+                MarketQuote(price=12.30, limit_up=13.53, limit_down=11.07),
+                now=datetime(2026, 11, 26, 9, 35, tzinfo=SHANGHAI),
+            )
+            mark_to_market(
+                settings,
+                sid,
+                sver,
+                "2026-11-26",
+                {"000001.SZ": 12.60},
+                now=datetime(2026, 11, 26, 15, 5, tzinfo=SHANGHAI),
+            )
+            run = archive_plan(
+                settings,
+                self._make_plan(strategy_id=sid, strategy_name=sname, strategy_version=sver, stage="draft"),
+            )
+            short_id = short_batch_id(run.run_id)
+            smeta = {sid: {"id": sid, "name": sname}}
+
+            exp_daily = export_report(settings, run.run_id)
+            exp_acc = export_account_report(settings, sid, sver, strategy_meta=smeta[sid])
+            exp_dash = export_dashboard(settings, strategy_meta=smeta, sync_account_reports=False)
+
+            # 1) 看板：下拉框只显示策略中文名；表格去掉 <code>strategy_id</code> 英文副行（保留 data-search 与 title）；运行表显示 #xxxxxxxx
+            dash_html = exp_dash.html_path.read_text(encoding="utf-8")
+            self.assertIn(f'<option value="{sid}">{sname}</option>', dash_html)
+            self.assertNotIn(f'<code>{sid}</code>', dash_html)
+            self.assertIn(f'title="{sid} · v{sver}"', dash_html)
+            self.assertIn(f'data-search="', dash_html)
+            self.assertIn(f'title="完整归档编号：{run.run_id}">{short_id}</code>', dash_html)
+            self.assertNotIn(f'<td><code>{run.run_id}</code></td>', dash_html)
+
+            # 2) 单策略累计模拟盘报告：历次操作单表显示短批次码 #xxxxxxxx，悬停显示完整 run_id
+            acc_html = exp_acc.html_path.read_text(encoding="utf-8")
+            self.assertIn(f'title="完整归档编号：{run.run_id}">{short_id}</code>', acc_html)
+            self.assertNotIn(f'<code>{run.run_id}</code>', acc_html)
+
+            # 3) 单日研报：第 1.2 节账户标识改显示策略中文名与版本号，原始 account_id 仅保留在末尾“原始证据附录”
+            daily_html = exp_daily.html_path.read_text(encoding="utf-8")
+            sec1_start = daily_html.index('id="sec-1"')
+            sec2_start = daily_html.index('id="sec-2"')
+            sec1_html = daily_html[sec1_start:sec2_start]
+            self.assertIn(f"<dt>账户标识</dt><dd>{sname} · v{sver}</dd>", sec1_html)
+            self.assertNotIn(aid, sec1_html)
+
+            app_start = daily_html.index('id="sec-appendix"')
+            self.assertNotIn(aid, daily_html[:app_start])
+            self.assertIn(aid, daily_html[app_start:])
+
+            # 4) 对话摘要：hide_technical_ids=True 隐藏 strategy_id/长 run_id/account_id 并输出易读相对路径；脱敏零泄漏
+            chat_clean = exp_daily.chat_summary
+            self.assertIn(sname, chat_clean)
+            self.assertNotIn(sid, chat_clean)
+            self.assertNotIn(run.run_id, chat_clean)
+            self.assertNotIn(aid, chat_clean)
+            self.assertIn(short_id, chat_clean)
+            self.assertIn("每日报告/总览/每日研报/2026-11-26/盘后初选_演示降噪策略.html", chat_clean)
+
+            # 向后兼容：显式 hide_technical_ids=False 时恢复旧格式；compact=True 同时支持 hide_technical_ids=True
+            bundle = build_report_bundle(settings, run.run_id)
+            chat_legacy = render_chat_summary(bundle, report_filename=exp_daily.rel_path, hide_technical_ids=False)
+            self.assertIn(f"（{sid} v{sver}）", chat_legacy)
+            self.assertIn(run.run_id, chat_legacy)
+            self.assertIn(aid, chat_legacy)
+
+            chat_compact_clean = render_chat_summary(bundle, compact=True, hide_technical_ids=True)
+            self.assertIn(sname, chat_compact_clean)
+            self.assertNotIn(sid, chat_compact_clean)
+            self.assertNotIn(aid, chat_compact_clean)
+
+            # find_leaks 脱敏校验（单日脱敏研报 + 对话摘要）
+            ctx = build_sanitize_context(settings, include_account_amounts=False)
+            self.assertEqual(find_leaks(daily_html, ctx), [])
+            self.assertEqual(find_leaks(chat_clean, ctx), [])
+            self.assertEqual(find_leaks(chat_compact_clean, ctx), [])
+
+
 if __name__ == "__main__":
     unittest.main()

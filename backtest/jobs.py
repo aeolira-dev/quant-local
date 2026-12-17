@@ -669,7 +669,8 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
                 "backtest_id": exported.backtest_id,
                 "category_code": exported.category_code,
                 "html_filename": exported.html_filename,
-                "report_rel_path": f"data/backtests/reports/{exported.html_filename}",
+                "report_rel_path": exported.report_rel_path
+                or f"data/backtests/reports/{exported.html_filename}",
                 "chat_summary": exported.chat_summary,
             }
             if get_backtest_hub_provider() is not None:

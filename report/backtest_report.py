@@ -49,6 +49,7 @@ from report.html_renderer import (
     _fmt_param_row as _fmt_shared_param_row,
     _resolve_param_label as _resolve_shared_param_label,
 )
+from report.report_index import resolve_account_report_path
 from report.sanitize import (
     ReportError,
     SanitizeContext,
@@ -66,6 +67,7 @@ from report.site_nav import (
     rel_href,
     render_site_nav,
     resolve_category_display,
+    site_nav_hrefs,
 )
 
 DEFAULT_BACKTEST_HUB_FILENAME = "index.html"
@@ -2346,6 +2348,7 @@ class ExportedBacktestReport:
     chat_summary: str
     view: BacktestReportView
     leaks: tuple[str, ...] = ()
+    report_rel_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为摘要字典。"""
@@ -2355,7 +2358,7 @@ class ExportedBacktestReport:
             "category_code": self.category_code,
             "html_path": str(self.html_path),
             "html_filename": self.html_filename,
-            "report_rel_path": f"data/backtests/reports/{self.html_filename}",
+            "report_rel_path": self.report_rel_path or f"data/backtests/reports/{self.html_filename}",
             "chat_summary": self.chat_summary,
         }
 
@@ -3879,6 +3882,9 @@ def render_backtest_report_html(
     account_report_href: str | None = None,
     category_page_href: str | None = None,
     family_page_href: str | None = None,
+    home_href: str | None = None,
+    backtest_href: str | None = None,
+    paper_href: str | None = None,
 ) -> str:
     """将单份策略历史回测视图渲染为统一 6 节因果诊断骨架的离线单文件脱敏 HTML 复盘报告（零外链）。"""
     title_main = view.strategy_name
@@ -3898,9 +3904,11 @@ def render_backtest_report_html(
     if fam_crumb_label == title_main:
         fam_crumb_label = f"{fam_crumb_label}（家族对比）"
 
+    eff_home = home_href or "../../../index.html"
+    eff_bt = backtest_href or "../index.html"
     crumbs: list[tuple[str, str | None]] = [
-        ("总览入口", "../../../index.html"),
-        ("历史回测中心", "../index.html"),
+        ("总览入口", eff_home),
+        ("历史回测中心", eff_bt),
         (view.category_label, eff_cat_href),
     ]
     if eff_fam_href:
@@ -3911,7 +3919,7 @@ def render_backtest_report_html(
     if eff_fam_href:
         extra_links.append(("← 返回所属家族对比页", eff_fam_href))
     extra_links.append((f"大分类：{view.category_label}", eff_cat_href))
-    extra_links.append(("历史回测中心", "../index.html"))
+    extra_links.append(("历史回测中心", eff_bt))
     if account_report_href:
         extra_links.append(("对照前向模拟报告 →", account_report_href))
     nav_html = (
@@ -3920,6 +3928,9 @@ def render_backtest_report_html(
             active="backtest",
             breadcrumbs=crumbs,
             extra_links=extra_links,
+            home_href=home_href,
+            backtest_href=backtest_href,
+            paper_href=paper_href,
         )
         if include_site_nav
         else ""
@@ -4514,6 +4525,8 @@ def render_backtest_chat_summary(
     view: BacktestReportView,
     *,
     report_filename: str | None = None,
+    report_rel_path: str | None = None,
+    hub_rel_path: str | None = None,
 ) -> str:
     """渲染策略历史回测脱敏中文对话摘要。"""
     pb = view.primary_benchmark
@@ -4533,9 +4546,11 @@ def render_backtest_chat_summary(
             f"IR {_fmt_num(pb.get('information_ratio'), 3, signed=True)} | "
             f"超额最大回撤 {_fmt_drawdown_pct(pb.get('excess_max_drawdown_pct'))}"
         )
-    if report_filename:
+    if report_rel_path:
+        lines.append(f"- 离线脱敏报告：{report_rel_path}")
+    elif report_filename:
         lines.append(f"- 离线脱敏报告：data/backtests/reports/{report_filename}")
-    lines.append("- 历史回测中心：data/backtests/index.html")
+    lines.append(f"- 历史回测中心：{hub_rel_path or 'data/backtests/index.html'}")
     return "\n".join(lines)
 
 
@@ -4717,18 +4732,40 @@ def export_backtest_report(
 
     eff_acc_href = account_report_href if is_default_dir else None
     if eff_acc_href is None and is_default_dir and view.strategy_version:
-        acc_html = settings.path("reports") / "accounts" / f"{view.strategy_id}__v{view.strategy_version}.html"
-        if acc_html.is_file():
+        acc_id = f"{view.strategy_id}__v{view.strategy_version}"
+        acc_html = resolve_account_report_path(settings, acc_id)
+        if acc_html is not None and acc_html.is_file():
             eff_acc_href = rel_href(dest.parent, acc_html)
 
+    nav_hrefs = site_nav_hrefs(settings, dest.parent) if is_default_dir else {}
     html_text = render_backtest_report_html(
         view,
         include_site_nav=is_default_dir,
         account_report_href=eff_acc_href,
         category_page_href=category_page_href,
         family_page_href=family_page_href,
+        home_href=nav_hrefs.get("home_href"),
+        backtest_href=nav_hrefs.get("backtest_href"),
+        paper_href=nav_hrefs.get("paper_href"),
     )
-    chat_summary = render_backtest_chat_summary(view, report_filename=dest.name)
+    resolved_root = settings.root.expanduser().resolve()
+    rep_rel = (
+        rel_href(resolved_root, dest.resolve())
+        if resolved_root in dest.resolve().parents
+        else None
+    )
+    hub_file = default_backtests_dir(settings) / DEFAULT_BACKTEST_HUB_FILENAME
+    hub_rel = (
+        rel_href(resolved_root, hub_file.resolve())
+        if resolved_root in hub_file.resolve().parents
+        else None
+    )
+    chat_summary = render_backtest_chat_summary(
+        view,
+        report_filename=dest.name,
+        report_rel_path=rep_rel,
+        hub_rel_path=hub_rel,
+    )
 
     html_leaks = find_leaks(html_text, ctx)
     summary_leaks = find_leaks(chat_summary, ctx)
@@ -4746,6 +4783,7 @@ def export_backtest_report(
         chat_summary=chat_summary,
         view=view,
         leaks=(),
+        report_rel_path=rep_rel,
     )
 
 
@@ -4994,13 +5032,14 @@ class ExportedBacktestHub:
     category_pages_count: int = 0
     family_page_rel_paths: tuple[str, ...] = ()
     category_page_rel_paths: tuple[str, ...] = ()
+    hub_rel_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为摘要字典。"""
         return {
             "html_path": str(self.html_path),
             "html_filename": self.html_filename,
-            "hub_rel_path": f"data/backtests/{self.html_filename}",
+            "hub_rel_path": self.hub_rel_path or f"data/backtests/{self.html_filename}",
             "generated_at": self.generated_at.isoformat(),
             "total_records": self.total_records,
             "backtest_records_count": self.backtest_records_count,
@@ -5851,9 +5890,7 @@ def build_backtest_hub_view(
         c_code, c_lbl, c_desc = resolve_category_display(cat_key, custom_labels=custom_labels)
         sp_cards: list[BacktestHubSubpageCard] = []
         for sp in get_category_subpages(c_code, extra_subpages=extra_subpages):
-            target_file = (settings.root / sp.rel_path_from_root).expanduser().resolve()
-            if sp.rel_path_from_root.startswith("data/"):
-                target_file = (settings.path("data") / sp.rel_path_from_root[len("data/"):]).expanduser().resolve()
+            target_file = sp.resolve_path(settings)
             href = rel_href(eff_hub_dir, target_file) if target_file.is_file() else None
             stats_txt = ""
             if sp.key == "single_factor_index" and sf_stats:
@@ -6280,22 +6317,30 @@ def render_backtest_family_page_html(
     view: BacktestFamilyPageView,
     *,
     include_site_nav: bool = True,
+    home_href: str | None = None,
+    backtest_href: str | None = None,
+    paper_href: str | None = None,
 ) -> str:
     """渲染策略家族独立专页 HTML（统一标准化名片 + 全变体优缺点横评总表 + 可选净值/回撤叠加 SVG）。"""
+    eff_home = home_href or "../../../index.html"
+    eff_bt = backtest_href or "../index.html"
     nav_html = (
         render_site_nav(
             "../../../",
             active="backtest",
             breadcrumbs=(
-                ("总览入口", "../../../index.html"),
-                ("历史回测中心", "../index.html"),
+                ("总览入口", eff_home),
+                ("历史回测中心", eff_bt),
                 (view.category_label, view.category_page_href),
                 (view.family_name, None),
             ),
             extra_links=(
                 (f"← 返回大分类：{view.category_label}", view.category_page_href),
-                ("历史回测中心", "../index.html"),
+                ("历史回测中心", eff_bt),
             ),
+            home_href=home_href,
+            backtest_href=backtest_href,
+            paper_href=paper_href,
         )
         if include_site_nav
         else ""
@@ -6569,9 +6614,7 @@ def build_backtest_category_page_view(
     sf_stats = factor_index_stats if isinstance(factor_index_stats, Mapping) else {}
     sp_cards: list[BacktestHubSubpageCard] = []
     for sp in get_category_subpages(tab.code, extra_subpages=extra_subpages):
-        target_file = (settings.root / sp.rel_path_from_root).expanduser().resolve()
-        if sp.rel_path_from_root.startswith("data/"):
-            target_file = (settings.path("data") / sp.rel_path_from_root[len("data/"):]).expanduser().resolve()
+        target_file = sp.resolve_path(settings)
         href = rel_href(eff_cat_dir, target_file) if target_file.is_file() else None
         stats_txt = ""
         if sp.key == "single_factor_index" and sf_stats:
@@ -6628,21 +6671,29 @@ def render_backtest_category_page_html(
     view: BacktestCategoryPageView,
     *,
     include_site_nav: bool = True,
+    home_href: str | None = None,
+    backtest_href: str | None = None,
+    paper_href: str | None = None,
 ) -> str:
     """渲染策略大分类独立总览页 HTML（简要统一名片 + 附属子页入口 + 策略家族卡片网格）。"""
+    eff_home = home_href or "../../../index.html"
+    eff_bt = backtest_href or "../index.html"
     nav_html = (
         render_site_nav(
             "../../../",
             active="backtest",
             breadcrumbs=(
-                ("总览入口", "../../../index.html"),
-                ("历史回测中心", "../index.html"),
+                ("总览入口", eff_home),
+                ("历史回测中心", eff_bt),
                 (view.category_label, None),
             ),
             extra_links=(
-                ("← 返回历史回测中心", "../index.html"),
-                ("展开本分类历史总表 →", f"../index.html#{view.category_slug}"),
+                ("← 返回历史回测中心", eff_bt),
+                ("展开本分类历史总表 →", f"{eff_bt}#{view.category_slug}"),
             ),
+            home_href=home_href,
+            backtest_href=backtest_href,
+            paper_href=paper_href,
         )
         if include_site_nav
         else ""
@@ -7174,13 +7225,20 @@ def render_backtest_hub_html(
     view: BacktestHubView,
     *,
     include_site_nav: bool = True,
+    home_href: str | None = None,
+    backtest_href: str | None = None,
+    paper_href: str | None = None,
 ) -> str:
     """渲染主入口一「历史回测中心」（Excel 合并大格家族表 + 独立大分类入口 + 家族专页直达 + 零外链）。"""
+    eff_home = home_href or "../../index.html"
     nav_html = (
         render_site_nav(
             "../../",
             active="backtest",
-            breadcrumbs=(("总览入口", "../../index.html"), ("历史回测中心", None)),
+            breadcrumbs=(("总览入口", eff_home), ("历史回测中心", None)),
+            home_href=home_href,
+            backtest_href=backtest_href,
+            paper_href=paper_href,
         )
         if include_site_nav
         else ""
@@ -7546,8 +7604,10 @@ def export_backtest_hub(
             except Exception:  # noqa: BLE001
                 factor_labels = {}
 
-        # 3) 渲染并原子写入全部策略家族专页（data/backtests/families/<family_id>.html）
+        # 3) 渲染并原子写入全部策略家族专页（<data>/backtests/families/<family_id>.html）
+        resolved_root = settings.root.expanduser().resolve()
         families_dir = default_backtest_families_dir(settings)
+        fam_nav_hrefs = site_nav_hrefs(settings, families_dir)
         for grp in view.family_groups:
             fam_fn = grp.family_page_filename or family_page_filename(grp.family_id)
             fam_dest = _assert_backtest_report_dest(settings, families_dir / fam_fn)
@@ -7560,17 +7620,26 @@ def export_backtest_hub(
                 ctx=ctx,
                 now=view.generated_at,
             )
-            fam_html = render_backtest_family_page_html(fam_view, include_site_nav=True)
+            fam_html = render_backtest_family_page_html(
+                fam_view,
+                include_site_nav=True,
+                home_href=fam_nav_hrefs["home_href"],
+                backtest_href=fam_nav_hrefs["backtest_href"],
+                paper_href=fam_nav_hrefs["paper_href"],
+            )
             fam_leaks = find_leaks(fam_html, ctx)
             if fam_leaks:
                 raise ReportError(
                     f"策略家族专页（{grp.family_id}）脱敏自检未通过，已中止导出: " + "；".join(fam_leaks)
                 )
             _atomic_write_text(fam_dest, fam_html)
-            fam_rel_paths.append(f"data/backtests/families/{fam_fn}")
+            fam_rel_paths.append(
+                rel_href(resolved_root, fam_dest.resolve()) or f"data/backtests/families/{fam_fn}"
+            )
 
-        # 4) 渲染并原子写入全部策略大分类独立总览页（data/backtests/categories/<category_code>.html）
+        # 4) 渲染并原子写入全部策略大分类独立总览页（<data>/backtests/categories/<category_code>.html）
         categories_dir = default_backtest_categories_dir(settings)
+        cat_nav_hrefs = site_nav_hrefs(settings, categories_dir)
         for tab in view.category_tabs:
             if tab.count <= 0:
                 continue
@@ -7586,21 +7655,42 @@ def export_backtest_hub(
                 ctx=ctx,
                 now=view.generated_at,
             )
-            cat_html = render_backtest_category_page_html(cat_view, include_site_nav=True)
+            cat_html = render_backtest_category_page_html(
+                cat_view,
+                include_site_nav=True,
+                home_href=cat_nav_hrefs["home_href"],
+                backtest_href=cat_nav_hrefs["backtest_href"],
+                paper_href=cat_nav_hrefs["paper_href"],
+            )
             cat_leaks = find_leaks(cat_html, ctx)
             if cat_leaks:
                 raise ReportError(
                     f"策略大分类页（{tab.code}）脱敏自检未通过，已中止导出: " + "；".join(cat_leaks)
                 )
             _atomic_write_text(cat_dest, cat_html)
-            cat_rel_paths.append(f"data/backtests/categories/{cat_fn}")
+            cat_rel_paths.append(
+                rel_href(resolved_root, cat_dest.resolve()) or f"data/backtests/categories/{cat_fn}"
+            )
 
-    html_text = render_backtest_hub_html(view, include_site_nav=is_default_dir)
+    hub_nav_hrefs = site_nav_hrefs(settings, dest.parent) if is_default_dir else {}
+    html_text = render_backtest_hub_html(
+        view,
+        include_site_nav=is_default_dir,
+        home_href=hub_nav_hrefs.get("home_href"),
+        backtest_href=hub_nav_hrefs.get("backtest_href"),
+        paper_href=hub_nav_hrefs.get("paper_href"),
+    )
     html_leaks = find_leaks(html_text, ctx)
     if html_leaks:
         raise ReportError("历史回测中心脱敏自检未通过，已中止导出: " + "；".join(html_leaks))
 
     _atomic_write_text(dest, html_text)
+    resolved_root_out = settings.root.expanduser().resolve()
+    hub_rel_out = (
+        rel_href(resolved_root_out, dest.resolve())
+        if resolved_root_out in dest.resolve().parents
+        else None
+    )
     return ExportedBacktestHub(
         html_path=dest,
         html_filename=dest.name,
@@ -7616,6 +7706,7 @@ def export_backtest_hub(
         category_pages_count=len(cat_rel_paths),
         family_page_rel_paths=tuple(fam_rel_paths),
         category_page_rel_paths=tuple(cat_rel_paths),
+        hub_rel_path=hub_rel_out,
     )
 
 

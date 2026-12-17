@@ -398,6 +398,168 @@ class ConfigLoadingTests(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     load_settings(root).strategy_category_labels()
 
+    def test_paths_custom_subdirs_and_env_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "priv"
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "config.toml").write_text(
+                (
+                    "[paths]\n"
+                    'factors = "自定义/factors"\n'
+                    'strategies = "自定义/strategies"\n'
+                    'data = "_system/data"\n'
+                    'runs = "_system/runs"\n'
+                    'accounts = "_system/accounts"\n'
+                    'reports = "每日报告"\n'
+                ),
+                encoding="utf-8",
+            )
+
+            with self._clean_env():
+                st = load_settings(root)
+
+            self.assertEqual(st.path("factors"), root / "自定义" / "factors")
+            self.assertEqual(st.path("strategies"), root / "自定义" / "strategies")
+            self.assertEqual(st.path("data"), root / "_system" / "data")
+            self.assertEqual(st.path("runs"), root / "_system" / "runs")
+            self.assertEqual(st.path("accounts"), root / "_system" / "accounts")
+            self.assertEqual(st.path("reports"), root / "每日报告")
+
+            # 环境变量覆盖优先级高于 config.toml [paths]
+            code_dir = base / "env_code"
+            data_dir = base / "env_data"
+            state_dir = base / "env_state"
+            for d in (code_dir, data_dir, state_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            with self._clean_env(
+                {
+                    CODE_DIR_ENV_VAR: str(code_dir),
+                    DATA_DIR_ENV_VAR: str(data_dir),
+                    STATE_DIR_ENV_VAR: str(state_dir),
+                }
+            ):
+                st_env = load_settings(root)
+
+            self.assertEqual(st_env.path("factors"), code_dir / "factors")
+            self.assertEqual(st_env.path("strategies"), code_dir / "strategies")
+            self.assertEqual(st_env.path("data"), data_dir)
+            self.assertEqual(st_env.path("runs"), state_dir / "runs")
+            self.assertEqual(st_env.path("accounts"), state_dir / "accounts")
+            self.assertEqual(st_env.path("reports"), state_dir / "reports")
+
+            # 仅配置部分键时，未配置的逻辑目录保留原名
+            (root / "config.toml").write_text('[paths]\nreports = "每日报告/总览"\n', encoding="utf-8")
+            with self._clean_env():
+                st_partial = load_settings(root)
+            self.assertEqual(st_partial.path("reports"), root / "每日报告" / "总览")
+            self.assertEqual(st_partial.path("runs"), root / "runs")
+            self.assertEqual(st_partial.path("data"), root / "data")
+
+    def test_paths_rejects_escape_unknown_root_source_and_overlaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "priv"
+            root.mkdir(parents=True, exist_ok=True)
+            bad_configs = (
+                'paths = "not_a_table"\n',
+                '[paths]\nunknown_dir = "custom"\n',
+                '[paths]\nreports = ""\n',
+                '[paths]\nreports = 123\n',
+                '[paths]\nreports = "."\n',
+                '[paths]\nreports = "./"\n',
+                '[paths]\nruns = "../outside"\n',
+                '[paths]\nruns = "a/../../outside"\n',
+                '[paths]\nruns = "/tmp/abs_runs"\n',
+                '[paths]\nruns = "C:/abs_runs"\n',
+                '[paths]\nruns = "~/home_runs"\n',
+                # 两个显式配置目录重叠/嵌套
+                '[paths]\nruns = "_sys"\naccounts = "_sys/accounts"\n',
+                '[paths]\nruns = "_sys/shared"\naccounts = "_sys/shared"\n',
+                # 显式配置与未配置的默认目录重叠/嵌套
+                '[paths]\nruns = "reports/sub_runs"\n',
+                '[paths]\nreports = "data"\n',
+            )
+            for bad_toml in bad_configs:
+                (root / "config.toml").write_text(bad_toml, encoding="utf-8")
+                with self._clean_env():
+                    with self.assertRaises(ConfigError, msg=f"应拦截非法 [paths] 配置: {bad_toml!r}"):
+                        load_settings(root)
+
+            # 符号链接指向源码仓也必须被拦截
+            link_to_src = root / "src_link"
+            try:
+                link_to_src.symlink_to(SOURCE_ROOT)
+            except OSError:
+                link_to_src = None
+            if link_to_src is not None:
+                (root / "config.toml").write_text('[paths]\nreports = "src_link"\n', encoding="utf-8")
+                with self._clean_env():
+                    with self.assertRaises(ConfigError):
+                        load_settings(root)
+
+    def test_report_display_config_defaults_custom_and_validation(self) -> None:
+        from core.config import ReportDisplayConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "config.toml").write_text("", encoding="utf-8")
+            with self._clean_env():
+                st_default = load_settings(root)
+            self.assertEqual(
+                st_default.report_display_config(),
+                ReportDisplayConfig(
+                    daily_layout="flat",
+                    daily_subdir="每日研报",
+                    accounts_subdir="accounts",
+                    filename_style="run_id",
+                    hide_technical_ids=False,
+                ),
+            )
+
+            # 与既有 [report.public_site] / [report.backtest] 子表共存
+            (root / "config.toml").write_text(
+                (
+                    "[report]\n"
+                    'daily_layout = "by_date"\n'
+                    'daily_subdir = "每日复盘/操作单"\n'
+                    'accounts_subdir = "账户档案"\n'
+                    'filename_style = "readable"\n'
+                    "hide_technical_ids = true\n"
+                    "\n"
+                    "[report.backtest]\n"
+                    'secondary_benchmark = "none"\n'
+                    "\n"
+                    "[report.public_site]\n"
+                    'site_title = "示例公开站"\n'
+                ),
+                encoding="utf-8",
+            )
+            with self._clean_env():
+                st_custom = load_settings(root)
+            rc = st_custom.report_display_config()
+            self.assertEqual(rc.daily_layout, "by_date")
+            self.assertEqual(rc.daily_subdir, "每日复盘/操作单")
+            self.assertEqual(rc.accounts_subdir, "账户档案")
+            self.assertEqual(rc.filename_style, "readable")
+            self.assertTrue(rc.hide_technical_ids)
+
+            for bad_toml in (
+                'report = "bad"\n',
+                '[report]\ndaily_layout = "weekly"\n',
+                '[report]\nfilename_style = "uuid"\n',
+                '[report]\nhide_technical_ids = "yes"\n',
+                '[report]\nunknown_option = 1\n',
+                '[report]\ndaily_subdir = "../escape"\n',
+                '[report]\naccounts_subdir = "/abs/acc"\n',
+                '[report]\naccounts_subdir = "."\n',
+                # by_date 模式下 daily_subdir 与 accounts_subdir 不可重叠
+                '[report]\ndaily_layout = "by_date"\ndaily_subdir = "shared"\naccounts_subdir = "shared/acc"\n',
+            ):
+                (root / "config.toml").write_text(bad_toml, encoding="utf-8")
+                with self._clean_env():
+                    with self.assertRaises(ConfigError, msg=f"应拦截非法 [report] 配置: {bad_toml!r}"):
+                        load_settings(root)
+
 
 if __name__ == "__main__":
     unittest.main()

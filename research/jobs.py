@@ -810,10 +810,13 @@ def _run_multifactor_job_worker(
             raise FactorStudyCancelledError("后台多因子研究任务已取消")
 
         report_filename: str | None = None
+        report_rel_path: str | None = None
         index_html_filename: str | None = None
+        index_rel_path: str | None = None
         report_chat_summary: str | None = None
         if bool(p.get("export_report", True)):
             from report.multifactor_report import export_multifactor_report
+            from report.site_nav import rel_href
 
             dest = allocate_multifactor_report_path(settings, res.study_id)
             exported = export_multifactor_report(
@@ -822,7 +825,22 @@ def _run_multifactor_job_worker(
                 output_path=dest,
             )
             report_filename = exported.html_filename
+            report_rel_path = (
+                rel_href(settings.root, exported.html_path)
+                or f"data/research/multifactor_reports/{report_filename}"
+            )
             index_html_filename = exported.index_html_filename
+            if exported.index_html_path is not None:
+                index_rel_path = (
+                    rel_href(settings.root, exported.index_html_path)
+                    or (
+                        f"data/research/multifactor_reports/{index_html_filename}"
+                        if index_html_filename
+                        else None
+                    )
+                )
+            elif index_html_filename:
+                index_rel_path = f"data/research/multifactor_reports/{index_html_filename}"
             report_chat_summary = exported.chat_summary
             _refresh_portal_after_research_job(settings)
 
@@ -842,9 +860,9 @@ def _run_multifactor_job_worker(
             "n_trials": res.n_trials,
             "elapsed_sec": res.elapsed_sec,
             "report_filename": report_filename,
-            "report_rel_path": f"data/research/multifactor_reports/{report_filename}" if report_filename else None,
+            "report_rel_path": report_rel_path,
             "index_html_filename": index_html_filename,
-            "index_rel_path": f"data/research/multifactor_reports/{index_html_filename}" if index_html_filename else None,
+            "index_rel_path": index_rel_path,
             "summary_text": res.format_summary(),
             "report_chat_summary": report_chat_summary,
         }
@@ -971,10 +989,13 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
             raise FactorStudyCancelledError("后台单因子研究任务已取消")
 
         report_filename: str | None = None
+        report_rel_path: str | None = None
         index_html_filename: str | None = None
+        index_rel_path: str | None = None
         report_chat_summary: str | None = None
         if bool(p.get("export_report", True)):
             from report.factor_report import export_factor_report
+            from report.site_nav import rel_href
 
             compare_payloads = [
                 load_factor_study(settings, str(cid))
@@ -990,7 +1011,22 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
                 output_path=dest,
             )
             report_filename = exported.html_filename
+            report_rel_path = (
+                rel_href(settings.root, exported.html_path)
+                or f"data/research/reports/{report_filename}"
+            )
             index_html_filename = exported.index_html_filename
+            if exported.index_html_path is not None:
+                index_rel_path = (
+                    rel_href(settings.root, exported.index_html_path)
+                    or (
+                        f"data/research/reports/{index_html_filename}"
+                        if index_html_filename
+                        else None
+                    )
+                )
+            elif index_html_filename:
+                index_rel_path = f"data/research/reports/{index_html_filename}"
             report_chat_summary = exported.chat_summary
             _refresh_portal_after_research_job(settings)
 
@@ -1009,9 +1045,9 @@ def _run_job_worker(settings: Settings, job_id: str) -> int:
             "n_trials": res.n_trials,
             "elapsed_sec": res.elapsed_sec,
             "report_filename": report_filename,
-            "report_rel_path": f"data/research/reports/{report_filename}" if report_filename else None,
+            "report_rel_path": report_rel_path,
             "index_html_filename": index_html_filename,
-            "index_rel_path": f"data/research/reports/{index_html_filename}" if index_html_filename else None,
+            "index_rel_path": index_rel_path,
             "summary_text": res.format_summary(),
             "report_chat_summary": report_chat_summary,
         }

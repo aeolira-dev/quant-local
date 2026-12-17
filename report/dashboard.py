@@ -45,6 +45,11 @@ from report.charts import (
     render_line_chart_svg,
 )
 from report.html_renderer import EVENT_TYPE_LABELS
+from report.report_index import (
+    scan_account_report_paths,
+    scan_run_reports,
+    short_batch_id,
+)
 from report.sanitize import (
     ReportError,
     SanitizeContext,
@@ -64,8 +69,10 @@ from report.site_export import (
 )
 from report.site_nav import (
     SITE_NAV_CSS,
+    rel_href,
     render_site_nav,
     resolve_category_display,
+    site_nav_hrefs,
 )
 
 DEFAULT_DASHBOARD_FILENAME = "dashboard.html"
@@ -102,12 +109,14 @@ class ExportedDashboard:
     runs_count: int
     reports_linked_count: int
     dashboard_data: Mapping[str, Any] | None = field(default=None, repr=False, compare=False)
+    rel_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典（供 CLI 与工作区调用方消费）。"""
         return {
             "html_path": str(self.html_path),
             "html_filename": self.html_filename,
+            "rel_path": self.rel_path or f"reports/{self.html_filename}",
             "generated_at": self.generated_at.isoformat(),
             "accounts_count": self.accounts_count,
             "active_positions_count": self.active_positions_count,
@@ -159,25 +168,13 @@ def _fmt_dt(dt_str: str | None) -> str:
         return dt_str[:19]
 
 
-def _scan_report_html_index(reports_dir: Path) -> dict[str, str]:
-    """扫描 reports/ 目录，返回 run_id -> 最新修订版单期研报文件名映射。"""
-    if not reports_dir.is_dir():
-        return {}
-    best: dict[str, tuple[int, str]] = {}
-    for entry in sorted(reports_dir.iterdir(), key=lambda p: p.name):
-        if not entry.is_file() or entry.suffix.lower() != ".html":
-            continue
-        if entry.name == DEFAULT_DASHBOARD_FILENAME:
-            continue
-        m = _REPORT_REV_RE.match(entry.name)
-        if not m:
-            continue
-        run_id = m.group("run_id")
-        rev = int(m.group("rev")) if m.group("rev") else 1
-        prev = best.get(run_id)
-        if prev is None or rev >= prev[0]:
-            best[run_id] = (rev, entry.name)
-    return {run_id: fname for run_id, (_, fname) in best.items()}
+def _scan_report_html_index(
+    reports_dir: Path,
+    *,
+    accounts_dir: Path | None = None,
+) -> dict[str, str]:
+    """扫描 reports/ 目录（优先 `.report_index.json`，回退 `<meta>` 与传统文件名），返回 run_id -> 相对路径映射。"""
+    return scan_run_reports(reports_dir, accounts_dir=accounts_dir)
 
 
 def _build_account_record(
@@ -277,8 +274,9 @@ def build_dashboard_data(
     featured_sid = _resolve_featured_strategy_id(settings, featured_strategy_id)
     ctx = build_sanitize_context(settings, include_account_amounts=True)
     reports_dir = settings.path("reports").expanduser().resolve()
-    report_index = _scan_report_html_index(reports_dir)
-    account_report_files = scan_account_report_files(default_account_reports_dir(settings))
+    acc_dir = default_account_reports_dir(settings)
+    report_index = _scan_report_html_index(reports_dir, accounts_dir=acc_dir)
+    account_report_paths = scan_account_report_paths(settings)
     strategy_meta_map = (
         strategy_meta
         if strategy_meta is not None
@@ -389,8 +387,8 @@ def build_dashboard_data(
             custom_labels=custom_cat_labels,
         )
         cat_label = sanitize_text(cat_label, ctx)
-        acc_fn = account_report_files.get(state.account_id)
-        acc_href = f"accounts/{acc_fn}" if acc_fn else None
+        acc_path = account_report_paths.get(state.account_id)
+        acc_href = rel_href(reports_dir, acc_path) if acc_path else None
         bt_info = backtest_links.get(sid)
         bt_href = str(bt_info["href"]) if isinstance(bt_info, dict) and bt_info.get("href") else None
         bt_id = str(bt_info["record_id"]) if isinstance(bt_info, dict) and bt_info.get("record_id") else None
@@ -552,10 +550,15 @@ def build_dashboard_data(
         primary_code="000852.SH",
     )
 
+    nav_hrefs = site_nav_hrefs(settings, reports_dir)
+    display_cfg = settings.report_display_config()
+
     return {
         "title": sanitize_text(title or DEFAULT_DASHBOARD_TITLE, ctx),
         "generated_at": now_dt.isoformat(),
         "latest_day": latest_day,
+        "nav_hrefs": nav_hrefs,
+        "hide_technical_ids": display_cfg.hide_technical_ids,
         "summary": {
             "accounts_count": len(accounts),
             "active_accounts_count": sum(1 for a in accounts if a["is_active"]),
@@ -778,7 +781,12 @@ def _report_link_html(filename: str | None, *, allow_href: bool, label: str = "�
     return f'<span class="badge">{_esc(filename)}</span>'
 
 
-def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = True) -> str:
+def render_dashboard_html(
+    data: dict[str, Any],
+    *,
+    allow_report_links: bool = True,
+    hide_technical_ids: bool | None = None,
+) -> str:
     """将聚合后的私人看板数据渲染为单文件离线 HTML（零外链，禁用 JS 仍完整可读）。"""
     title = str(data["title"])
     generated_at = _fmt_dt(str(data["generated_at"]))
@@ -790,21 +798,39 @@ def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = Tr
     obs = data["observation_reviews"]
     runs = data["runs"]
     catalog = data["strategy_catalog"]
+    hide_ids = (
+        bool(data.get("hide_technical_ids"))
+        if hide_technical_ids is None
+        else bool(hide_technical_ids)
+    )
+    raw_nav = data.get("nav_hrefs") if isinstance(data.get("nav_hrefs"), Mapping) else {}
+    home_href = str(raw_nav.get("home_href") or "../index.html")
+    backtest_href = str(raw_nav.get("backtest_href") or "../data/backtests/index.html")
+    paper_href = str(raw_nav.get("paper_href") or DEFAULT_DASHBOARD_FILENAME)
 
     site_nav_html = (
         render_site_nav(
-            "../",
+            "",
             active="paper",
-            breadcrumbs=(("总览入口", "../index.html"), ("模拟盘中心", None)),
+            breadcrumbs=(("总览入口", home_href), ("模拟盘中心", None)),
+            home_href=home_href,
+            backtest_href=backtest_href,
+            paper_href=paper_href,
         )
         if allow_report_links
         else ""
     )
 
-    strat_options = "".join(
-        f'<option value="{_esc(c["strategy_id"])}">{_esc(c["strategy_name"])} ({_esc(c["strategy_id"])})</option>'
-        for c in catalog
-    )
+    if hide_ids:
+        strat_options = "".join(
+            f'<option value="{_esc(c["strategy_id"])}">{_esc(c["strategy_name"])}</option>'
+            for c in catalog
+        )
+    else:
+        strat_options = "".join(
+            f'<option value="{_esc(c["strategy_id"])}">{_esc(c["strategy_name"])} ({_esc(c["strategy_id"])})</option>'
+            for c in catalog
+        )
 
     # 1. 多策略归一化净值对比曲线（可交互 SVG + 宽基基准叠加 + 默认聚焦活跃≥2日策略）
     nav_accounts = [a for a in accounts if a.get("nav_history")]
@@ -1024,10 +1050,12 @@ def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = Tr
 
         acc_href = a.get("account_report_href") if allow_report_links else None
         bt_href = a.get("latest_backtest_href") if allow_report_links else None
+        acc_tech_tip = f"{a['strategy_id']} · v{a['strategy_version']}"
         if acc_href:
-            name_html = f'<a class="strat-link" href="{_esc(acc_href)}" title="进入单策略累计模拟盘报告">{_esc(a["strategy_name"])}</a>'
+            link_tip = f"进入单策略累计模拟盘报告（{acc_tech_tip}）" if hide_ids else "进入单策略累计模拟盘报告"
+            name_html = f'<a class="strat-link" href="{_esc(acc_href)}" title="{_esc(link_tip)}">{_esc(a["strategy_name"])}</a>'
         else:
-            name_html = f'<strong>{_esc(a["strategy_name"])}</strong>'
+            name_html = f'<strong title="{_esc(acc_tech_tip)}">{_esc(a["strategy_name"])}</strong>' if hide_ids else f'<strong>{_esc(a["strategy_name"])}</strong>'
 
         action_parts: list[str] = []
         if acc_href:
@@ -1042,11 +1070,15 @@ def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = Tr
             else '<span class="muted small">未导出</span>'
         )
         search_txt = f"{a['strategy_id']} {a['strategy_name']} {a['strategy_version']} {cat_code} {cat_label}"
+        acc_name_cell = (
+            f'<td title="{_esc(acc_tech_tip)}">{name_html}{badge_html}</td>'
+            if hide_ids
+            else f'<td>{name_html}{badge_html}<div class="sub-line"><code>{_esc(a["strategy_id"])}</code> · v{_esc(a["strategy_version"])}</div></td>'
+        )
         acc_rows_html.append(
             f'<tr{row_cls} data-acc-row="1" data-activity="{_esc(a.get("activity_state") or "idle")}" '
             f'data-category="{_esc(cat_code)}" data-search="{_esc(search_txt)}">'
-            f'<td>{name_html}{badge_html}'
-            f'<div class="sub-line"><code>{_esc(a["strategy_id"])}</code> · v{_esc(a["strategy_version"])}</div></td>'
+            f'{acc_name_cell}'
             f'<td>{_esc(a["last_trading_day"] or "—")}<div class="sub-line">盯市：{_esc(a["latest_nav_day"] or "未盯市")}</div></td>'
             f'<td class="num">{_esc(_fmt_yuan(a["cash_cents"]))}<div class="sub-line">初始：{_esc(_fmt_yuan(a["initial_cash_cents"]))}</div></td>'
             f'<td class="num">{_esc(_fmt_yuan(a["cost_basis_total_cents"]))}<div class="sub-line">{_esc(pos_txt)}</div></td>'
@@ -1068,6 +1100,7 @@ def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = Tr
             if idle_cnt > 0
             else ""
         )
+        acc_search_placeholder = "搜索策略名或分类..." if hide_ids else "搜索策略名、ID 或分类..."
         accounts_table_html = (
             '<div class="toolbar">'
             '<div class="view-switch" role="group" aria-label="模拟账户活跃视图筛选">'
@@ -1075,7 +1108,7 @@ def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = Tr
             f'<button type="button" class="view-btn active" data-acc-view="all" aria-pressed="true">全部 · 含空仓归档 ({len(accounts)})</button>'
             f'{idle_btn}'
             '</div>'
-            '<input id="acc-search" type="search" placeholder="搜索策略名、ID 或分类...">'
+            f'<input id="acc-search" type="search" placeholder="{_esc(acc_search_placeholder)}">'
             + (f'<select id="acc-cat-filter" aria-label="策略分类筛选"><option value="">全部分类</option>{cat_opts}</select>' if len(acc_cats) > 1 else "")
             + '<button type="button" class="btn-reset" id="acc-reset">重置</button>'
             '<span class="count-pill" id="acc-count" role="status" aria-live="polite"></span>'
@@ -1115,9 +1148,14 @@ def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = Tr
         kind_val = "locked" if p["locked_today_shares"] > 0 else "sellable"
         wt_str = f"{p['cost_weight_pct']:.2f}%" if p["cost_weight_pct"] is not None else "—"
         search_txt = f"{p['strategy_id']} {p['strategy_name']} {p['symbol']} {p['stock_name']}"
+        pos_strat_cell = (
+            f'<td title="{_esc(p["strategy_id"])} · v{_esc(p["strategy_version"])}"><strong>{_esc(p["strategy_name"])}</strong>{badge_str}</td>'
+            if hide_ids
+            else f'<td><strong>{_esc(p["strategy_name"])}</strong>{badge_str}<div class="sub-line"><code>{_esc(p["strategy_id"])}</code></div></td>'
+        )
         pos_rows_html.append(
             f'<tr{row_cls} data-item="1" data-strategy="{_esc(p["strategy_id"])}" data-kind="{kind_val}" data-search="{_esc(search_txt)}">'
-            f'<td><strong>{_esc(p["strategy_name"])}</strong>{badge_str}<div class="sub-line"><code>{_esc(p["strategy_id"])}</code></div></td>'
+            f'{pos_strat_cell}'
             f'<td><code>{_esc(p["symbol"])}</code> {_esc(p["stock_name"])}</td>'
             f'<td class="num">{p["total_shares"]:,} 股<div class="sub-line">可卖 {p["sellable_shares"]:,} · 锁 {p["locked_today_shares"]:,}</div></td>'
             f'<td>{t1_badge}</td>'
@@ -1163,10 +1201,15 @@ def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = Tr
             shares_txt = f"{t['filled_shares']:,} 股"
         pnl_txt = _fmt_yuan(t["realized_pnl_delta_cents"], signed=True) if t["realized_pnl_delta_cents"] else "—"
         search_txt = f"{t['trading_day']} {t['strategy_id']} {t['strategy_name']} {t['symbol']} {t['stock_name']} {t['detail']}"
+        trade_strat_cell = (
+            f'<td title="{_esc(t["strategy_id"])} · v{_esc(t["strategy_version"])}"><strong>{_esc(t["strategy_name"])}</strong></td>'
+            if hide_ids
+            else f'<td><strong>{_esc(t["strategy_name"])}</strong><div class="sub-line"><code>{_esc(t["strategy_id"])}</code></div></td>'
+        )
         trade_rows_html.append(
             f'<tr data-item="1" data-strategy="{_esc(t["strategy_id"])}" data-kind="{kind_val}" data-search="{_esc(search_txt)}">'
             f'<td class="small">{_esc(t["trading_day"])}<div class="sub-line">{_esc(_fmt_dt(t["timestamp"])[11:])}</div></td>'
-            f'<td><strong>{_esc(t["strategy_name"])}</strong><div class="sub-line"><code>{_esc(t["strategy_id"])}</code></div></td>'
+            f'{trade_strat_cell}'
             f'<td>{act_badge}</td>'
             f'<td><code>{_esc(t["symbol"])}</code> {_esc(t["stock_name"])}</td>'
             f'<td class="num">{_esc(shares_txt)}<div class="sub-line">原价：{_esc(_fmt_price(t["raw_price"]))}</div></td>'
@@ -1226,9 +1269,14 @@ def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = Tr
                     pend = int(hs.get("pending_count", 0))
                     cells.append(f'<td class="num muted small">待到达 {pend}</td>')
             trig = f"{s_obs['trigger_rate_pct']:.1f}%" if s_obs.get("trigger_rate_pct") is not None else "—"
+            obs_strat_cell = (
+                f'<td title="{_esc(s_obs["strategy_id"])}"><strong>{_esc(s_obs["strategy_name"])}</strong></td>'
+                if hide_ids
+                else f'<td><strong>{_esc(s_obs["strategy_name"])}</strong><div class="sub-line"><code>{_esc(s_obs["strategy_id"])}</code></div></td>'
+            )
             strat_obs_rows.append(
                 "<tr>"
-                f'<td><strong>{_esc(s_obs["strategy_name"])}</strong><div class="sub-line"><code>{_esc(s_obs["strategy_id"])}</code></div></td>'
+                f'{obs_strat_cell}'
                 f'<td class="num">{s_obs["reviewed_runs_count"]} / {s_obs["total_runs_count"]}</td>'
                 f'<td class="num">{_esc(trig)}</td>'
                 f'{"".join(cells)}'
@@ -1254,21 +1302,32 @@ def render_dashboard_html(data: dict[str, Any], *, allow_report_links: bool = Tr
         if r["insufficient_count"] > 0:
             cand_summary += f" / 缺证 {r['insufficient_count']}"
         search_txt = f"{r['as_of_date']} {r['strategy_id']} {r['strategy_name']} {r['run_id']} {r['stage_label']}"
+        run_strat_cell = (
+            f'<td title="{_esc(r["strategy_id"])} · v{_esc(r["strategy_version"])}"><strong>{_esc(r["strategy_name"])}</strong></td>'
+            if hide_ids
+            else f'<td><strong>{_esc(r["strategy_name"])}</strong><div class="sub-line"><code>{_esc(r["strategy_id"])}</code> · v{_esc(r["strategy_version"])}</div></td>'
+        )
+        run_id_cell = (
+            f'<code title="完整归档编号：{_esc(r["run_id"])}">{_esc(short_batch_id(r["run_id"]))}</code>'
+            if hide_ids
+            else f'<code>{_esc(r["run_id"])}</code>'
+        )
         run_rows_html.append(
             f'<tr data-item="1" data-strategy="{_esc(r["strategy_id"])}" data-kind="{_esc(r["stage"])}" data-search="{_esc(search_txt)}">'
             f'<td class="small">{_esc(r["as_of_date"])}<div class="sub-line">{_esc(_fmt_dt(r["archived_at"])[11:])}</div></td>'
             f'<td>{stage_badge}</td>'
-            f'<td><strong>{_esc(r["strategy_name"])}</strong><div class="sub-line"><code>{_esc(r["strategy_id"])}</code> · v{_esc(r["strategy_version"])}</div></td>'
+            f'{run_strat_cell}'
             f'<td class="small">{_esc(cand_summary)}<div class="sub-line">共 {r["candidates_count"]} 只 · 缺口 {r["gap_count"]} 项</div></td>'
-            f'<td class="small"><code>{_esc(r["run_id"])}</code></td>'
+            f'<td class="small">{run_id_cell}</td>'
             f'<td>{_report_link_html(r["report_filename"], allow_href=allow_report_links, label="打开研报")}</td>'
             "</tr>"
         )
     if run_rows_html:
+        runs_search_placeholder = "日期、策略或批次码..." if hide_ids else "日期、策略或 run_id..."
         runs_html = (
             '<div class="toolbar">'
             '<label class="filter-lbl" for="runs-search">搜索</label>'
-            '<input id="runs-search" type="search" data-filter="runs-table" placeholder="日期、策略或 run_id...">'
+            f'<input id="runs-search" type="search" data-filter="runs-table" placeholder="{_esc(runs_search_placeholder)}">'
             f'<select data-strategy-filter="runs-table"><option value="">全部策略</option>{strat_options}</select>'
             '<select data-kind-filter="runs-table"><option value="">全部阶段</option><option value="confirm">交易前复核</option><option value="draft">盘后初选</option></select>'
             '<button type="button" class="btn-reset" data-reset-filter="runs-table">清空</button>'
@@ -1452,6 +1511,12 @@ def export_dashboard(
         raise ReportError("本机总览看板防泄漏自检未通过，已中止导出: " + "；".join(leaks))
 
     _atomic_write_text(dest, html_text)
+    resolved_root = settings.root.expanduser().resolve()
+    rel_from_root = (
+        rel_href(resolved_root, dest.resolve())
+        if resolved_root in dest.resolve().parents
+        else None
+    )
     summary = data["summary"]
     return ExportedDashboard(
         html_path=dest,
@@ -1463,4 +1528,5 @@ def export_dashboard(
         runs_count=int(summary["total_runs_count"]),
         reports_linked_count=int(summary["reports_linked_count"]),
         dashboard_data=data,
+        rel_path=rel_from_root,
     )

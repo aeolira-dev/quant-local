@@ -45,6 +45,17 @@ from report.charts import (
     render_line_chart_svg,
 )
 from report.html_renderer import EVENT_TYPE_LABELS
+from report.report_index import (
+    META_ACCOUNT_ID_NAME,
+    extract_html_meta,
+    load_report_index,
+    record_account_report,
+    resolve_account_report_target_path,
+    scan_account_report_paths,
+    scan_account_reports,
+    scan_run_reports,
+    short_batch_id,
+)
 from report.sanitize import (
     ReportError,
     build_sanitize_context,
@@ -65,6 +76,7 @@ from report.site_nav import (
     rel_href,
     render_site_nav,
     resolve_category_display,
+    site_nav_hrefs,
 )
 
 PRIVATE_ACCOUNT_REPORT_DISCLAIMER = (
@@ -224,38 +236,45 @@ def align_paper_benchmark_curves(
 
 
 def default_account_reports_dir(settings: Settings) -> Path:
-    """返回默认单策略累计模拟盘报告目录 `<private>/reports/accounts`。"""
-    return (settings.path("reports") / "accounts").expanduser().resolve()
+    """返回默认单策略累计模拟盘报告目录 `<reports_dir>/<accounts_subdir>`。"""
+    cfg = settings.report_display_config()
+    return (settings.path("reports") / Path(*cfg.accounts_subdir.split("/"))).expanduser().resolve()
 
 
-def scan_account_report_files(accounts_dir: Path) -> dict[str, str]:
-    """扫描 `<private>/reports/accounts/`，返回 `account_id -> 相对文件名` 映射。"""
-    if not accounts_dir.is_dir():
-        return {}
+def scan_account_report_files(
+    accounts_dir: Path,
+    *,
+    reports_dir: Path | None = None,
+) -> dict[str, str]:
+    """扫描账户累计报告目录，优先读取 `.report_index.json`，缺失时回退 `<meta>` 与传统 `{account_id}.html`。"""
+    res_acc = accounts_dir.expanduser().resolve()
+    eff_reports = (reports_dir or res_acc.parent).expanduser().resolve()
     out: dict[str, str] = {}
-    for entry in sorted(accounts_dir.iterdir(), key=lambda p: p.name):
-        if not entry.is_file() or entry.name.startswith(".") or entry.suffix.lower() != ".html":
-            continue
-        out[entry.stem] = entry.name
+    if eff_reports.is_dir():
+        rel_from_reports = scan_account_reports(eff_reports, accounts_dir=res_acc)
+        for aid, rel_r in rel_from_reports.items():
+            target = (eff_reports / rel_r).resolve()
+            if res_acc in target.parents:
+                rel_a = rel_href(res_acc, target)
+                if rel_a and not rel_a.startswith("../"):
+                    out[aid] = rel_a
+    if res_acc.is_dir():
+        for entry in sorted(res_acc.iterdir(), key=lambda p: p.name):
+            if not entry.is_file() or entry.name.startswith(".") or entry.suffix.lower() != ".html":
+                continue
+            meta_aid = extract_html_meta(entry, META_ACCOUNT_ID_NAME)
+            aid = meta_aid or entry.stem
+            if aid and aid not in out:
+                out[aid] = entry.name
     return out
 
 
-def _scan_run_report_filenames(reports_dir: Path) -> dict[str, str]:
-    if not reports_dir.is_dir():
-        return {}
-    best: dict[str, tuple[int, str]] = {}
-    for entry in sorted(reports_dir.iterdir(), key=lambda p: p.name):
-        if not entry.is_file() or entry.suffix.lower() != ".html" or entry.name == "dashboard.html":
-            continue
-        m = _REPORT_REV_RE.match(entry.name)
-        if not m:
-            continue
-        rid = m.group("run_id")
-        rev = int(m.group("rev")) if m.group("rev") else 1
-        prev = best.get(rid)
-        if prev is None or rev >= prev[0]:
-            best[rid] = (rev, entry.name)
-    return {rid: fn for rid, (_, fn) in best.items()}
+def _scan_run_report_filenames(
+    reports_dir: Path,
+    *,
+    accounts_dir: Path | None = None,
+) -> dict[str, str]:
+    return scan_run_reports(reports_dir, accounts_dir=accounts_dir)
 
 
 def _ensure_tz(dt: datetime | None) -> datetime:
@@ -311,6 +330,7 @@ class ExportedAccountReport:
     positions_count: int
     trades_count: int
     runs_count: int
+    rel_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为摘要字典。"""
@@ -320,7 +340,7 @@ class ExportedAccountReport:
             "strategy_version": self.strategy_version,
             "html_path": str(self.html_path),
             "html_filename": self.html_filename,
-            "rel_path": f"reports/accounts/{self.html_filename}",
+            "rel_path": self.rel_path or f"reports/accounts/{self.html_filename}",
             "generated_at": self.generated_at.isoformat(),
             "positions_count": self.positions_count,
             "trades_count": self.trades_count,
@@ -354,11 +374,12 @@ def build_account_report_data(
     events: list[LedgerEvent] = load_account_events(settings, strategy_id, strategy_version)
 
     reports_dir = settings.path("reports").expanduser().resolve()
-    eff_acc_dir = (report_dir or default_account_reports_dir(settings)).expanduser().resolve()
+    default_acc_dir = default_account_reports_dir(settings)
+    eff_acc_dir = (report_dir or default_acc_dir).expanduser().resolve()
     eff_run_report_map = (
         run_report_map
         if run_report_map is not None
-        else _scan_run_report_filenames(reports_dir)
+        else _scan_run_report_filenames(reports_dir, accounts_dir=default_acc_dir)
     )
 
     all_runs = [
@@ -553,6 +574,9 @@ def build_account_report_data(
         primary_code=primary_bench_code,
     )
 
+    nav_hrefs = site_nav_hrefs(settings, eff_acc_dir)
+    display_cfg = settings.report_display_config()
+
     return {
         "account_id": state.account_id,
         "strategy_id": state.strategy_id,
@@ -592,6 +616,8 @@ def build_account_report_data(
         "observations": obs_summary,
         "runs": run_rows,
         "latest_backtest": dict(bt_info) if isinstance(bt_info, Mapping) else None,
+        "nav_hrefs": nav_hrefs,
+        "hide_technical_ids": display_cfg.hide_technical_ids,
     }
 
 
@@ -674,26 +700,40 @@ def render_account_report_html(
     data: Mapping[str, Any],
     *,
     include_site_nav: bool = True,
+    hide_technical_ids: bool | None = None,
 ) -> str:
     """将单策略累计模拟盘数据渲染为单文件离线 HTML（零外链，本机自查版）。"""
     sname = str(data["strategy_name"])
     sid = str(data["strategy_id"])
     sver = str(data["strategy_version"])
+    account_id = str(data.get("account_id") or f"{sid}__v{sver}")
     title = f"单策略累计模拟盘报告 · {sname} v{sver}"
     bt = data.get("latest_backtest") if isinstance(data.get("latest_backtest"), Mapping) else None
+    hide_ids = (
+        bool(data.get("hide_technical_ids"))
+        if hide_technical_ids is None
+        else bool(hide_technical_ids)
+    )
+    raw_nav = data.get("nav_hrefs") if isinstance(data.get("nav_hrefs"), Mapping) else {}
+    home_href = str(raw_nav.get("home_href") or "../../index.html")
+    backtest_href = str(raw_nav.get("backtest_href") or "../../data/backtests/index.html")
+    paper_href = str(raw_nav.get("paper_href") or "../dashboard.html")
 
-    extra_links: list[tuple[str, str]] = [("← 返回模拟盘总览", "../dashboard.html")]
+    extra_links: list[tuple[str, str]] = [("← 返回模拟盘总览", paper_href)]
     if bt and bt.get("href"):
         extra_links.append(("对照最新历史回测报告 →", str(bt["href"])))
     nav_html = (
         render_site_nav(
-            "../../",
+            "",
             active="paper",
             breadcrumbs=(
-                ("模拟盘中心", "../dashboard.html"),
+                ("模拟盘中心", paper_href),
                 (f"{sname} v{sver}", None),
             ),
             extra_links=extra_links,
+            home_href=home_href,
+            backtest_href=backtest_href,
+            paper_href=paper_href,
         )
         if include_site_nav
         else ""
@@ -986,18 +1026,24 @@ def render_account_report_html(
                 else '<span class="muted small">未导出</span>'
             )
             search_s = f"{r['as_of_date']} {r['run_id']} {r['stage_label']}"
+            run_id_cell = (
+                f'<code title="完整归档编号：{_esc(r["run_id"])}">{_esc(short_batch_id(r["run_id"]))}</code>'
+                if hide_ids
+                else f'<code>{_esc(r["run_id"])}</code>'
+            )
             run_rows_html.append(
                 f'<tr data-item="1" data-kind="{_esc(r["stage"])}" data-search="{_esc(search_s)}">'
                 f'<td class="small">{_esc(r["as_of_date"])}<div class="sub-line">{_esc(_fmt_dt(r["archived_at"])[11:])}</div></td>'
                 f'<td>{stg_badge}</td>'
                 f'<td class="small">{_esc(cand_s)}<div class="sub-line">共 {r["candidates_count"]} 只 · 缺口 {r["gap_count"]} 项</div></td>'
-                f'<td class="small"><code>{_esc(r["run_id"])}</code></td>'
+                f'<td class="small">{run_id_cell}</td>'
                 f'<td>{rep_cell}</td></tr>'
             )
+        run_search_placeholder = "日期或批次码..." if hide_ids else "日期或 run_id..."
         runs_html = (
             '<div class="toolbar">'
             '<label class="filter-lbl" for="acc-run-q">检索</label>'
-            '<input id="acc-run-q" type="search" data-filter="acc-runs-table" placeholder="日期或 run_id...">'
+            f'<input id="acc-run-q" type="search" data-filter="acc-runs-table" placeholder="{_esc(run_search_placeholder)}">'
             '<select data-kind-filter="acc-runs-table"><option value="">全部阶段</option><option value="confirm">交易前复核</option><option value="draft">盘后初选</option></select>'
             '<button type="button" class="btn-reset" data-reset-filter="acc-runs-table">清空</button>'
             '<span class="count-pill" data-count="acc-runs-table"></span>'
@@ -1026,17 +1072,18 @@ def render_account_report_html(
             f'<div class="bt-compare-card"><div class="v">{_fmt_pct_span(bt_ex)}</div><div class="k">相对 {_esc(bt.get("benchmark_name") or "基准")} 年化超额</div></div>'
             '</div>'
             f'<p style="margin-top:10px"><a class="btn-link" href="{_esc(bt["href"])}">打开该策略最新历史回测报告 →</a>'
-            + (' <a class="btn-link" href="../../data/backtests/index.html" style="margin-left:8px">前往历史回测中心</a>' if include_site_nav else "")
+            + (f' <a class="btn-link" href="{_esc(backtest_href)}" style="margin-left:8px">前往历史回测中心</a>' if include_site_nav else "")
             + "</p>"
         )
     else:
         hub_hint = (
-            '或前往 <a href="../../data/backtests/index.html">历史回测中心</a> 查看全部策略。'
+            f'或前往 <a href="{_esc(backtest_href)}">历史回测中心</a> 查看全部策略。'
             if include_site_nav
             else "。"
         )
+        sid_ref_html = f"<b>{_esc(sname)}</b>" if hide_ids else f"<code>{_esc(sid)}</code>"
         bt_html = (
-            '<div class="empty">当前尚未检索到与 <code>' + _esc(sid) + '</code> 匹配的已导出历史回测报告；'
+            f'<div class="empty">当前尚未检索到与 {sid_ref_html} 匹配的已导出历史回测报告；'
             f'可通过 <code>backtest report --backfill-missing</code> 补导{hub_hint}</div>'
         )
 
@@ -1069,11 +1116,15 @@ def render_account_report_html(
             '<div class="k">相对中证1000 / 沪深300 累计超额（尚无日终盯市快照）</div></div>'
         )
 
+    hero_h1_title = f' title="策略编号：{_esc(sid)} · 账户：{_esc(account_id)}"' if hide_ids else ""
+    hero_sid_prefix = "" if hide_ids else f'策略编号：<code>{_esc(sid)}</code> ｜ '
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="{META_ACCOUNT_ID_NAME}" content="{_esc(account_id)}">
 <title>{_esc(title)}</title>
 <style>
 {_SITE_CSS}
@@ -1089,9 +1140,9 @@ def render_account_report_html(
       <span class="pill-local">本机自查版 · 含绝对资金与持仓明细 · 严禁直接对外发布</span>
       <span class="pill-safe">{_esc(data['activity_label'])}</span>
     </div>
-    <h1>{_esc(sname)} <span class="small" style="font-weight:600;opacity:.85">v{_esc(sver)}</span></h1>
+    <h1{hero_h1_title}>{_esc(sname)} <span class="small" style="font-weight:600;opacity:.85">v{_esc(sver)}</span></h1>
     <div class="meta">
-      策略编号：<code>{_esc(sid)}</code> ｜ 分类：<b>{_esc(data['category_label'])}</b> ｜ 上线首日：<b>{_esc(data.get('launch_day') or '—')}</b> ｜ 最近活动：<b>{_esc(data.get('last_trading_day') or '—')}</b> ｜ 最新盯市：<b>{_esc(data.get('latest_nav_day') or '未盯市')}</b> ｜ 刷新时刻：<b>{_esc(_fmt_dt(str(data['generated_at'])))}</b>
+      {hero_sid_prefix}分类：<b>{_esc(data['category_label'])}</b> ｜ 上线首日：<b>{_esc(data.get('launch_day') or '—')}</b> ｜ 最近活动：<b>{_esc(data.get('last_trading_day') or '—')}</b> ｜ 最新盯市：<b>{_esc(data.get('latest_nav_day') or '未盯市')}</b> ｜ 刷新时刻：<b>{_esc(_fmt_dt(str(data['generated_at'])))}</b>
     </div>
     <div class="hero-banner">
       <strong>隐私与实盘边界声明：</strong>{_esc(PRIVATE_ACCOUNT_REPORT_DISCLAIMER)}
@@ -1160,6 +1211,33 @@ def render_account_report_html(
 """
 
 
+def _collect_account_strategy_names(
+    settings: Settings,
+    raw_accounts: Sequence[Mapping[str, Any]],
+    strategy_meta_map: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, str]:
+    names: dict[str, str] = {}
+    if isinstance(strategy_meta_map, Mapping):
+        for sid_k, sm in strategy_meta_map.items():
+            if isinstance(sm, Mapping) and sm.get("name"):
+                names[str(sid_k)] = str(sm["name"])
+    for item in raw_accounts:
+        sid = str(item.get("strategy_id") or "").strip()
+        if not sid or sid in names:
+            continue
+        runs = list_runs(settings, strategy_id=sid)
+        for row in runs:
+            try:
+                plan = load_run(settings, str(row["run_id"])).plan
+                if plan.strategy_name:
+                    names[sid] = plan.strategy_name
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        names.setdefault(sid, sid)
+    return names
+
+
 def export_account_report(
     settings: Settings,
     strategy_id: str,
@@ -1174,18 +1252,22 @@ def export_account_report(
     multifactor_studies: Sequence[Mapping[str, Any]] | None = None,
     run_report_map: Mapping[str, str] | None = None,
     benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    all_accounts: Sequence[Mapping[str, Any]] | None = None,
+    strategy_names_map: Mapping[str, str] | None = None,
 ) -> ExportedAccountReport:
-    """生成并原子落盘单策略累计模拟盘离线 HTML 报告（`<private>/reports/accounts/<account_id>.html`）。"""
+    """生成并原子落盘单策略累计模拟盘离线 HTML 报告（支持易读文件名与 `.report_index.json` 登记）。"""
     now_dt = _ensure_tz(now)
     acc_id = account_id_for(strategy_id, strategy_version)
+    reports_dir = settings.path("reports").expanduser().resolve()
     default_dir = default_account_reports_dir(settings)
     if output_path is not None:
-        dest = Path(output_path).expanduser().resolve()
-        if dest == SOURCE_ROOT or SOURCE_ROOT in dest.parents:
-            raise ReportError(f"隔离红线拦截：严禁将模拟盘报告写入源码仓库: {dest.name}")
+        explicit_dest = Path(output_path).expanduser().resolve()
+        if explicit_dest == SOURCE_ROOT or SOURCE_ROOT in explicit_dest.parents:
+            raise ReportError(f"隔离红线拦截：严禁将模拟盘报告写入源码仓库: {explicit_dest.name}")
+        target_parent = explicit_dest.parent
     else:
-        dest = default_dir / f"{acc_id}.html"
-    is_default_dir = dest.parent.resolve() == default_dir.resolve()
+        explicit_dest = None
+        target_parent = default_dir
 
     data = build_account_report_data(
         settings,
@@ -1198,9 +1280,36 @@ def export_account_report(
         backtests=backtests,
         multifactor_studies=multifactor_studies,
         run_report_map=run_report_map,
-        report_dir=dest.parent,
+        report_dir=target_parent,
         benchmark_bars_by_code=benchmark_bars_by_code,
     )
+
+    if explicit_dest is not None:
+        dest = explicit_dest
+    else:
+        eff_all_accounts = all_accounts
+        eff_names_map = strategy_names_map
+        if settings.report_display_config().filename_style == "readable":
+            if eff_all_accounts is None:
+                eff_all_accounts = list_accounts(settings)
+            if eff_names_map is None:
+                all_meta = get_strategy_meta_from_provider(settings)
+                eff_names_map = _collect_account_strategy_names(
+                    settings,
+                    eff_all_accounts,
+                    strategy_meta_map=all_meta if isinstance(all_meta, Mapping) else None,
+                )
+        dest = resolve_account_report_target_path(
+            settings,
+            strategy_id,
+            strategy_version,
+            strategy_name=str(data["strategy_name"]),
+            all_accounts=eff_all_accounts,
+            strategy_names_map=eff_names_map,
+        )
+
+    is_default_dir = dest.parent.resolve() == default_dir.resolve()
+    in_reports_tree = dest.parent.resolve() == reports_dir or reports_dir in dest.resolve().parents
     html_text = render_account_report_html(data, include_site_nav=is_default_dir)
 
     ctx = build_sanitize_context(settings, include_account_amounts=True)
@@ -1208,7 +1317,31 @@ def export_account_report(
     if leaks:
         raise ReportError(f"单策略模拟盘报告 ({acc_id}) 防泄漏自检未通过，已中止导出: " + "；".join(leaks))
 
+    prev_indexed_path: Path | None = None
+    if in_reports_tree:
+        idx = load_report_index(reports_dir)
+        prev_rel = idx["accounts"].get(acc_id)
+        if prev_rel:
+            prev_cand = (reports_dir / prev_rel).resolve()
+            if prev_cand != dest.resolve() and prev_cand.is_file() and prev_cand.parent == default_dir:
+                if extract_html_meta(prev_cand, META_ACCOUNT_ID_NAME) == acc_id:
+                    prev_indexed_path = prev_cand
+
     _atomic_write_text(dest, html_text)
+    if in_reports_tree:
+        record_account_report(reports_dir, acc_id, dest)
+        if prev_indexed_path is not None:
+            try:
+                prev_indexed_path.unlink()
+            except OSError:
+                pass
+
+    resolved_root = settings.root.expanduser().resolve()
+    rel_from_root = (
+        rel_href(resolved_root, dest.resolve())
+        if resolved_root in dest.resolve().parents
+        else None
+    )
     return ExportedAccountReport(
         account_id=acc_id,
         strategy_id=strategy_id,
@@ -1219,6 +1352,7 @@ def export_account_report(
         positions_count=int(data["positions_count"]),
         trades_count=len(data["trades"]),
         runs_count=len(data["runs"]),
+        rel_path=rel_from_root,
     )
 
 
@@ -1232,34 +1366,53 @@ def export_all_account_reports(
     account_keys: Sequence[tuple[str, str]] | None = None,
     benchmark_bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> list[ExportedAccountReport]:
-    """批量或增量只读刷新前向模拟账户的单策略累计模拟盘报告（account_keys 非空时仅重绘命中账户及缺失 HTML）。"""
+    """批量或增量只读刷新前向模拟账户的单策略累计模拟盘报告（account_keys 非空时仅重绘命中账户及缺失/改名 HTML）。"""
     now_dt = _ensure_tz(now)
     acc_dir = default_account_reports_dir(settings)
     raw_accounts = list_accounts(settings)
+    if not raw_accounts:
+        return []
+
+    eff_meta = strategy_meta_map if strategy_meta_map is not None else get_strategy_meta_from_provider(settings)
+    names_map = _collect_account_strategy_names(
+        settings,
+        raw_accounts,
+        strategy_meta_map=eff_meta if isinstance(eff_meta, Mapping) else None,
+    )
     if account_keys is None:
         targets = raw_accounts
     else:
         key_set = {(str(s), str(v)) for s, v in account_keys}
-        targets = [
-            item
-            for item in raw_accounts
-            if (str(item["strategy_id"]), str(item["strategy_version"])) in key_set
-            or not (
-                acc_dir
-                / f"{account_id_for(str(item['strategy_id']), str(item['strategy_version']))}.html"
-            ).is_file()
-        ]
+        existing_paths = scan_account_report_paths(settings)
+        targets = []
+        for item in raw_accounts:
+            sid = str(item["strategy_id"])
+            sver = str(item["strategy_version"])
+            aid = account_id_for(sid, sver)
+            expected_dest = resolve_account_report_target_path(
+                settings,
+                sid,
+                sver,
+                strategy_name=names_map.get(sid, sid),
+                all_accounts=raw_accounts,
+                strategy_names_map=names_map,
+            ).resolve()
+            cur_path = existing_paths.get(aid)
+            if (sid, sver) in key_set or cur_path is None or cur_path != expected_dest or not expected_dest.is_file():
+                targets.append(item)
     if not targets:
         return []
 
-    eff_meta = strategy_meta_map if strategy_meta_map is not None else get_strategy_meta_from_provider(settings)
     bt_links = find_latest_backtest_links_by_strategy(
         settings,
         from_dir=acc_dir,
         backtests=backtests,
         multifactor_studies=multifactor_studies,
     )
-    run_report_map = _scan_run_report_filenames(settings.path("reports").expanduser().resolve())
+    run_report_map = _scan_run_report_filenames(
+        settings.path("reports").expanduser().resolve(),
+        accounts_dir=acc_dir,
+    )
 
     exported: list[ExportedAccountReport] = []
     for item in targets:
@@ -1278,6 +1431,8 @@ def export_all_account_reports(
                 latest_backtest_resolved=True,
                 run_report_map=run_report_map,
                 benchmark_bars_by_code=benchmark_bars_by_code,
+                all_accounts=raw_accounts,
+                strategy_names_map=names_map,
             )
         )
     return exported

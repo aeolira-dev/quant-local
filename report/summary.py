@@ -12,6 +12,7 @@ from report.builder import (
     ReportBundle,
     is_empty_confirm_without_blocking_gaps,
 )
+from report.report_index import short_batch_id
 
 
 def _fmt_price(val: float | None) -> str:
@@ -44,11 +45,27 @@ def _candidate_intercept_label(cand: object) -> str:
     return _truncate_text(str(getattr(cand, "summary", "") or "未达条件"), 36)
 
 
+def _safe_report_display_path(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.startswith(("/", "\\", "~")) or "://" in text or (len(text) >= 2 and text[1] == ":"):
+        return Path(text).name
+    normalized = text.replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return Path(text).name
+    return "/".join(parts)
+
+
 def render_chat_summary(
     bundle: ReportBundle,
     *,
     report_filename: str | None = None,
     compact: bool = False,
+    hide_technical_ids: bool = False,
 ) -> str:
     """将 ReportBundle 渲染为适合对话框直接阅读的精简中文结论（不含本机路径与密钥）。"""
     run = bundle.run
@@ -59,18 +76,32 @@ def render_chat_summary(
     ai_desc = "0 次（纯代码规则）" if plan.ai_calls == 0 else f"{plan.ai_calls} 次"
 
     if compact:
+        strat_hdr = (
+            f"{plan.strategy_name}（v{plan.strategy_version}）"
+            if hide_technical_ids
+            else f"{plan.strategy_name}（{plan.strategy_id} v{plan.strategy_version}）"
+        )
         lines: list[str] = [
-            f"{plan.strategy_name}（{plan.strategy_id} v{plan.strategy_version}）｜"
+            f"{strat_hdr}｜"
             f"{plan.as_of_date} {stage_cn}{retro_tag}｜标的池{stats.universe_count}→候选{stats.candidate_count}"
             f"（可买{stats.action_counts.get('consider', 0)}/观望{stats.action_counts.get('watch', 0)}"
             f"/放弃{stats.action_counts.get('skip', 0)}/缺证{stats.action_counts.get('insufficient_evidence', 0)}）",
         ]
     else:
+        if hide_technical_ids:
+            overview_line = (
+                f"【运行概览】{plan.strategy_name}（v{plan.strategy_version}）｜"
+                f"{plan.as_of_date} {stage_cn}{retro_tag}｜批次 `{short_batch_id(run.run_id)}`"
+            )
+        else:
+            overview_line = (
+                f"【运行概览】{plan.strategy_name}（{plan.strategy_id} v{plan.strategy_version}）｜"
+                f"{plan.as_of_date} {stage_cn}{retro_tag}｜归档 `{run.run_id}`"
+            )
         lines = [
             bundle.verdict_headline,
             "",
-            f"【运行概览】{plan.strategy_name}（{plan.strategy_id} v{plan.strategy_version}）｜"
-            f"{plan.as_of_date} {stage_cn}{retro_tag}｜归档 `{run.run_id}`",
+            overview_line,
             f"- 覆盖统计：标的池 {stats.universe_count} 只 → 候选 {stats.candidate_count} 只"
             f"（可考虑 {stats.action_counts.get('consider', 0)} / 观察等待 {stats.action_counts.get('watch', 0)}"
             f" / 放弃 {stats.action_counts.get('skip', 0)} / 证据不足 {stats.action_counts.get('insufficient_evidence', 0)}），"
@@ -152,9 +183,10 @@ def render_chat_summary(
         lines.append("【原名单复盘（原名单价格观察，非扣费模拟账户收益）】")
         if bundle.prior_review is not None:
             pr = bundle.prior_review
+            pr_ref = short_batch_id(pr.run_id) if hide_technical_ids else pr.run_id
             if pr.horizons:
                 lines.append(
-                    f"- 对象：{pr.scope_label}（{pr.plan_date} `{pr.run_id}`，原名单 {pr.original_candidate_count} 只，修订版 r{pr.latest_revision}）"
+                    f"- 对象：{pr.scope_label}（{pr.plan_date} `{pr_ref}`，原名单 {pr.original_candidate_count} 只，修订版 r{pr.latest_revision}）"
                 )
                 for h in pr.horizons:
                     hs = pr.summary_by_horizon[h]
@@ -166,7 +198,7 @@ def render_chat_summary(
                     )
             else:
                 lines.append(
-                    f"- 对象：{pr.scope_label}（{pr.plan_date} `{pr.run_id}`，原名单 {pr.original_candidate_count} 只），尚未执行 T+N 观察复盘。"
+                    f"- 对象：{pr.scope_label}（{pr.plan_date} `{pr_ref}`，原名单 {pr.original_candidate_count} 只），尚未执行 T+N 观察复盘。"
                 )
         else:
             lines.append("- 此前交易日暂无同策略版本归档，本份为首期记录。")
@@ -183,8 +215,13 @@ def render_chat_summary(
         )
         nav_day = acc.latest_nav_day or acc.last_trading_day or "—"
         if compact:
+            compact_acct = (
+                f"{plan.strategy_name}（v{plan.strategy_version}，{nav_day}）"
+                if hide_technical_ids
+                else f"{acc.account_id}（{nav_day}）"
+            )
             lines.append(
-                f"【模拟账本】{acc.account_id}（{nav_day}）收益{ret_s}｜持仓{acc.positions_count}只｜累计成交{acc.filled_count}/拒单{acc.rejected_count}"
+                f"【模拟账本】{compact_acct}收益{ret_s}｜持仓{acc.positions_count}只｜累计成交{acc.filled_count}/拒单{acc.rejected_count}"
             )
             if acc.missing_price_symbols:
                 lines.append(f"- 缺价暂估：{', '.join(acc.missing_price_symbols[:5])}")
@@ -193,15 +230,20 @@ def render_chat_summary(
             if acc.position_ratio_pct is not None and acc.cash_ratio_pct is not None:
                 ratio_part = f"｜仓位占比 {acc.position_ratio_pct:.1f}% / 现金占比 {acc.cash_ratio_pct:.1f}%"
             redact_part = "｜个人资金绝对额已脱敏" if acc.amounts_redacted else ""
+            acct_label = (
+                f"{plan.strategy_name}（v{plan.strategy_version}）"
+                if hide_technical_ids
+                else f"账户 `{acc.account_id}`"
+            )
             if acc.has_unsettled_activity and acc.latest_nav_day is not None and acc.total_return_pct is not None:
                 lines.append(
-                    f"- 账户 `{acc.account_id}`：盘后净值截至 {acc.latest_nav_day}（累计收益 {ret_s}{ratio_part}）；"
+                    f"- {acct_label}：盘后净值截至 {acc.latest_nav_day}（累计收益 {ret_s}{ratio_part}）；"
                     f"今日（{acc.last_trading_day}）盘中已新成交（待盘后盯市更新净值）："
                     f"当前持仓 {acc.positions_count} 只｜累计成交 {acc.filled_count} 笔 / 拒单 {acc.rejected_count} 笔{redact_part}"
                 )
             else:
                 lines.append(
-                    f"- 账户 `{acc.account_id}`（截至 {nav_day}）：累计收益 {ret_s}｜持仓 {acc.positions_count} 只{ratio_part}"
+                    f"- {acct_label}（截至 {nav_day}）：累计收益 {ret_s}｜持仓 {acc.positions_count} 只{ratio_part}"
                     f"｜成交 {acc.filled_count} 笔 / 拒单 {acc.rejected_count} 笔{redact_part}"
                 )
             if acc.missing_price_symbols:
@@ -256,9 +298,9 @@ def render_chat_summary(
         else:
             lines.append("- 数据缺口：无记录条目（不代表证明上游数据源绝对完整）。")
 
-        if report_filename:
-            safe_name = Path(report_filename).name
+        safe_display = _safe_report_display_path(report_filename)
+        if safe_display:
             lines.append("")
-            lines.append(f"【离线研报】`{safe_name}`（单文件离线可读，已脱敏，不含本机路径与密钥）")
+            lines.append(f"【离线研报】`{safe_display}`（单文件离线可读，已脱敏，不含本机路径与密钥）")
 
     return "\n".join(lines)

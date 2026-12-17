@@ -9,12 +9,12 @@ import json
 import os
 from pathlib import Path
 import time as time_mod
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from core.config import Settings
 from core.market import SHANGHAI
 from core.models import ACTION_TYPES, GAP_CODES, ExitAdvice
-from ledger import account_exists, account_id_for
+from ledger import account_exists, account_id_for, list_accounts
 from report.builder import (
     ACTION_LABELS,
     EXIT_ACTION_LABELS,
@@ -27,8 +27,19 @@ from report.builder import (
     is_empty_confirm_without_blocking_gaps,
     verify_bundle_consistency,
 )
+from report.report_index import (
+    META_RUN_ID_NAME,
+    extract_html_meta,
+    load_report_index,
+    record_run_report,
+    resolve_account_report_path,
+    resolve_account_report_target_path,
+    resolve_daily_stage_label,
+    sanitize_filename_component,
+    short_batch_id,
+)
 from report.sanitize import ReportError, build_sanitize_context, find_leaks
-from report.site_nav import SITE_NAV_CSS, render_site_nav
+from report.site_nav import SITE_NAV_CSS, rel_href, render_site_nav, site_nav_hrefs
 from report.summary import render_chat_summary
 
 DATASET_LABELS: dict[str, str] = {
@@ -368,8 +379,7 @@ def _fmt_field(field: str | None) -> str:
 
 
 def _short_batch_id(run_id: str) -> str:
-    tail = run_id.rsplit("_", 1)[-1] if "_" in run_id else run_id
-    return f"#{tail}"
+    return short_batch_id(run_id)
 
 
 def _fmt_scalar_unit(val: int | float, kind: str) -> str:
@@ -416,6 +426,7 @@ class ExportedReport:
     chat_summary: str
     bundle: ReportBundle
     leaks: tuple[str, ...] = ()
+    rel_path: str | None = None
 
 
 def _esc(val: Any) -> str:
@@ -534,6 +545,10 @@ def _bar_chart(title: str, rows: list[tuple[str, int, str]], caption: str) -> st
 def _render_sec1_review_and_account(
     prior: PriorReviewData | None,
     account: AccountSummaryData | None,
+    *,
+    strategy_name: str | None = None,
+    strategy_version: str | None = None,
+    hide_technical_ids: bool = False,
 ) -> str:
     parts: list[str] = []
 
@@ -705,9 +720,17 @@ def _render_sec1_review_and_account(
             '</div>'
         )
         fees = account.fees
+        if hide_technical_ids:
+            display_acct = (
+                f"{_esc(strategy_name)} · v{_esc(strategy_version)}"
+                if strategy_name and strategy_version
+                else (_esc(strategy_name or f"v{strategy_version or ''}"))
+            )
+        else:
+            display_acct = f"<code>{_esc(account.account_id)}</code>"
         parts.append(
             '<dl class="facts">'
-            f'<div><dt>账户标识</dt><dd><code>{_esc(account.account_id)}</code></dd></div>'
+            f'<div><dt>账户标识</dt><dd>{display_acct}</dd></div>'
             f'<div><dt>最近交易日 / 净值日</dt><dd>{_esc(account.last_trading_day or "—")} / {_esc(account.latest_nav_day or "—")}</dd></div>'
             f'<div><dt>扣费口径</dt><dd>佣金万分之 {_esc(fees["commission_rate_bps"])}（最低 {_esc(fees["min_commission_yuan"])} 元）· '
             f'卖出印花税万分之 {_esc(fees["stamp_tax_sell_bps"])} · 双边滑点万分之 {_esc(fees["slippage_bps"])}</dd></div>'
@@ -1393,8 +1416,11 @@ def render_report_html(
     bundle: ReportBundle,
     *,
     site_nav_root: str | None = None,
+    home_href: str | None = None,
+    backtest_href: str | None = None,
     dashboard_href: str | None = None,
     account_report_href: str | None = None,
+    hide_technical_ids: bool = False,
 ) -> str:
     """将单一事实源 ReportBundle 渲染为离线单文件 HTML 研报（零外部依赖）。"""
     run = bundle.run
@@ -1411,7 +1437,7 @@ def render_report_html(
 
     site_nav_html = ""
     extra_css = ""
-    if site_nav_root is not None:
+    if any(x is not None for x in (site_nav_root, home_href, backtest_href, dashboard_href)):
         extra_css = "\n" + SITE_NAV_CSS
         crumbs: list[tuple[str, str | None]] = [
             ("模拟盘中心", dashboard_href),
@@ -1425,16 +1451,30 @@ def render_report_html(
             sub_links.append(("← 返回模拟盘总览", dashboard_href))
         site_nav_html = (
             render_site_nav(
-                site_nav_root,
+                site_nav_root or "",
                 active="paper",
                 breadcrumbs=crumbs,
                 extra_links=sub_links,
+                home_href=home_href,
+                backtest_href=backtest_href,
+                paper_href=dashboard_href,
             )
             + "\n"
         )
 
     chapters = (
-        ("sec-1", "1", "原名单复盘与前向模拟账本", _render_sec1_review_and_account(bundle.prior_review, bundle.account)),
+        (
+            "sec-1",
+            "1",
+            "原名单复盘与前向模拟账本",
+            _render_sec1_review_and_account(
+                bundle.prior_review,
+                bundle.account,
+                strategy_name=plan.strategy_name,
+                strategy_version=plan.strategy_version,
+                hide_technical_ids=hide_technical_ids,
+            ),
+        ),
         ("sec-2", "2", "市场环境与数据口径", _render_sec2_market_and_context(bundle)),
         ("sec-3", "3", "候选名单与手动行动清单", _render_sec3_candidates(bundle)),
         ("sec-4", "4", "逐股条件核验与证据明细", _render_sec4_check_evidences(bundle)),
@@ -1462,6 +1502,7 @@ def render_report_html(
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
         '<meta name="color-scheme" content="light">\n'
+        f'<meta name="{META_RUN_ID_NAME}" content="{_esc(run.run_id)}">\n'
         f"<title>{_esc(title)}</title>\n"
         f"<style>\n{_CSS}{extra_css}\n</style>\n"
         "</head>\n"
@@ -1499,12 +1540,44 @@ def render_report_html(
     )
 
 
+def _resolve_confirm_window_for_report(
+    settings: Settings,
+    strategy_id: str,
+    *,
+    confirm_window: str | None = None,
+    strategy_meta: Mapping[str, Any] | None = None,
+) -> str | None:
+    if confirm_window is not None and str(confirm_window).strip():
+        return str(confirm_window).strip()
+    meta_entry = strategy_meta
+    if meta_entry is None:
+        from report.backtest_report import get_strategy_meta_from_provider
+
+        all_meta = get_strategy_meta_from_provider(settings)
+        if isinstance(all_meta, Mapping):
+            raw_m = all_meta.get(strategy_id)
+            if isinstance(raw_m, Mapping):
+                meta_entry = raw_m
+    if isinstance(meta_entry, Mapping):
+        sched = meta_entry.get("schedule")
+        if isinstance(sched, Mapping):
+            raw_win = sched.get("confirm")
+            if isinstance(raw_win, str) and raw_win.strip():
+                return raw_win.strip()
+        raw_direct = meta_entry.get("confirm_window")
+        if isinstance(raw_direct, str) and raw_direct.strip():
+            return raw_direct.strip()
+    return None
+
+
 def _allocate_output_path(
     settings: Settings,
     run_id: str,
     *,
     output_path: str | Path | None,
     overwrite: bool,
+    bundle: ReportBundle | None = None,
+    confirm_window: str | None = None,
 ) -> Path:
     if output_path is not None:
         dest = Path(output_path)
@@ -1512,14 +1585,59 @@ def _allocate_output_path(
             raise ReportError(f"目标报告文件已存在，拒绝覆盖: {dest.name}")
         return dest
 
-    reports_dir = settings.path("reports")
-    reports_dir.mkdir(parents=True, exist_ok=True)
-    base = reports_dir / f"{run_id}.html"
+    cfg = settings.report_display_config()
+    reports_dir = settings.path("reports").expanduser().resolve()
+    if cfg.daily_layout == "by_date" and bundle is not None:
+        safe_day = sanitize_filename_component(bundle.run.as_of_date, fallback="undated")
+        target_dir = reports_dir / Path(*cfg.daily_subdir.split("/")) / safe_day
+    else:
+        target_dir = reports_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    if cfg.filename_style == "readable" and bundle is not None:
+        plan = bundle.run.plan
+        stage_cn = resolve_daily_stage_label(plan.stage, confirm_window=confirm_window)
+        strat_cn = sanitize_filename_component(plan.strategy_name or plan.strategy_id, fallback=plan.strategy_id)
+        stem = f"{stage_cn}_{strat_cn}"
+        if overwrite:
+            idx = load_report_index(reports_dir)
+            existing_rel = idx["runs"].get(run_id)
+            if existing_rel:
+                existing_path = (reports_dir / existing_rel).resolve()
+                if existing_path.parent == target_dir.resolve() and existing_path.is_file():
+                    return existing_path
+            base = target_dir / f"{stem}.html"
+            if not base.exists():
+                return base
+            meta_rid = extract_html_meta(base, META_RUN_ID_NAME)
+            if meta_rid is None or meta_rid == run_id:
+                return base
+            ver = 2
+            while True:
+                cand = target_dir / f"{stem}_第{ver}版.html"
+                if not cand.exists():
+                    return cand
+                cand_rid = extract_html_meta(cand, META_RUN_ID_NAME)
+                if cand_rid is None or cand_rid == run_id:
+                    return cand
+                ver += 1
+
+        base = target_dir / f"{stem}.html"
+        if not base.exists():
+            return base
+        ver = 2
+        while True:
+            cand = target_dir / f"{stem}_第{ver}版.html"
+            if not cand.exists():
+                return cand
+            ver += 1
+
+    base = target_dir / f"{run_id}.html"
     if overwrite or not base.exists():
         return base
     rev = 2
     while True:
-        candidate = reports_dir / f"{run_id}_r{rev}.html"
+        candidate = target_dir / f"{run_id}_r{rev}.html"
         if not candidate.exists():
             return candidate
         rev += 1
@@ -1550,6 +1668,8 @@ def export_report(
     include_account_amounts: bool = False,
     market_context: dict[str, Any] | None = None,
     exit_advices: Iterable[ExitAdvice] | None = None,
+    confirm_window: str | None = None,
+    strategy_meta: Mapping[str, Any] | None = None,
     now: datetime | None = None,
 ) -> ExportedReport:
     """生成并导出经过一致性校验与防泄漏自检的离线单文件 HTML 研报及对话摘要。"""
@@ -1567,25 +1687,90 @@ def export_report(
     if inconsistencies:
         raise ReportError("报告统计一致性校验失败: " + "；".join(inconsistencies))
 
-    dest = _allocate_output_path(settings, bundle.run.run_id, output_path=output_path, overwrite=overwrite)
+    cfg = settings.report_display_config()
+    plan = bundle.run.plan
+    eff_confirm_window = (
+        _resolve_confirm_window_for_report(
+            settings,
+            plan.strategy_id,
+            confirm_window=confirm_window,
+            strategy_meta=strategy_meta,
+        )
+        if plan.stage == "confirm"
+        else None
+    )
+
+    dest = _allocate_output_path(
+        settings,
+        bundle.run.run_id,
+        output_path=output_path,
+        overwrite=overwrite,
+        bundle=bundle,
+        confirm_window=eff_confirm_window,
+    )
+    resolved_dest = dest.expanduser().resolve()
     reports_dir = settings.path("reports").expanduser().resolve()
-    is_default_dir = dest.expanduser().resolve().parent == reports_dir
-    site_nav_root: str | None = "../" if is_default_dir else None
-    dashboard_href: str | None = "dashboard.html" if is_default_dir else None
+    in_reports_tree = resolved_dest.parent == reports_dir or reports_dir in resolved_dest.parents
+
+    home_href: str | None = None
+    backtest_href: str | None = None
+    dashboard_href: str | None = None
     account_report_href: str | None = None
-    if is_default_dir:
-        plan = bundle.run.plan
+    if in_reports_tree:
+        nav_hrefs = site_nav_hrefs(settings, resolved_dest.parent)
+        home_href = nav_hrefs["home_href"]
+        backtest_href = nav_hrefs["backtest_href"]
+        dashboard_href = nav_hrefs["paper_href"]
         if account_exists(settings, plan.strategy_id, plan.strategy_version):
             acc_id = account_id_for(plan.strategy_id, plan.strategy_version)
-            account_report_href = f"accounts/{acc_id}.html"
+            acc_target = resolve_account_report_path(settings, acc_id)
+            if acc_target is None:
+                all_meta_names: dict[str, str] = {plan.strategy_id: plan.strategy_name}
+                if strategy_meta is not None and strategy_meta.get("name"):
+                    all_meta_names[plan.strategy_id] = str(strategy_meta["name"])
+                else:
+                    from report.backtest_report import get_strategy_meta_from_provider
+
+                    prov_meta = get_strategy_meta_from_provider(settings)
+                    if isinstance(prov_meta, Mapping):
+                        for mk, mv in prov_meta.items():
+                            if isinstance(mv, Mapping) and mv.get("name"):
+                                all_meta_names[str(mk)] = str(mv["name"])
+                acc_target = resolve_account_report_target_path(
+                    settings,
+                    plan.strategy_id,
+                    plan.strategy_version,
+                    strategy_name=all_meta_names.get(plan.strategy_id, plan.strategy_name),
+                    all_accounts=list_accounts(settings),
+                    strategy_names_map=all_meta_names,
+                )
+            account_report_href = rel_href(resolved_dest.parent, acc_target)
+
+    resolved_root = settings.root.expanduser().resolve()
+    rel_from_root = (
+        rel_href(resolved_root, resolved_dest)
+        if resolved_root in resolved_dest.parents
+        else None
+    )
+    chat_report_ref = (
+        rel_from_root
+        if (rel_from_root and (cfg.hide_technical_ids or resolved_dest.parent != reports_dir))
+        else resolved_dest.name
+    )
 
     html_text = render_report_html(
         bundle,
-        site_nav_root=site_nav_root,
+        home_href=home_href,
+        backtest_href=backtest_href,
         dashboard_href=dashboard_href,
         account_report_href=account_report_href,
+        hide_technical_ids=cfg.hide_technical_ids,
     )
-    chat_summary = render_chat_summary(bundle, report_filename=dest.name)
+    chat_summary = render_chat_summary(
+        bundle,
+        report_filename=chat_report_ref,
+        hide_technical_ids=cfg.hide_technical_ids,
+    )
 
     ctx = build_sanitize_context(settings, include_account_amounts=include_account_amounts)
     html_leaks = find_leaks(html_text, ctx)
@@ -1595,6 +1780,8 @@ def export_report(
         raise ReportError("报告脱敏自检未通过，已中止导出: " + "；".join(all_leaks))
 
     _atomic_write_text(dest, html_text)
+    if in_reports_tree:
+        record_run_report(reports_dir, bundle.run.run_id, resolved_dest)
     return ExportedReport(
         run_id=bundle.run.run_id,
         html_path=dest,
@@ -1602,4 +1789,5 @@ def export_report(
         chat_summary=chat_summary,
         bundle=bundle,
         leaks=(),
+        rel_path=rel_from_root,
     )

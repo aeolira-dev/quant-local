@@ -36,7 +36,7 @@ from report.sanitize import (
     sanitize_data,
     sanitize_text,
 )
-from report.site_nav import SITE_NAV_CSS, render_site_nav
+from report.site_nav import SITE_NAV_CSS, rel_href, render_site_nav, site_nav_hrefs
 
 DEFAULT_FACTOR_INDEX_FILENAME = "index.html"
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
@@ -2993,7 +2993,14 @@ _SCRIPT = """
 """.strip()
 
 
-def render_factor_report_html(view: FactorReportView, *, include_site_nav: bool = True) -> str:
+def render_factor_report_html(
+    view: FactorReportView,
+    *,
+    include_site_nav: bool = True,
+    home_href: str | None = None,
+    backtest_href: str | None = None,
+    paper_href: str | None = None,
+) -> str:
     """将统一只读视图渲染为离线单文件脱敏 HTML 单因子研究复盘报告（零外部依赖）。"""
     hero_cls = VERDICT_META.get(view.verdict, ("", "v-watch", "b-watch"))[1]
     title = f"单因子研究复盘报告 · {view.factor_id}（{view.factor_name}）"
@@ -3306,16 +3313,20 @@ def render_factor_report_html(view: FactorReportView, *, include_site_nav: bool 
     )
     preproc_lbl = "去极值 + 申万行业与市值中性化 + 标准化" if view.preprocessed else "未做中性化（原始因子）"
 
+    eff_bt = backtest_href or "../../backtests/index.html"
     site_nav_html = (
         render_site_nav(
             "../../../",
             active="backtest",
             breadcrumbs=(
-                ("历史回测中心", "../../backtests/index.html"),
-                ("多因子策略", "../../backtests/index.html#cat-multifactor"),
+                ("历史回测中心", eff_bt),
+                ("多因子策略", f"{eff_bt}#cat-multifactor"),
                 ("单因子体检总索引", "index.html"),
                 (view.factor_id, None),
             ),
+            home_href=home_href,
+            backtest_href=backtest_href,
+            paper_href=paper_href,
         )
         + "\n"
         if include_site_nav
@@ -3380,6 +3391,8 @@ def render_factor_chat_summary(
     *,
     report_filename: str | None = None,
     index_filename: str | None = None,
+    report_rel_path: str | None = None,
+    index_rel_path: str | None = None,
 ) -> str:
     """渲染对话框中文复盘结论（首句定性 + 置顶硬伤 + 核心指标速览 + 文件名）。"""
     te_pt = _pick_split_pt(view, "test")
@@ -3432,9 +3445,13 @@ def render_factor_chat_summary(
         )
     if view.compare_rows:
         lines.append(f"- 参数邻域横向对比：已纳入 {len(view.compare_rows)} 份档案对照")
-    if report_filename:
+    if report_rel_path:
+        lines.append(f"- 离线脱敏报告：{report_rel_path}")
+    elif report_filename:
         lines.append(f"- 离线脱敏报告：data/research/reports/{report_filename}")
-    if index_filename:
+    if index_rel_path:
+        lines.append(f"- 因子总索引：{index_rel_path}")
+    elif index_filename:
         lines.append(f"- 因子总索引：data/research/reports/{index_filename}")
     return "\n".join(lines)
 
@@ -3938,7 +3955,14 @@ def _fmt_short_dt(raw: str) -> str:
         return raw[:16]
 
 
-def render_factor_index_html(view: FactorIndexView, *, include_site_nav: bool = True) -> str:
+def render_factor_index_html(
+    view: FactorIndexView,
+    *,
+    include_site_nav: bool = True,
+    home_href: str | None = None,
+    backtest_href: str | None = None,
+    paper_href: str | None = None,
+) -> str:
     """将单因子研究总索引只读视图渲染为离线单文件脱敏 HTML（零外链，内联筛选与表头排序）。"""
     vc = view.verdict_counts
     src_breakdown = f"私有 {view.private_count} · 公开 {view.public_count}"
@@ -4142,19 +4166,23 @@ def render_factor_index_html(view: FactorIndexView, *, include_site_nav: bool = 
     )
     glossary_html = _render_glossary_details()
 
+    eff_bt = backtest_href or "../../backtests/index.html"
     site_nav_html = (
         render_site_nav(
             "../../../",
             active="backtest",
             breadcrumbs=(
-                ("历史回测中心", "../../backtests/index.html"),
-                ("多因子策略", "../../backtests/index.html#cat-multifactor"),
+                ("历史回测中心", eff_bt),
+                ("多因子策略", f"{eff_bt}#cat-multifactor"),
                 ("单因子体检总索引", None),
             ),
             extra_links=(
-                ("← 返回多因子策略分页", "../../backtests/index.html#cat-multifactor"),
+                ("← 返回多因子策略分页", f"{eff_bt}#cat-multifactor"),
                 ("切换多因子研究总索引 →", "../multifactor_reports/index.html"),
             ),
+            home_href=home_href,
+            backtest_href=backtest_href,
+            paper_href=paper_href,
         )
         + "\n"
         if include_site_nav
@@ -4295,7 +4323,14 @@ def export_factor_index(
         now=now,
     )
     is_default_idx_dir = dest.parent.resolve() == default_rep_dir.resolve()
-    html_text = render_factor_index_html(view, include_site_nav=is_default_idx_dir)
+    idx_nav_hrefs = site_nav_hrefs(settings, dest.parent) if is_default_idx_dir else {}
+    html_text = render_factor_index_html(
+        view,
+        include_site_nav=is_default_idx_dir,
+        home_href=idx_nav_hrefs.get("home_href"),
+        backtest_href=idx_nav_hrefs.get("backtest_href"),
+        paper_href=idx_nav_hrefs.get("paper_href"),
+    )
     html_leaks = find_leaks(html_text, ctx)
     if html_leaks:
         raise ReportError("因子总索引脱敏自检未通过，已中止导出: " + "；".join(html_leaks))
@@ -4389,12 +4424,30 @@ def export_factor_report(
             or _FACTOR_INDEX_DATA_PROVIDER is not None
         )
     )
-    is_default_rep_dir = dest.parent.resolve() == _default_factor_reports_dir(settings).resolve()
-    html_text = render_factor_report_html(view, include_site_nav=is_default_rep_dir)
+    default_rep_dir = _default_factor_reports_dir(settings).resolve()
+    is_default_rep_dir = dest.parent.resolve() == default_rep_dir
+    rep_nav_hrefs = site_nav_hrefs(settings, dest.parent) if is_default_rep_dir else {}
+    html_text = render_factor_report_html(
+        view,
+        include_site_nav=is_default_rep_dir,
+        home_href=rep_nav_hrefs.get("home_href"),
+        backtest_href=rep_nav_hrefs.get("backtest_href"),
+        paper_href=rep_nav_hrefs.get("paper_href"),
+    )
+    resolved_root = settings.root.expanduser().resolve()
+    rep_rel = rel_href(resolved_root, dest.resolve()) if resolved_root in dest.resolve().parents else None
+    idx_file = default_rep_dir / DEFAULT_FACTOR_INDEX_FILENAME
+    idx_rel = (
+        rel_href(resolved_root, idx_file)
+        if (will_refresh_index and resolved_root in idx_file.parents)
+        else None
+    )
     chat_summary = render_factor_chat_summary(
         view,
         report_filename=dest.name,
         index_filename=DEFAULT_FACTOR_INDEX_FILENAME if will_refresh_index else None,
+        report_rel_path=rep_rel,
+        index_rel_path=idx_rel,
     )
 
     html_leaks = find_leaks(html_text, ctx)

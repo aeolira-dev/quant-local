@@ -2592,6 +2592,233 @@ class FullSiteUnifiedPortalEndToEndTests(unittest.TestCase):
                 txt = (root / rel_check).read_text(encoding="utf-8")
                 self.assertEqual(find_leaks(txt, ctx), [], f"发现脱敏泄漏: {rel_check}")
 
+    def test_custom_nested_paths_and_by_date_readable_full_site_zero_broken_links(self) -> None:
+        """端到端校验：config.toml [paths] 多层自定义子目录 + [report] by_date/readable/hide_technical_ids 下，
+        init_workspace、单日研报、账户报告、看板、回测/研究全链路零断链且公开站导出结构保持不变。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "priv_nested_custom"
+            root.mkdir(parents=True, exist_ok=True)
+            secret_tok = "tok_nested_portal_secret_889900"
+            (root / ".env").write_text(f"TUSHARE_TOKEN={secret_tok}\n", encoding="utf-8")
+            (root / "config.toml").write_text(
+                (
+                    "[paths]\n"
+                    'factors = "自定义/factors"\n'
+                    'strategies = "自定义/strategies"\n'
+                    'data = "_system/data"\n'
+                    'runs = "_system/runs"\n'
+                    'accounts = "_system/accounts"\n'
+                    'reports = "每日报告/总览"\n'
+                    "\n"
+                    "[report]\n"
+                    'daily_layout = "by_date"\n'
+                    'daily_subdir = "每日研报"\n'
+                    'accounts_subdir = "账户档案"\n'
+                    'filename_style = "readable"\n'
+                    "hide_technical_ids = true\n"
+                ),
+                encoding="utf-8",
+            )
+
+            # 1) init_workspace 必须尊重已有 [paths]，不创建硬编码默认目录
+            init_workspace(root)
+            settings = load_settings(root)
+            for sub in ("factors", "strategies", "data", "runs", "accounts", "reports"):
+                self.assertTrue(settings.path(sub).is_dir(), msg=f"自定义子目录未创建: {sub}")
+            self.assertFalse((root / "runs").exists())
+            self.assertFalse((root / "reports").exists())
+            self.assertFalse((root / "accounts").exists())
+
+            # 2) 写入单因子研究 + 多因子研究 + 策略回测（均落入 _system/data/...）
+            sf_payload = _make_sample_factor_study_payload()
+            save_factor_study_record(settings, sf_payload)
+            sf_exp = execute_research_factor_report(settings, study_id=sf_payload["study_id"])
+            self.assertTrue(sf_exp["report_rel_path"].startswith("_system/data/research/reports/"))
+
+            mf_payload = _make_sample_multifactor_study_payload()
+            save_multifactor_study_record(settings, mf_payload)
+            mf_exp = execute_research_multifactor_report(settings, study_id=mf_payload["study_id"])
+            self.assertTrue(mf_exp["report_rel_path"].startswith("_system/data/research/multifactor_reports/"))
+
+            sid = "demo_nested_strat"
+            sname = "演示嵌套策略"
+            bt_res = _make_sample_backtest_result(
+                backtest_id="bt_nested_demo_01",
+                strategy_id=sid,
+                strategy_name=sname,
+                strategy_category="multifactor",
+                strategy_version="1.0.0",
+            )
+            save_backtest_result(settings, bt_res)
+
+            # 3) 写入模拟账户 + 盘后初选 + 尾盘复核 + 盯市 + 复盘 + 单日研报导出
+            init_account(settings, sid, "1.0.0", trading_day="2026-11-26")
+            draft_plan = PlanResult(
+                strategy_id=sid,
+                strategy_name=sname,
+                strategy_version="1.0.0",
+                strategy_sha256="a" * 64,
+                stage="draft",
+                as_of_date="2026-11-26",
+                generated_at=datetime(2026, 11, 26, 15, 15, tzinfo=SHANGHAI),
+                universe_count=10,
+                candidates=[
+                    CandidateItem(
+                        symbol="000001.SZ",
+                        name="平安银行",
+                        score=90.0,
+                        action="consider",
+                        reference_price=12.0,
+                        max_entry_price=12.3,
+                        target_weight_pct=20.0,
+                        entry_condition="低于最高价入场",
+                        summary="演示候选",
+                        checks=[],
+                    )
+                ],
+                rejected_summary=[],
+                params={"top_n": 5},
+                data_sources={"daily_bars": "local_history"},
+            )
+            confirm_plan = PlanResult(
+                strategy_id=sid,
+                strategy_name=sname,
+                strategy_version="1.0.0",
+                strategy_sha256="a" * 64,
+                stage="confirm",
+                as_of_date="2026-11-27",
+                generated_at=datetime(2026, 11, 27, 14, 50, tzinfo=SHANGHAI),
+                universe_count=10,
+                candidates=[
+                    CandidateItem(
+                        symbol="000001.SZ",
+                        name="平安银行",
+                        score=91.0,
+                        action="consider",
+                        reference_price=12.1,
+                        max_entry_price=12.4,
+                        target_weight_pct=20.0,
+                        entry_condition="尾盘不追高",
+                        summary="尾盘确认通过",
+                        checks=[],
+                    )
+                ],
+                rejected_summary=[],
+                params={"top_n": 5},
+                data_sources={"realtime_quote": "tencent"},
+            )
+            run_draft = archive_plan(settings, draft_plan)
+            run_confirm = archive_plan(settings, confirm_plan, source_run_id=run_draft.run_id)
+            apply_sim_run(
+                settings,
+                sid,
+                "1.0.0",
+                run_id=run_confirm.run_id,
+                trading_day="2026-11-27",
+                exit_intents=[],
+                buy_intents=[
+                    BuyIntent(
+                        symbol="000001.SZ",
+                        target_weight_pct=20.0,
+                        max_price=12.4,
+                        reason="尾盘复核买入",
+                    )
+                ],
+                quotes_by_symbol={
+                    "000001.SZ": MarketQuote(price=12.1, limit_up=13.31, limit_down=10.89, suspended=False),
+                },
+                max_positions=5,
+                now=datetime(2026, 11, 27, 14, 52, tzinfo=SHANGHAI),
+            )
+            mark_to_market(
+                settings,
+                sid,
+                "1.0.0",
+                "2026-11-27",
+                {"000001.SZ": 12.25},
+                now=datetime(2026, 11, 27, 15, 5, tzinfo=SHANGHAI),
+            )
+            exp_draft = export_report(settings, run_draft.run_id)
+            exp_confirm = export_report(settings, run_confirm.run_id, confirm_window="pre_close_1450")
+
+            # 4) 一键刷新全站门户（含回测单报告、大分类、家族专页、看板、账户报告、研究总索引、根入口）
+            portal_res = execute_refresh_portal(
+                settings,
+                backfill_backtests=True,
+                overwrite_backtests=True,
+                refresh_research_indexes=True,
+            )
+            self.assertEqual(portal_res["backtest_hub_rel_path"], "_system/data/backtests/index.html")
+            self.assertEqual(portal_res["dashboard_rel_path"], "每日报告/总览/dashboard.html")
+            self.assertIn("每日报告/总览/账户档案/演示嵌套策略.html", portal_res["account_report_rel_paths"])
+
+            # 验证单日研报与账户报告实际落盘路径
+            self.assertEqual(
+                exp_draft.html_path,
+                root / "每日报告" / "总览" / "每日研报" / "2026-11-26" / "盘后初选_演示嵌套策略.html",
+            )
+            self.assertEqual(
+                exp_confirm.html_path,
+                root / "每日报告" / "总览" / "每日研报" / "2026-11-27" / "尾盘复核_演示嵌套策略.html",
+            )
+            acc_file = root / "每日报告" / "总览" / "账户档案" / "演示嵌套策略.html"
+            self.assertTrue(acc_file.is_file())
+
+            # 验证回测单报告通过账户索引反查到真实中文可读路径（而非硬编码 reports/accounts/sid__v1.0.0.html）
+            bt_rep_html = (root / "_system" / "data" / "backtests" / "reports" / "bt_nested_demo_01.html").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("演示嵌套策略.html", bt_rep_html)
+            self.assertNotIn("reports/accounts/demo_nested_strat__v1.0.0.html", bt_rep_html)
+
+            # 5) 递归全站链接审计：零断链、零外链、零绝对路径、全站所有页面含共享顶栏
+            crawled = _assert_all_site_links_valid(self, root)
+            crawled_rel = {p.relative_to(root).as_posix() for p in crawled}
+            for expected_rel in (
+                "index.html",
+                "_system/data/backtests/index.html",
+                "_system/data/backtests/reports/bt_nested_demo_01.html",
+                "_system/data/research/reports/index.html",
+                "_system/data/research/multifactor_reports/index.html",
+                "每日报告/总览/dashboard.html",
+                "每日报告/总览/账户档案/演示嵌套策略.html",
+                "每日报告/总览/每日研报/2026-11-26/盘后初选_演示嵌套策略.html",
+                "每日报告/总览/每日研报/2026-11-27/尾盘复核_演示嵌套策略.html",
+            ):
+                self.assertIn(expected_rel, crawled_rel, msg=f"全站未找到预期页面: {expected_rel}")
+
+            # 6) 脱敏零泄漏校验（根入口、回测体系、研究体系、单日脱敏研报、对话摘要）
+            ctx = build_sanitize_context(settings, include_account_amounts=False)
+            for rel_san in (
+                "index.html",
+                "_system/data/backtests/index.html",
+                "_system/data/backtests/reports/bt_nested_demo_01.html",
+                "_system/data/research/reports/index.html",
+                "_system/data/research/multifactor_reports/index.html",
+                "每日报告/总览/每日研报/2026-11-26/盘后初选_演示嵌套策略.html",
+                "每日报告/总览/每日研报/2026-11-27/尾盘复核_演示嵌套策略.html",
+            ):
+                txt = (root / rel_san).read_text(encoding="utf-8")
+                self.assertEqual(find_leaks(txt, ctx), [], msg=f"页面存在脱敏泄漏: {rel_san}")
+            self.assertEqual(find_leaks(exp_draft.chat_summary, ctx), [])
+            self.assertEqual(find_leaks(exp_confirm.chat_summary, ctx), [])
+
+            # 7) 独立公开静态站导出结构保持原样不变（不混入私人 [paths]/[report] 路径）
+            pub_out = base / "public_site_out"
+            pub_res = execute_export_public_site(
+                settings,
+                site_dir=pub_out,
+                include_private_ids=(sid,),
+                commit=False,
+            )
+            self.assertTrue((pub_out / "index.html").is_file())
+            self.assertTrue((pub_out / "data" / "site_manifest.json").is_file())
+            self.assertFalse((pub_out / "每日报告").exists())
+            self.assertFalse((pub_out / "_system").exists())
+            self.assertIn("summary", pub_res)
+            self.assertEqual(scan_site_directory_leaks(pub_out, ctx), [])
+
 
 if __name__ == "__main__":
     unittest.main()

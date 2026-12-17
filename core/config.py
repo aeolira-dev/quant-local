@@ -37,6 +37,25 @@ _ACCOUNT_KEYS = frozenset(
     }
 )
 
+DEFAULT_REPORT_DAILY_LAYOUT = "flat"
+DEFAULT_REPORT_DAILY_SUBDIR = "每日研报"
+DEFAULT_REPORT_ACCOUNTS_SUBDIR = "accounts"
+DEFAULT_REPORT_FILENAME_STYLE = "run_id"
+DEFAULT_REPORT_HIDE_TECHNICAL_IDS = False
+
+VALID_REPORT_DAILY_LAYOUTS = frozenset({"flat", "by_date"})
+VALID_REPORT_FILENAME_STYLES = frozenset({"run_id", "readable"})
+_REPORT_DISPLAY_KEYS = frozenset(
+    {
+        "daily_layout",
+        "daily_subdir",
+        "accounts_subdir",
+        "filename_style",
+        "hide_technical_ids",
+    }
+)
+_REPORT_SUBTABLE_KEYS = frozenset({"public_site", "backtest"})
+
 
 class ConfigError(Exception):
     """私人工作区定位或配置文件解析失败。"""
@@ -60,6 +79,27 @@ class AccountDefaults:
             "min_commission_cents": self.min_commission_cents,
             "stamp_tax_sell_bps": self.stamp_tax_sell_bps,
             "slippage_bps": self.slippage_bps,
+        }
+
+
+@dataclass(frozen=True)
+class ReportDisplayConfig:
+    """工作区 [report] 单日研报目录布局、文件名风格与技术标识降噪配置。"""
+
+    daily_layout: str = DEFAULT_REPORT_DAILY_LAYOUT
+    daily_subdir: str = DEFAULT_REPORT_DAILY_SUBDIR
+    accounts_subdir: str = DEFAULT_REPORT_ACCOUNTS_SUBDIR
+    filename_style: str = DEFAULT_REPORT_FILENAME_STYLE
+    hide_technical_ids: bool = DEFAULT_REPORT_HIDE_TECHNICAL_IDS
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为字典。"""
+        return {
+            "daily_layout": self.daily_layout,
+            "daily_subdir": self.daily_subdir,
+            "accounts_subdir": self.accounts_subdir,
+            "filename_style": self.filename_style,
+            "hide_technical_ids": self.hide_technical_ids,
         }
 
 
@@ -114,6 +154,150 @@ def parse_account_defaults(config: dict[str, Any]) -> AccountDefaults:
             raw_section, "slippage_bps", DEFAULT_ACCOUNT_SLIPPAGE_BPS
         ),
     )
+
+
+def _validate_relative_subdir_parts(raw: Any, context_label: str) -> tuple[str, ...]:
+    """校验合法相对子目录路径（禁止绝对路径、盘符、家目录、.. 逃逸与根目录本身），返回规范化路径段。"""
+    if not isinstance(raw, str):
+        raise ConfigError(f"{context_label} 必须为非空相对路径字符串，收到: {raw!r}")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ConfigError(f"{context_label} 不能为空")
+    if "\x00" in cleaned:
+        raise ConfigError(f"{context_label} 包含非法空字符")
+    if cleaned.startswith(("/", "\\", "~")) or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        raise ConfigError(f"{context_label} 必须为相对路径，禁止绝对路径或盘符: {raw!r}")
+    normalized = cleaned.replace("\\", "/")
+    raw_parts = normalized.split("/")
+    segments: list[str] = []
+    for part in raw_parts:
+        if part == "..":
+            raise ConfigError(f"{context_label} 禁止包含 '..' 逃逸路径: {raw!r}")
+        if part in ("", "."):
+            continue
+        segments.append(part)
+    if not segments:
+        raise ConfigError(f"{context_label} 不能指向目录本身: {raw!r}")
+    return tuple(segments)
+
+
+def _paths_overlap_strict(path_a: Path, path_b: Path) -> bool:
+    return path_a == path_b or path_a in path_b.parents or path_b in path_a.parents
+
+
+def parse_workspace_paths(config: dict[str, Any], root: Path) -> dict[str, Path]:
+    """解析并校验 config.toml [paths] 动态工作区子目录配置（返回逻辑目录名 -> 相对 Path）。"""
+    raw_section = config.get("paths")
+    if raw_section is None:
+        return {}
+    if not isinstance(raw_section, dict):
+        raise ConfigError("[paths] 配置节必须为表对象")
+    allowed = set(SUBDIRS)
+    unknown = sorted(set(raw_section.keys()) - allowed)
+    if unknown:
+        raise ConfigError(
+            f"[paths] 仅支持配置 {', '.join(SUBDIRS)}，收到未知键: {', '.join(unknown)}"
+        )
+
+    resolved_root = root.expanduser().resolve()
+    rel_map: dict[str, Path] = {}
+    resolved_map: dict[str, Path] = {}
+    display_rel: dict[str, str] = {}
+
+    for key, raw_val in raw_section.items():
+        segs = _validate_relative_subdir_parts(raw_val, f"[paths].{key}")
+        rel_path = Path(*segs)
+        resolved = (resolved_root / rel_path).resolve()
+        if resolved == resolved_root or resolved_root not in resolved.parents:
+            raise ConfigError(f"[paths].{key} 必须严格位于工作区目录内，禁止越界: {raw_val!r}")
+        if _paths_overlap_strict(resolved, SOURCE_ROOT):
+            raise ConfigError(f"[paths].{key} 不能指向或包含源码仓库: {raw_val!r}")
+        rel_map[key] = rel_path
+        resolved_map[key] = resolved
+        display_rel[key] = "/".join(segs)
+
+    for sub in SUBDIRS:
+        if sub not in resolved_map:
+            resolved_sub = (resolved_root / sub).resolve()
+            resolved_map[sub] = resolved_sub
+            display_rel[sub] = sub
+
+    names = list(SUBDIRS)
+    for idx, name_a in enumerate(names):
+        path_a = resolved_map[name_a]
+        for name_b in names[idx + 1 :]:
+            path_b = resolved_map[name_b]
+            if _paths_overlap_strict(path_a, path_b):
+                raise ConfigError(
+                    f"[paths] 逻辑目录 {name_a!r}（{display_rel[name_a]}）与 "
+                    f"{name_b!r}（{display_rel[name_b]}）互相重叠，请调整为互不嵌套的独立目录"
+                )
+
+    return rel_map
+
+
+def parse_report_display_config(config: dict[str, Any]) -> ReportDisplayConfig:
+    """解析 config.toml [report] 研报布局、易读文件名与技术标识降噪配置（缺省保持原行为）。"""
+    raw_section = config.get("report")
+    if raw_section is None:
+        return ReportDisplayConfig()
+    if not isinstance(raw_section, dict):
+        raise ConfigError("[report] 配置节必须为表对象")
+
+    unknown = sorted(set(raw_section.keys()) - _REPORT_DISPLAY_KEYS - _REPORT_SUBTABLE_KEYS)
+    if unknown:
+        raise ConfigError(f"[report] 包含未知配置项: {', '.join(unknown)}")
+
+    daily_layout = DEFAULT_REPORT_DAILY_LAYOUT
+    if "daily_layout" in raw_section and raw_section["daily_layout"] is not None:
+        raw_layout = raw_section["daily_layout"]
+        if not isinstance(raw_layout, str) or raw_layout.strip().lower() not in VALID_REPORT_DAILY_LAYOUTS:
+            raise ConfigError(
+                f"[report].daily_layout 必须为 {sorted(VALID_REPORT_DAILY_LAYOUTS)} 之一，收到: {raw_layout!r}"
+            )
+        daily_layout = raw_layout.strip().lower()
+
+    daily_subdir = DEFAULT_REPORT_DAILY_SUBDIR
+    if "daily_subdir" in raw_section and raw_section["daily_subdir"] is not None:
+        segs = _validate_relative_subdir_parts(raw_section["daily_subdir"], "[report].daily_subdir")
+        daily_subdir = "/".join(segs)
+
+    accounts_subdir = DEFAULT_REPORT_ACCOUNTS_SUBDIR
+    if "accounts_subdir" in raw_section and raw_section["accounts_subdir"] is not None:
+        segs = _validate_relative_subdir_parts(raw_section["accounts_subdir"], "[report].accounts_subdir")
+        accounts_subdir = "/".join(segs)
+
+    filename_style = DEFAULT_REPORT_FILENAME_STYLE
+    if "filename_style" in raw_section and raw_section["filename_style"] is not None:
+        raw_style = raw_section["filename_style"]
+        if not isinstance(raw_style, str) or raw_style.strip().lower() not in VALID_REPORT_FILENAME_STYLES:
+            raise ConfigError(
+                f"[report].filename_style 必须为 {sorted(VALID_REPORT_FILENAME_STYLES)} 之一，收到: {raw_style!r}"
+            )
+        filename_style = raw_style.strip().lower()
+
+    hide_technical_ids = DEFAULT_REPORT_HIDE_TECHNICAL_IDS
+    if "hide_technical_ids" in raw_section and raw_section["hide_technical_ids"] is not None:
+        raw_hide = raw_section["hide_technical_ids"]
+        if type(raw_hide) is not bool:
+            raise ConfigError(f"[report].hide_technical_ids 必须为布尔值，收到: {raw_hide!r}")
+        hide_technical_ids = raw_hide
+
+    daily_rel = Path(*daily_subdir.split("/"))
+    acc_rel = Path(*accounts_subdir.split("/"))
+    if _paths_overlap_strict(daily_rel, acc_rel):
+        raise ConfigError(
+            f"[report].daily_subdir（{daily_subdir}）与 [report].accounts_subdir（{accounts_subdir}）互相重叠"
+        )
+
+    return ReportDisplayConfig(
+        daily_layout=daily_layout,
+        daily_subdir=daily_subdir,
+        accounts_subdir=accounts_subdir,
+        filename_style=filename_style,
+        hide_technical_ids=hide_technical_ids,
+    )
+
 
 
 def resolve_root(explicit: str | Path | None = None) -> Path:
@@ -209,7 +393,7 @@ class Settings:
     state_root: Path | None = None
 
     def path(self, name: str) -> Path:
-        """返回受支持的私人工作区子目录路径（支持按环境变量独立覆盖代码/数据/状态目录）。"""
+        """按 环境变量覆盖 > config.toml [paths] > 默认子目录名 返回私人工作区子目录路径。"""
         if name not in SUBDIRS:
             raise KeyError(f"未知私人工作区子目录: {name!r}")
         if name in _CODE_SUBDIRS and self.code_root is not None:
@@ -218,6 +402,10 @@ class Settings:
             return self.data_root
         if name in _STATE_SUBDIRS and self.state_root is not None:
             return self.state_root / name
+        if self.config.get("paths") is not None:
+            custom_paths = parse_workspace_paths(self.config, self.root)
+            if name in custom_paths:
+                return self.root / custom_paths[name]
         return self.root / name
 
     def credential(self, name: str) -> str | None:
@@ -228,6 +416,10 @@ class Settings:
     def account_defaults(self) -> AccountDefaults:
         """返回当前工作区 [account] 默认资金与费率配置。"""
         return parse_account_defaults(self.config)
+
+    def report_display_config(self) -> ReportDisplayConfig:
+        """返回当前工作区 [report] 研报目录布局、易读文件名与技术标识降噪配置。"""
+        return parse_report_display_config(self.config)
 
     def strategy_category_labels(self) -> dict[str, tuple[str, str]]:
         """解析可选本地 config.toml 中的 [strategy_categories] 展示名映射（key -> (中文名, 描述)）。"""
@@ -564,6 +756,8 @@ def load_settings(root: str | Path | None = None, *, allow_ephemeral: bool = Fal
         raise ConfigError(f"解析 config.toml 失败 ({config_path}): {exc}") from exc
 
     parse_account_defaults(config)
+    parse_workspace_paths(config, resolved_root)
+    parse_report_display_config(config)
     credentials = {**parse_env_file(resolved_root / ".env"), **os.environ}
     return Settings(
         root=resolved_root,
