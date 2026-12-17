@@ -33,8 +33,9 @@ Open-source Antigravity plugin bundle for **Quant Local** — a decoupled local 
      # plugin.json, skills/, and rendered mcp_config.json)
      uv run python -m entry plugin sync
      # Or pin production to a specific release tag:
-     uv run python -m entry plugin sync --ref v0.2.6
+     uv run python -m entry plugin sync --ref v0.2.7
      ```
+   - Optional workspace customization in `~/Documents/QuantPrivate/config.toml`: `[paths]` supports custom relative paths for the 6 logical subdirectories (`factors`, `strategies`, `data`, `runs`, `accounts`, `reports`) with zero-broken-link relative navigation, and `[report]` supports `daily_layout = "by_date"`, `filename_style = "readable"`, and `hide_technical_ids = true` (all backward-compatible by default).
    - Treat the local production plugin runtime (`~/.gemini/local-plugins/quant-local` or `QUANT_LOCAL_RUNTIME_DIR`) as strictly read-only: never edit or commit engine code inside it; always push upstream first and pull one-way via `plugin sync`.
    - All paths resolve dynamically via CLI flags or environment variables (`QUANT_PLUGIN_HOST_HOME`, `QUANT_LOCAL_RUNTIME_DIR`, `QUANT_LOCAL_PLUGIN_DIR`, `QUANT_UV_EXE`) without hardcoded user paths.
    - Note: keep only one active `"quant-local"` MCP entry (either in global `mcp_config.json` or inside the plugin's `mcp_config.json`) to avoid global server-name collisions.
