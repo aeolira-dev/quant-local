@@ -22,9 +22,9 @@ Drive the decoupled local A-share quantitative system via the `quant-local` MCP 
 - `quant_update_history(...)`: Incrementally update local Parquet daily bars after market close (`>= 15:05`).
 
 ### 2. Two-Stage Strategy Workflow & Ledger
-- `quant_list_strategies(visibility=...)`: Discover validated `public` or `private` strategies and their scheduled windows.
+- `quant_list_strategies(visibility=..., confirm_window=..., compact=...)`: Discover validated `public` or `private` strategies and their scheduled windows (optional `confirm_window` filter and `compact=true` concise listing).
 - `quant_run_draft(strategy_id, ...)`: Post-close initial screen, optionally marking simulated accounts and exporting a sanitized offline HTML report.
-- `quant_run_confirm(strategy_id, ...)`: Pre-trade / auction / tail confirmation against latest quotes/auction snapshots (`auto_sim=true` executes exit-first then integer-lot buy simulation).
+- `quant_run_confirm(strategy_id, ...)`: Pre-trade / auction / tail confirmation against latest quotes/auction snapshots (`auto_sim=true` executes exit-first then integer-lot buy simulation; `compact=true` trims MCP payload while keeping full offline HTML reports and immutable `runs/` archives intact).
 - `quant_check_exit(strategy_id, ...)`: Evaluate exit rules against open simulated positions (respecting T+1 lock).
 - `quant_list_accounts()`, `quant_show_account(...)`, `quant_init_account(...)`, `quant_mark_account(...)`: Inspect, initialize, and mark-to-market isolated simulated accounts.
 - `quant_list_runs(...)`, `quant_review_run(...)`, `quant_export_report(...)`, `quant_export_public_site(...)`, `quant_refresh_portal(...)`, `quant_generate_schedule(...)`: Inspect immutable runs, compute T+N observations, export sanitized HTML reports/public static sites, rebuild the unified dual-main-entry report portal (`index.html`, Backtest Center, Paper Center + per-strategy cumulative paper reports), and generate portable `$HOME`-based Windows PowerShell or Linux `crontab` task schedules (`platform="windows"|"linux"`).

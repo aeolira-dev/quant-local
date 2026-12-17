@@ -2327,6 +2327,972 @@ class EntryIsolationTests(unittest.TestCase):
             self.assertTrue(hist_res["claimed"])
             self.assertTrue(hist_res["retrospective"])
 
+    def test_confirm_batch_reuses_trade_calendar_market_context_and_local_sw_industry(self) -> None:
+        import polars as pl
+        from data.http import SourceError
+        from data.router import clear_market_context_cache
+        from entry import clear_trading_day_cache
+        from ledger import archive_plan, init_account, submit_order, OrderRequest, MarketQuote
+
+        clear_market_context_cache()
+        clear_trading_day_cache()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp) / "ws"
+                init_workspace(ws)
+                (ws / ".env").write_text("FUYAO_API_KEY=fk_test\nTUSHARE_TOKEN=ts_test\n", encoding="utf-8")
+                settings = load_settings(ws)
+
+                draft_day = "2026-11-25"
+                confirm_day = "2026-11-26"
+                confirm_dt = datetime(2026, 11, 26, 9, 26, 30, tzinfo=SHANGHAI)
+
+                # 本地 sw_industry.parquet（老持仓 600519.SH 不在当期候选池内，须复用本地行业而非远程拉 Tushare）
+                aux_dir = settings.path("data") / "history" / "aux"
+                aux_dir.mkdir(parents=True, exist_ok=True)
+                pl.DataFrame(
+                    {
+                        "symbol": ["600519.SH", "000001.SZ", "600000.SH"],
+                        "industry_code": ["801120.SI", "801780.SI", "801780.SI"],
+                        "industry_name": ["食品饮料", "银行", "银行"],
+                        "in_date": ["2021-12-13", "2021-12-13", "2021-12-13"],
+                        "out_date": [None, None, None],
+                    }
+                ).write_parquet(aux_dir / "sw_industry.parquet")
+
+                def _make_buf_strategy(sid: str):
+                    def _screen(ctx, params):
+                        return PlanResult(
+                            strategy_id=sid,
+                            strategy_name=sid,
+                            strategy_version="1.0.0",
+                            strategy_sha256=None,
+                            stage="draft",
+                            as_of_date=ctx.as_of_date,
+                            generated_at=datetime(2026, 11, 25, 15, 30, tzinfo=SHANGHAI),
+                            params=dict(params),
+                            rebalance_mode="buffered_top_n",
+                            buffer_size=2,
+                            max_per_industry=1,
+                            universe_count=3,
+                            candidates=[
+                                CandidateItem(
+                                    symbol="000001.SZ",
+                                    name="平安银行",
+                                    action="consider",
+                                    score=95.0,
+                                    rank=1,
+                                    reference_price=12.0,
+                                    max_entry_price=12.6,
+                                    target_weight_pct=45.0,
+                                    industry="银行",
+                                    summary="通过初选",
+                                    checks=(),
+                                ),
+                            ],
+                            rejected_summary=[],
+                            data_sources={},
+                        )
+
+                    def _confirm(ctx, draft_plan, params):
+                        return PlanResult(
+                            strategy_id=sid,
+                            strategy_name=sid,
+                            strategy_version="1.0.0",
+                            strategy_sha256=None,
+                            stage="confirm",
+                            as_of_date=ctx.as_of_date,
+                            generated_at=confirm_dt,
+                            params=dict(params),
+                            source_draft_date=draft_plan.as_of_date,
+                            rebalance_mode="buffered_top_n",
+                            buffer_size=2,
+                            max_per_industry=1,
+                            universe_count=1,
+                            candidates=[
+                                CandidateItem(
+                                    symbol="000001.SZ",
+                                    name="平安银行",
+                                    action="consider",
+                                    score=95.0,
+                                    rank=1,
+                                    reference_price=12.0,
+                                    max_entry_price=12.6,
+                                    target_weight_pct=45.0,
+                                    industry="银行",
+                                    summary="竞价复核通过",
+                                    checks=(),
+                                ),
+                            ],
+                            rejected_summary=[],
+                            data_sources=ctx.data_sources(),
+                        )
+
+                    def _check_exit(ctx, positions, params):
+                        return [
+                            ExitAdvice(
+                                symbol=p.symbol,
+                                name=p.name,
+                                action="hold",
+                                reason="硬止损未触发",
+                                current_price=10.5,
+                                return_pct=5.0,
+                                checks=(),
+                            )
+                            for p in positions
+                        ]
+
+                    return validate_strategy(
+                        {
+                            "id": sid,
+                            "name": sid,
+                            "version": "1.0.0",
+                            "visibility": "public",
+                            "schedule": {"draft": "post_close", "confirm": "post_auction_0926"},
+                            "factors": (),
+                            "datasets": (
+                                "stock_list",
+                                "daily_bars",
+                                "realtime_quote",
+                                "sw_industry",
+                                "financial_ttm",
+                                "shareholder_count",
+                                "top10_holders",
+                                "holder_trade",
+                                "equity_pledge",
+                                "share_float",
+                            ),
+                            "rebalance_mode": "buffered_top_n",
+                            "uses_ai_evidence": False,
+                            "params": {"max_positions": 2, "buffer_size": 2, "max_per_industry": 1},
+                            "description": "多策略批量复核优化测试",
+                        },
+                        screen_post_close=_screen,
+                        confirm_before_trade=_confirm,
+                        check_exit=_check_exit,
+                    )
+
+                reg = StrategyRegistry()
+                for sid in ("batch_buf_a", "batch_buf_b"):
+                    reg.register(_make_buf_strategy(sid))
+                    draft_plan = PlanResult(
+                        strategy_id=sid,
+                        strategy_name=sid,
+                        strategy_version="1.0.0",
+                        strategy_sha256=None,
+                        stage="draft",
+                        as_of_date=draft_day,
+                        generated_at=datetime(2026, 11, 25, 15, 30, tzinfo=SHANGHAI),
+                        params={"max_positions": 2, "buffer_size": 2, "max_per_industry": 1},
+                        rebalance_mode="buffered_top_n",
+                        buffer_size=2,
+                        max_per_industry=1,
+                        universe_count=2,
+                        candidates=[
+                            CandidateItem(
+                                symbol="000001.SZ",
+                                name="平安银行",
+                                action="consider",
+                                score=95.0,
+                                rank=1,
+                                reference_price=12.0,
+                                max_entry_price=12.6,
+                                target_weight_pct=45.0,
+                                industry="银行",
+                                summary="通过初选",
+                                checks=(),
+                            ),
+                        ],
+                        rejected_summary=[],
+                        data_sources={},
+                    )
+                    archive_plan(settings, draft_plan, now=datetime(2026, 11, 25, 15, 35, tzinfo=SHANGHAI))
+                    # 预先建仓一只跌出缓冲池的老持仓 600519.SH（不在当期 candidates 中）
+                    init_account(settings, sid, "1.0.0", trading_day="2026-11-20", now=datetime(2026, 11, 20, 9, 30, tzinfo=SHANGHAI))
+                    submit_order(
+                        settings,
+                        sid,
+                        "1.0.0",
+                        OrderRequest(symbol="600519.SH", side="buy", shares=100, trading_day="2026-11-20", reason="旧持仓"),
+                        MarketQuote(price=10.0, limit_up=11.0, limit_down=9.0, volume=1_000_000.0),
+                        now=datetime(2026, 11, 20, 9, 31, tzinfo=SHANGHAI),
+                    )
+
+                cal_res = DataResult(
+                    dataset="trade_calendar",
+                    source="fuyao",
+                    endpoint="/cal",
+                    requested_at=confirm_dt,
+                    records=[{"trade_date": draft_day}, {"trade_date": confirm_day}],
+                )
+                qt_res = DataResult(
+                    dataset="realtime_quote",
+                    source="tencent",
+                    endpoint="/qt",
+                    requested_at=confirm_dt,
+                    records=[
+                        {"symbol": "000001.SZ", "name": "平安银行", "last": 12.1, "prev_close": 12.0, "limit_up": 13.2, "limit_down": 10.8, "volume": 500_000.0},
+                        {"symbol": "600519.SH", "name": "贵州茅台", "last": 10.5, "prev_close": 10.0, "limit_up": 11.0, "limit_down": 9.0, "volume": 500_000.0},
+                    ],
+                )
+                bars_res = DataResult(
+                    dataset="daily_bars",
+                    source="fuyao",
+                    endpoint="/bars",
+                    requested_at=confirm_dt,
+                    records=[
+                        {"symbol": "600519.SH", "trade_date": draft_day, "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0, "volume": 500_000.0, "amount": 5_000_000.0, "adj_factor": 1.0},
+                    ],
+                )
+                snap_res = DataResult(
+                    dataset="market_snapshot",
+                    source="fuyao",
+                    endpoint="/snap",
+                    requested_at=confirm_dt,
+                    as_of=confirm_dt,
+                    records=[
+                        {"symbol": "000001.SZ", "pct_change": 0.8, "amount": 1000.0},
+                        {"symbol": "600519.SH", "pct_change": 5.0, "amount": 2000.0},
+                    ],
+                )
+                idx_rows = [{"symbol": "000001.SH", "name": "上证指数", "last": 3300.0, "change_pct": 0.3}]
+
+                with (
+                    patch("data.fuyao.fetch_trade_calendar", return_value=cal_res) as m_cal,
+                    patch("data.fuyao.fetch_market_snapshot", return_value=snap_res) as m_snap,
+                    patch("data.fuyao.fetch_index_snapshot", return_value=(idx_rows, confirm_dt, [])) as m_idx,
+                    patch("data.sina.fetch_market_snapshot") as m_sina,
+                    patch("data.fuyao.fetch_realtime_quote", return_value=qt_res),
+                    patch("data.tencent.fetch_realtime_quote", return_value=qt_res),
+                    patch("data.fuyao.fetch_daily_bars", return_value=bars_res),
+                    patch("data.tushare.fetch_sw_industry") as m_sw,
+                    patch("data.tushare.fetch_financial_ttm") as m_ft,
+                    patch("data.tushare.fetch_shareholder_count") as m_sc,
+                    patch("data.tushare.fetch_equity_pledge") as m_ep,
+                    patch("data.tushare.fetch_share_float") as m_sf,
+                ):
+                    r1 = execute_confirm(
+                        settings,
+                        "batch_buf_a",
+                        confirm_day,
+                        scheduled=True,
+                        auto_sim=True,
+                        refresh_portal=False,
+                        strategy_registry=reg,
+                        now=confirm_dt,
+                    )
+                    r2 = execute_confirm(
+                        settings,
+                        "batch_buf_b",
+                        confirm_day,
+                        scheduled=True,
+                        auto_sim=True,
+                        refresh_portal=False,
+                        strategy_registry=reg,
+                        now=confirm_dt,
+                    )
+
+                self.assertFalse(r1["skipped"])
+                self.assertFalse(r2["skipped"])
+                # 1) 交易日历与大盘快照均在进程内复用，两策略顺序复核各只查 1 次
+                self.assertEqual(m_cal.call_count, 1)
+                self.assertEqual(m_snap.call_count, 1)
+                self.assertEqual(m_idx.call_count, 1)
+                m_sina.assert_not_called()
+                # 2) 老持仓 sw_industry 复用本地 parquet，零远程 sw_industry 请求；且 600519.SH 跌出缓冲区正常卖出、买入 000001.SZ
+                m_sw.assert_not_called()
+                self.assertEqual(r1["sim"]["filled_count"], 2)
+                self.assertEqual(r2["sim"]["filled_count"], 2)
+                # 3) check_exit 零 PIT 表远程拉取
+                m_ft.assert_not_called()
+                m_sc.assert_not_called()
+                m_ep.assert_not_called()
+                m_sf.assert_not_called()
+
+                # 4) 验证主源 market_snapshot 超时时 confirm 快速降级且绝不触发新浪慢回退
+                clear_market_context_cache()
+                reg.register(_make_buf_strategy("batch_buf_c"))
+                draft_c = PlanResult(
+                    strategy_id="batch_buf_c",
+                    strategy_name="batch_buf_c",
+                    strategy_version="1.0.0",
+                    strategy_sha256=None,
+                    stage="draft",
+                    as_of_date=draft_day,
+                    generated_at=datetime(2026, 11, 25, 15, 30, tzinfo=SHANGHAI),
+                    params={"max_positions": 2, "buffer_size": 2, "max_per_industry": 1},
+                    rebalance_mode="buffered_top_n",
+                    buffer_size=2,
+                    max_per_industry=1,
+                    universe_count=1,
+                    candidates=[
+                        CandidateItem(
+                            symbol="000001.SZ",
+                            name="平安银行",
+                            action="consider",
+                            score=95.0,
+                            rank=1,
+                            reference_price=12.0,
+                            max_entry_price=12.6,
+                            target_weight_pct=45.0,
+                            industry="银行",
+                            summary="通过初选",
+                            checks=(),
+                        ),
+                    ],
+                    rejected_summary=[],
+                    data_sources={},
+                )
+                archive_plan(settings, draft_c, now=datetime(2026, 11, 25, 15, 35, tzinfo=SHANGHAI))
+                with (
+                    patch("data.fuyao.fetch_trade_calendar", return_value=cal_res) as m_cal2,
+                    patch("data.fuyao.fetch_market_snapshot", side_effect=SourceError("TIMEOUT", "timeout")),
+                    patch("data.fuyao.fetch_index_snapshot", return_value=(idx_rows, confirm_dt, [])),
+                    patch("data.sina.fetch_market_snapshot") as m_sina2,
+                    patch("data.fuyao.fetch_realtime_quote", return_value=qt_res),
+                    patch("data.tencent.fetch_realtime_quote", return_value=qt_res),
+                ):
+                    r3 = execute_confirm(
+                        settings,
+                        "batch_buf_c",
+                        confirm_day,
+                        scheduled=True,
+                        auto_sim=True,
+                        refresh_portal=False,
+                        strategy_registry=reg,
+                        now=confirm_dt,
+                    )
+                self.assertFalse(r3["skipped"])
+                # 交易日历仍命中进程内缓存
+                m_cal2.assert_not_called()
+                # 新浪慢源绝不触发
+                m_sina2.assert_not_called()
+                from ledger import load_run
+                arch_c = load_run(settings, r3["run_id"])
+                self.assertIsNotNone(arch_c.plan.market_context)
+                assert arch_c.plan.market_context is not None
+                self.assertEqual(arch_c.plan.market_context.get("indices"), idx_rows)
+                self.assertNotIn("advancing", arch_c.plan.market_context)
+        finally:
+            clear_market_context_cache()
+            clear_trading_day_cache()
+
+    def test_local_sw_industry_cache_priority_and_remote_fallback(self) -> None:
+        from entry.workspace import _load_local_sw_industries
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            init_workspace(ws)
+            settings = load_settings(ws)
+
+            # 1) 无任何本地文件 -> has_local=False（调用方应回退远程）
+            found0, has0 = _load_local_sw_industries(settings, "2026-11-26", ["600519.SH"])
+            self.assertEqual(found0, {})
+            self.assertFalse(has0)
+
+            # 2) 仅有未来日期缓存（2026-11-27.json）时受 PIT 拦截，不使用未来缓存
+            sw_cache_dir = settings.path("data") / "cache" / "sw_industry"
+            sw_cache_dir.mkdir(parents=True, exist_ok=True)
+            future_payload = DataResult(
+                dataset="sw_industry",
+                source="tushare",
+                endpoint="index_member_all",
+                requested_at=datetime(2026, 11, 27, 15, 30, tzinfo=SHANGHAI),
+                records=[{"symbol": "600519.SH", "trade_date": "2026-11-27", "industry_code": "801120.SI", "industry_name": "未来行业"}],
+            )
+            (sw_cache_dir / "2026-11-27.json").write_text(json.dumps(future_payload.to_dict(), ensure_ascii=False), encoding="utf-8")
+            found_fut, has_fut = _load_local_sw_industries(settings, "2026-11-26", ["600519.SH"])
+            self.assertEqual(found_fut, {})
+            self.assertFalse(has_fut)
+
+            # 3) 昨夜缓存 2026-11-25.json 存在 -> 直接命中且 has_local=True
+            prev_payload = DataResult(
+                dataset="sw_industry",
+                source="tushare",
+                endpoint="index_member_all",
+                requested_at=datetime(2026, 11, 25, 15, 30, tzinfo=SHANGHAI),
+                records=[
+                    {"symbol": "600519.SH", "trade_date": "2026-11-25", "industry_code": "801120.SI", "industry_name": "食品饮料"},
+                    {"symbol": "000001.SZ", "trade_date": "2026-11-25", "industry_code": "801780.SI", "industry_name": "银行"},
+                ],
+            )
+            (sw_cache_dir / "2026-11-25.json").write_text(json.dumps(prev_payload.to_dict(), ensure_ascii=False), encoding="utf-8")
+            found_prev, has_prev = _load_local_sw_industries(settings, "2026-11-26", ["600519.SH", "300001.SZ"])
+            self.assertTrue(has_prev)
+            self.assertEqual(found_prev, {"600519.SH": "食品饮料"})
+
+            # 4) 端到端校验：先验证仅靠昨夜 cache/sw_industry/2026-11-25.json 时 auto_sim 不发远程 sw_industry；
+            #    删除本地缓存后，auto_sim 自动回退远程 sw_industry 接口。
+            from ledger import archive_plan, init_account, submit_order, OrderRequest, MarketQuote
+
+            confirm_dt = datetime(2026, 11, 26, 9, 26, tzinfo=SHANGHAI)
+
+            def _make_sw_strat(sid: str):
+                def _confirm(ctx, draft_plan, params):
+                    return PlanResult(
+                        strategy_id=sid,
+                        strategy_name=sid,
+                        strategy_version="1.0.0",
+                        strategy_sha256=None,
+                        stage="confirm",
+                        as_of_date=ctx.as_of_date,
+                        generated_at=confirm_dt,
+                        params=dict(params),
+                        source_draft_date=draft_plan.as_of_date,
+                        rebalance_mode="buffered_top_n",
+                        buffer_size=2,
+                        max_per_industry=1,
+                        universe_count=1,
+                        candidates=[
+                            CandidateItem(
+                                symbol="000001.SZ",
+                                name="平安银行",
+                                action="consider",
+                                score=95.0,
+                                rank=1,
+                                reference_price=12.0,
+                                max_entry_price=12.6,
+                                target_weight_pct=45.0,
+                                industry="银行",
+                                summary="通过",
+                                checks=(),
+                            )
+                        ],
+                        rejected_summary=[],
+                        data_sources={},
+                    )
+
+                return validate_strategy(
+                    {
+                        "id": sid,
+                        "name": sid,
+                        "version": "1.0.0",
+                        "visibility": "public",
+                        "schedule": {"draft": "post_close", "confirm": "post_auction_0926"},
+                        "factors": (),
+                        "datasets": ("realtime_quote", "sw_industry"),
+                        "rebalance_mode": "buffered_top_n",
+                        "uses_ai_evidence": False,
+                        "params": {"max_positions": 2, "buffer_size": 2, "max_per_industry": 1},
+                        "description": "sw_industry 本地复用与回退测试",
+                    },
+                    screen_post_close=lambda c, p: None,
+                    confirm_before_trade=_confirm,
+                )
+
+            reg = StrategyRegistry()
+            for sid in ("sw_cache_hit", "sw_remote_fallback"):
+                reg.register(_make_sw_strat(sid))
+                archive_plan(
+                    settings,
+                    PlanResult(
+                        strategy_id=sid,
+                        strategy_name=sid,
+                        strategy_version="1.0.0",
+                        strategy_sha256=None,
+                        stage="draft",
+                        as_of_date="2026-11-25",
+                        generated_at=datetime(2026, 11, 25, 15, 30, tzinfo=SHANGHAI),
+                        params={"max_positions": 2, "buffer_size": 2, "max_per_industry": 1},
+                        rebalance_mode="buffered_top_n",
+                        buffer_size=2,
+                        max_per_industry=1,
+                        universe_count=1,
+                        candidates=[
+                            CandidateItem(
+                                symbol="000001.SZ",
+                                name="平安银行",
+                                action="consider",
+                                score=95.0,
+                                rank=1,
+                                reference_price=12.0,
+                                max_entry_price=12.6,
+                                target_weight_pct=45.0,
+                                industry="银行",
+                                summary="初选",
+                                checks=(),
+                            )
+                        ],
+                        rejected_summary=[],
+                        data_sources={},
+                    ),
+                    now=datetime(2026, 11, 25, 15, 35, tzinfo=SHANGHAI),
+                )
+                init_account(settings, sid, "1.0.0", trading_day="2026-11-20", now=datetime(2026, 11, 20, 9, 30, tzinfo=SHANGHAI))
+                submit_order(
+                    settings,
+                    sid,
+                    "1.0.0",
+                    OrderRequest(symbol="600519.SH", side="buy", shares=100, trading_day="2026-11-20", reason="旧持仓"),
+                    MarketQuote(price=10.0, limit_up=11.0, limit_down=9.0, volume=1_000_000.0),
+                    now=datetime(2026, 11, 20, 9, 31, tzinfo=SHANGHAI),
+                )
+
+            sw_remote_calls: list[str] = []
+
+            def sw_spy_fetcher(dataset: str, _s: Settings, **kwargs) -> DataResult:
+                if dataset == "sw_industry":
+                    sw_remote_calls.append(str(kwargs.get("trade_date")))
+                    return DataResult(
+                        dataset="sw_industry",
+                        source="tushare",
+                        endpoint="index_member_all",
+                        requested_at=confirm_dt,
+                        records=[{"symbol": "600519.SH", "trade_date": "2026-11-26", "industry_code": "801120.SI", "industry_name": "食品饮料"}],
+                    )
+                return DataResult(
+                    dataset="realtime_quote",
+                    source="fuyao",
+                    endpoint="/qt",
+                    requested_at=confirm_dt,
+                    records=[
+                        {"symbol": "000001.SZ", "name": "平安银行", "last": 12.1, "prev_close": 12.0, "limit_up": 13.2, "limit_down": 10.8, "volume": 500_000.0},
+                        {"symbol": "600519.SH", "name": "贵州茅台", "last": 10.5, "prev_close": 10.0, "limit_up": 11.0, "limit_down": 9.0, "volume": 500_000.0},
+                    ],
+                )
+
+            execute_confirm(
+                settings,
+                "sw_cache_hit",
+                "2026-11-26",
+                auto_sim=True,
+                refresh_portal=False,
+                strategy_registry=reg,
+                fetcher=sw_spy_fetcher,
+                now=confirm_dt,
+            )
+            self.assertEqual(sw_remote_calls, [])
+
+            # 移除本地昨日缓存后，应自动回退远程 sw_industry
+            (sw_cache_dir / "2026-11-25.json").unlink()
+            execute_confirm(
+                settings,
+                "sw_remote_fallback",
+                "2026-11-26",
+                auto_sim=True,
+                refresh_portal=False,
+                strategy_registry=reg,
+                fetcher=sw_spy_fetcher,
+                now=confirm_dt,
+            )
+            self.assertEqual(sw_remote_calls, ["2026-11-26"])
+
+    def test_mcp_quant_run_confirm_compact_and_list_strategies_filters(self) -> None:
+        from ledger import archive_plan, init_account, submit_order, load_run, OrderRequest, MarketQuote
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            init_workspace(ws)
+            settings = load_settings(ws)
+
+            draft_day = "2026-11-25"
+            confirm_day = "2026-11-26"
+            confirm_dt = datetime(2026, 11, 26, 9, 26, 30, tzinfo=SHANGHAI)
+
+            # 构造 18 只已有持仓 + 25 只候选（包含 consider / watch / skip / insufficient_evidence）的典型大账本场景
+            held_syms = [f"600{i:03d}.SH" for i in range(1, 19)]
+            extra_cands = [f"000{i:03d}.SZ" for i in range(1, 16)]
+
+            def _make_candidates() -> list[CandidateItem]:
+                cands: list[CandidateItem] = []
+                # 10 只已有持仓 + 3 只新可买（含 1 只涨停拒单）
+                for idx, sym in enumerate(held_syms[:10], start=1):
+                    cands.append(
+                        CandidateItem(
+                            symbol=sym,
+                            name=f"持仓股{idx}",
+                            action="consider",
+                            score=99.0 - idx * 0.5,
+                            rank=idx,
+                            reference_price=10.5,
+                            max_entry_price=11.0,
+                            target_weight_pct=5.0,
+                            industry="电子",
+                            summary=f"继续留在前十，得分 {99.0 - idx * 0.5:.1f}，综合动量与质量均达标" * 2,
+                            checks=(
+                                CheckEvidence(
+                                    name="趋势过滤",
+                                    status="passed",
+                                    actual=5.2,
+                                    threshold=">=0",
+                                    unit="%",
+                                    reason="趋势向上",
+                                ),
+                            ),
+                        )
+                    )
+                # 3 只新 consider（000001.SZ 正常买成交，000002.SZ 涨停触发拒单，000003.SZ 超过 max_positions 被跳过）
+                for idx, (sym, nm, px) in enumerate(
+                    [("000001.SZ", "新买成交股", 10.2), ("000002.SZ", "涨停拒单股", 11.0), ("000003.SZ", "超仓跳过股", 10.3)],
+                    start=11,
+                ):
+                    cands.append(
+                        CandidateItem(
+                            symbol=sym,
+                            name=nm,
+                            action="consider",
+                            score=90.0 - idx * 0.3,
+                            rank=idx,
+                            reference_price=px,
+                            max_entry_price=12.0,
+                            target_weight_pct=5.0,
+                            industry="计算机",
+                            summary=f"{nm} 竞价复核通过，量价齐升符合入场标准",
+                            checks=(),
+                        )
+                    )
+                # 12 只非可买（skip / watch / insufficient_evidence）
+                for idx, sym in enumerate(extra_cands[3:], start=14):
+                    if idx <= 20:
+                        act, chk_name, msg = "skip", "竞价高开超限", "竞价高开超过 +5.5% 上限，不追高"
+                    elif idx <= 23:
+                        act, chk_name, msg = "watch", "竞价承接偏弱", "竞价量能略低，继续观察"
+                    else:
+                        act, chk_name, msg = "insufficient_evidence", "实时报价缺失", "缺少有效实时报价，证据不足"
+                    cands.append(
+                        CandidateItem(
+                            symbol=sym,
+                            name=f"淘汰股{idx}",
+                            action=act,
+                            score=70.0 - idx * 0.2,
+                            rank=idx,
+                            reference_price=10.0,
+                            max_entry_price=10.5,
+                            target_weight_pct=5.0,
+                            industry="机械设备",
+                            summary=msg + "，详细说明文本" * 4,
+                            checks=(
+                                CheckEvidence(
+                                    name=chk_name,
+                                    status="missing" if act == "insufficient_evidence" else "failed",
+                                    actual=None if act == "insufficient_evidence" else 7.2,
+                                    threshold="<=5.5%",
+                                    unit="%",
+                                    reason=msg,
+                                ),
+                            ),
+                        )
+                    )
+                return cands
+
+            def _make_heavy_strategy(sid: str):
+                def _confirm(ctx, draft_plan, params):
+                    return PlanResult(
+                        strategy_id=sid,
+                        strategy_name="大账本复核策略",
+                        strategy_version="1.0.0",
+                        strategy_sha256=None,
+                        stage="confirm",
+                        as_of_date=ctx.as_of_date,
+                        generated_at=confirm_dt,
+                        params=dict(params),
+                        source_draft_date=draft_plan.as_of_date,
+                        universe_count=5000,
+                        candidates=_make_candidates(),
+                        rejected_summary=[],
+                        data_sources={"realtime_quote": "fuyao"},
+                    )
+
+                def _check_exit(ctx, positions, params):
+                    advices: list[ExitAdvice] = []
+                    for pos in positions:
+                        checks = tuple(
+                            CheckEvidence(
+                                name=f"退出检查项{k}",
+                                status="passed",
+                                actual=1.5,
+                                threshold="-8.0%",
+                                unit="%",
+                                reason="详细检查说明文本用于模拟真实大体积返回载荷" * 2,
+                            )
+                            for k in range(1, 5)
+                        )
+                        if pos.symbol == held_syms[0]:
+                            advices.append(
+                                ExitAdvice(
+                                    symbol=pos.symbol,
+                                    name=pos.name,
+                                    action="exit",
+                                    reason="触发硬止损 -8.5%，建议开盘退出",
+                                    current_price=9.15,
+                                    return_pct=-8.5,
+                                    checks=checks,
+                                )
+                            )
+                        elif pos.symbol == held_syms[1]:
+                            advices.append(
+                                ExitAdvice(
+                                    symbol=pos.symbol,
+                                    name=pos.name,
+                                    action="insufficient_evidence",
+                                    reason="缺少最新有效报价，无法核验止损条件",
+                                    current_price=None,
+                                    return_pct=None,
+                                    checks=checks,
+                                )
+                            )
+                        else:
+                            advices.append(
+                                ExitAdvice(
+                                    symbol=pos.symbol,
+                                    name=pos.name,
+                                    action="hold",
+                                    reason="各项止损/止盈条件均未触发，继续持有",
+                                    current_price=10.5,
+                                    return_pct=5.0,
+                                    checks=checks,
+                                )
+                            )
+                    return advices
+
+                return validate_strategy(
+                    {
+                        "id": sid,
+                        "name": "大账本复核策略",
+                        "version": "1.0.0",
+                        "visibility": "public",
+                        "schedule": {"draft": "post_close", "confirm": "post_auction_0926"},
+                        "factors": (),
+                        "datasets": ("realtime_quote", "daily_bars"),
+                        "uses_ai_evidence": False,
+                        "params": {"max_positions": 19, "single_weight_pct": 5.0},
+                        "description": "用于校验 compact=true 显著压降 MCP 返回体积的测试策略" * 3,
+                    },
+                    screen_post_close=lambda c, p: None,
+                    confirm_before_trade=_confirm,
+                    check_exit=_check_exit,
+                )
+
+            reg = StrategyRegistry()
+            reg.register(_make_heavy_strategy("heavy_full_strat"))
+            reg.register(_make_heavy_strategy("heavy_compact_strat"))
+            reg.register(
+                validate_strategy(
+                    {
+                        "id": "tail_only_strat",
+                        "name": "尾盘策略",
+                        "version": "1.0.0",
+                        "visibility": "public",
+                        "schedule": {"draft": "post_close", "confirm": "pre_close_1450"},
+                        "factors": (),
+                        "datasets": ("realtime_quote",),
+                        "uses_ai_evidence": False,
+                        "params": {"max_positions": 5, "alpha": 1.0, "beta": 2.0},
+                        "description": "尾盘复核策略超长描述文本" * 10,
+                    },
+                    screen_post_close=lambda c, p: None,
+                    confirm_before_trade=lambda c, d, p: None,
+                )
+            )
+
+            for sid in ("heavy_full_strat", "heavy_compact_strat"):
+                draft_plan = PlanResult(
+                    strategy_id=sid,
+                    strategy_name="大账本复核策略",
+                    strategy_version="1.0.0",
+                    strategy_sha256=None,
+                    stage="draft",
+                    as_of_date=draft_day,
+                    generated_at=datetime(2026, 11, 25, 15, 30, tzinfo=SHANGHAI),
+                    params={"max_positions": 19, "single_weight_pct": 5.0},
+                    universe_count=5000,
+                    candidates=_make_candidates(),
+                    rejected_summary=[],
+                    data_sources={},
+                )
+                archive_plan(settings, draft_plan, now=datetime(2026, 11, 25, 15, 35, tzinfo=SHANGHAI))
+                init_account(settings, sid, "1.0.0", trading_day="2026-11-20", now=datetime(2026, 11, 20, 9, 30, tzinfo=SHANGHAI))
+                for idx, sym in enumerate(held_syms):
+                    submit_order(
+                        settings,
+                        sid,
+                        "1.0.0",
+                        OrderRequest(symbol=sym, side="buy", shares=100, trading_day="2026-11-20", reason="建仓"),
+                        MarketQuote(price=10.0, limit_up=11.0, limit_down=9.0, volume=1_000_000.0),
+                        now=datetime(2026, 11, 20, 9, 31, tzinfo=SHANGHAI),
+                    )
+
+            def heavy_fetcher(dataset: str, _s: Settings, **kwargs) -> DataResult:
+                if dataset == "realtime_quote":
+                    recs = [
+                        {
+                            "symbol": sym,
+                            "name": f"持仓股{i + 1}",
+                            "last": 9.15 if i == 0 else (None if i == 1 else 10.5),
+                            "prev_close": 10.0,
+                            "limit_up": 11.0,
+                            "limit_down": 9.0,
+                            "volume": 500_000.0,
+                        }
+                        for i, sym in enumerate(held_syms)
+                    ]
+                    recs.extend(
+                        [
+                            {"symbol": "000001.SZ", "name": "新买成交股", "last": 10.2, "prev_close": 10.0, "limit_up": 11.0, "limit_down": 9.0, "volume": 500_000.0},
+                            {"symbol": "000002.SZ", "name": "涨停拒单股", "last": 11.0, "prev_close": 10.0, "limit_up": 11.0, "limit_down": 9.0, "volume": 500_000.0},
+                            {"symbol": "000003.SZ", "name": "超仓跳过股", "last": 10.3, "prev_close": 10.0, "limit_up": 11.0, "limit_down": 9.0, "volume": 500_000.0},
+                        ]
+                    )
+                    return DataResult(dataset="realtime_quote", source="fuyao", endpoint="/qt", requested_at=confirm_dt, records=recs)
+                if dataset == "daily_bars":
+                    recs = [
+                        {"symbol": sym, "trade_date": draft_day, "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0, "volume": 500_000.0, "amount": 5_000_000.0, "adj_factor": 1.0}
+                        for sym in held_syms
+                    ]
+                    return DataResult(dataset="daily_bars", source="fuyao", endpoint="/bars", requested_at=confirm_dt, records=recs)
+                return DataResult(dataset=dataset, source="mock", endpoint=dataset, requested_at=confirm_dt, records=[])
+
+            srv = QuantMCPServer(
+                settings=settings,
+                fetcher=heavy_fetcher,
+                strategy_registry=reg,
+                now_provider=lambda: confirm_dt,
+            )
+
+            full_resp = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "quant_run_confirm",
+                        "arguments": {
+                            "strategy_id": "heavy_full_strat",
+                            "as_of_date": confirm_day,
+                            "auto_sim": True,
+                            "export_report": True,
+                            "refresh_portal": False,
+                            "compact": False,
+                        },
+                    },
+                }
+            )
+            compact_resp = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "quant_run_confirm",
+                        "arguments": {
+                            "strategy_id": "heavy_compact_strat",
+                            "as_of_date": confirm_day,
+                            "auto_sim": True,
+                            "export_report": True,
+                            "refresh_portal": False,
+                            "compact": True,
+                        },
+                    },
+                }
+            )
+            self.assertFalse(full_resp["result"]["isError"])
+            self.assertFalse(compact_resp["result"]["isError"])
+            full_text = full_resp["result"]["content"][0]["text"]
+            compact_text = compact_resp["result"]["content"][0]["text"]
+            full_data = json.loads(full_text)
+            compact_data = json.loads(compact_text)
+
+            # 1) 体积显著缩小（稳定控制在 ~4-6 KB 以内，不触发截断）
+            self.assertLess(len(compact_text.encode("utf-8")), len(full_text.encode("utf-8")) * 0.20)
+            self.assertLess(len(compact_text.encode("utf-8")), 6200)
+            self.assertTrue(compact_data["compact"])
+            self.assertNotIn("compact", full_data)
+
+            # 2) sim.exit_advices 仅保留非 hold 明细，另附 hold_count 与总数
+            self.assertEqual(len(full_data["sim"]["exit_advices"]), 18)
+            self.assertEqual(len(compact_data["sim"]["exit_advices"]), 2)
+            self.assertEqual(
+                {a["symbol"]: a["action"] for a in compact_data["sim"]["exit_advices"]},
+                {held_syms[0]: "exit", held_syms[1]: "insufficient_evidence"},
+            )
+            self.assertEqual(compact_data["sim"]["hold_count"], 16)
+            self.assertEqual(compact_data["sim"]["exit_advices_total"], 18)
+
+            # 3) 关键成交/拒单（events）零遗漏
+            self.assertEqual(compact_data["sim"]["filled_count"], full_data["sim"]["filled_count"])
+            self.assertEqual(compact_data["sim"]["rejected_count"], full_data["sim"]["rejected_count"])
+            self.assertEqual(len(compact_data["sim"]["events"]), len(full_data["sim"]["events"]))
+            event_types = {(e["symbol"], e["event_type"]) for e in compact_data["sim"]["events"]}
+            self.assertIn((held_syms[0], "order_filled"), event_types)
+            self.assertIn(("000001.SZ", "order_filled"), event_types)
+            self.assertIn(("000002.SZ", "order_rejected"), event_types)
+
+            # 4) skipped_buys 摘要 + 按原因计数完整准确
+            self.assertEqual(len(compact_data["sim"]["skipped_buys"]), 3)
+            self.assertEqual(compact_data["sim"]["skipped_buys_total"], len(full_data["sim"]["skipped_buys"]))
+            self.assertEqual(sum(compact_data["sim"]["skipped_buys_by_reason"].values()), compact_data["sim"]["skipped_buys_total"])
+            self.assertTrue(compact_data["sim"]["skipped_buys_truncated"])
+
+            # 5) compact report 保留 html_filename、stats 与精简 chat_summary（含可买标的、非 hold 退出、hold 计数、拦截汇总）
+            summary_txt = compact_data["report"]["chat_summary"]
+            self.assertIn("000001.SZ", summary_txt)
+            self.assertIn(held_syms[0], summary_txt)
+            self.assertIn("其余 16 只持仓继续持有", summary_txt)
+            self.assertIn("主要拦截：", summary_txt)
+            self.assertNotIn("淘汰股14", summary_txt)
+            self.assertEqual(compact_data["report"]["stats"], full_data["report"]["stats"])
+
+            # 6) 离线 HTML 研报与不可变 runs/ 归档保持 100% 完整不变
+            arch_compact = load_run(settings, compact_data["run_id"])
+            self.assertEqual(len(arch_compact.plan.candidates), 25)
+            html_file = settings.path("reports") / compact_data["report"]["html_filename"]
+            self.assertTrue(html_file.is_file())
+            html_content = html_file.read_text(encoding="utf-8")
+            self.assertIn("淘汰股14", html_content)
+            self.assertIn(held_syms[-1], html_content)
+
+            # 7) quant_list_strategies 支持 confirm_window 过滤与 compact 精简模式
+            list_filtered = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "quant_list_strategies",
+                        "arguments": {"confirm_window": "post_auction_0926", "compact": True},
+                    },
+                }
+            )
+            list_full = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "quant_list_strategies",
+                        "arguments": {},
+                    },
+                }
+            )
+            self.assertFalse(list_filtered["result"]["isError"])
+            filtered_payload = json.loads(list_filtered["result"]["content"][0]["text"])
+            full_list_payload = json.loads(list_full["result"]["content"][0]["text"])
+            self.assertEqual(full_list_payload["count"], 3)
+            self.assertEqual(filtered_payload["count"], 2)
+            self.assertEqual(
+                [s["id"] for s in filtered_payload["strategies"]],
+                ["heavy_compact_strat", "heavy_full_strat"],
+            )
+            for item in filtered_payload["strategies"]:
+                self.assertNotIn("params", item)
+                self.assertNotIn("description", item)
+                self.assertNotIn("factors", item)
+                self.assertNotIn("datasets", item)
+                self.assertEqual(item["schedule"]["confirm"], "post_auction_0926")
+
+            bad_win = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "quant_list_strategies",
+                        "arguments": {"confirm_window": "invalid_window"},
+                    },
+                }
+            )
+            self.assertTrue(bad_win["result"]["isError"])
+
 
 if __name__ == "__main__":
     unittest.main()

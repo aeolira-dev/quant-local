@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import copy
 from dataclasses import asdict
 from datetime import date, timedelta
 import json
@@ -40,6 +42,14 @@ from data.http import SourceError, append_request_log, request_log_scope
 
 _AUCTION_ARCHIVE_LOCK = threading.Lock()
 _NON_HEALTH_ERROR_CODES = frozenset({"CAPABILITY_UNAVAILABLE", "HISTORY_COVERAGE", "FIELD_NOT_PROVIDED"})
+_SLOW_MARKET_SNAPSHOT_SOURCES = frozenset({"sina"})
+DEFAULT_MARKET_CONTEXT_CACHE_TTL_SEC = 60.0
+_MAX_MARKET_CONTEXT_CACHE_ENTRIES = 32
+_MARKET_CONTEXT_CACHE_LOCK = threading.Lock()
+_MARKET_CONTEXT_CACHE: OrderedDict[
+    tuple[Any, ...],
+    tuple[float, dict[str, Any] | None],
+] = OrderedDict()
 
 SOURCES: dict[str, Any] = {
     "local_history": history,
@@ -745,11 +755,16 @@ def fetch(
     settings: Settings,
     *,
     required_fields: Iterable[str] = (),
+    exclude_sources: Iterable[str] = (),
+    allow_stale_fallback: bool = True,
     **params: Any,
 ) -> DataResult:
     """按配置顺序路由拉取标准化数据，记录健康统计并支持全市场快照缓存回退（不做本地冷却熔断拦截）。"""
     shape = validate_params(dataset, params)
     configured = _resolve_order(dataset, settings)
+    excluded = frozenset(s.strip() for s in exclude_sources if isinstance(s, str) and s.strip())
+    if excluded:
+        configured = [src for src in configured if src not in excluded]
     requested_at = now_shanghai()
     req_fields = tuple(dict.fromkeys(required_fields))
     fetch_t0 = time.monotonic()
@@ -886,7 +901,7 @@ def fetch(
         write_notes = save_health(h_path, health_updates)
         prior_notes.extend(write_notes)
 
-        if dataset == "market_snapshot":
+        if dataset == "market_snapshot" and allow_stale_fallback:
             cached = _load_last_good_snapshot(
                 _last_good_snapshot_path(settings),
                 now=requested_at,
@@ -1781,25 +1796,97 @@ def _supplement_auction_snapshot(
     )
 
 
+def clear_market_context_cache() -> None:
+    """清空大盘环境快照进程内短 TTL 缓存（供测试或显式强制刷新使用）。"""
+    with _MARKET_CONTEXT_CACHE_LOCK:
+        _MARKET_CONTEXT_CACHE.clear()
+
+
+def _market_context_cache_key(
+    settings: Settings,
+    *,
+    allow_slow_fallback: bool,
+) -> tuple[Any, ...]:
+    try:
+        root_key = str(settings.root.expanduser().resolve())
+    except OSError:
+        root_key = str(settings.root)
+    try:
+        data_key = str(settings.path("data").expanduser().resolve())
+    except OSError:
+        data_key = str(settings.path("data"))
+    try:
+        order_key = tuple(_resolve_order("market_snapshot", settings))
+    except Exception:  # noqa: BLE001
+        order_key = DEFAULT_ORDER["market_snapshot"]
+    has_fuyao_cred = bool(settings.credential(fuyao.CREDENTIAL))
+    return (root_key, data_key, bool(allow_slow_fallback), order_key, has_fuyao_cred)
+
+
 def fetch_market_context(
     settings: Settings,
     *,
     snapshot_result: DataResult | None = None,
+    allow_slow_fallback: bool = True,
+    cache_ttl_sec: float = DEFAULT_MARKET_CONTEXT_CACHE_TTL_SEC,
 ) -> dict[str, Any] | None:
-    """采集大盘环境快照（主要指数点位/涨跌幅 + 全市场涨跌平家数与成交额）。"""
+    """采集大盘环境快照（主要指数点位/涨跌幅 + 全市场涨跌平家数与成交额）。
+
+    - 进程内按工作区短 TTL 缓存（默认 60 秒），避免同批次多策略连续复核重复拉取全市场快照；
+    - 当 ``allow_slow_fallback=False``（交易前 ``confirm`` 阶段）时，不回退至 ``sina`` 等多页慢源与陈旧兜底，
+      主源不可用时快速降级返回仅有指数或 ``None``。
+    """
+    use_cache = snapshot_result is None and cache_ttl_sec > 0
+    cache_key: tuple[Any, ...] | None = None
+    if use_cache:
+        cache_key = _market_context_cache_key(
+            settings, allow_slow_fallback=allow_slow_fallback
+        )
+        now_mono = time.monotonic()
+        with _MARKET_CONTEXT_CACHE_LOCK:
+            cached = _MARKET_CONTEXT_CACHE.get(cache_key)
+            if cached is not None:
+                expires_at, cached_ctx = cached
+                if now_mono < expires_at:
+                    _MARKET_CONTEXT_CACHE.move_to_end(cache_key)
+                    return copy.deepcopy(cached_ctx)
+                _MARKET_CONTEXT_CACHE.pop(cache_key, None)
+
     with request_log_scope(settings.path("data") / "logs", settings=settings):
-        return _fetch_market_context_impl(settings, snapshot_result=snapshot_result)
+        ctx = _fetch_market_context_impl(
+            settings,
+            snapshot_result=snapshot_result,
+            allow_slow_fallback=allow_slow_fallback,
+        )
+
+    if use_cache and cache_key is not None:
+        expires_at = time.monotonic() + float(cache_ttl_sec)
+        with _MARKET_CONTEXT_CACHE_LOCK:
+            _MARKET_CONTEXT_CACHE[cache_key] = (expires_at, copy.deepcopy(ctx))
+            _MARKET_CONTEXT_CACHE.move_to_end(cache_key)
+            while len(_MARKET_CONTEXT_CACHE) > _MAX_MARKET_CONTEXT_CACHE_ENTRIES:
+                _MARKET_CONTEXT_CACHE.popitem(last=False)
+    return ctx
 
 
 def _fetch_market_context_impl(
     settings: Settings,
     *,
     snapshot_result: DataResult | None = None,
+    allow_slow_fallback: bool = True,
 ) -> dict[str, Any] | None:
     snap = snapshot_result
     if snap is None:
         try:
-            snap = fetch("market_snapshot", settings)
+            if allow_slow_fallback:
+                snap = fetch("market_snapshot", settings)
+            else:
+                snap = fetch(
+                    "market_snapshot",
+                    settings,
+                    exclude_sources=_SLOW_MARKET_SNAPSHOT_SOURCES,
+                    allow_stale_fallback=False,
+                )
         except Exception:
             snap = None
 
@@ -1840,7 +1927,7 @@ def _fetch_market_context_impl(
                 idx_source = fuyao.NAME
                 if as_of_dt is None:
                     as_of_dt = idx_as_of
-        except SourceError:
+        except Exception:
             indices = []
 
     if not has_breadth and not indices:

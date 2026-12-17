@@ -113,6 +113,7 @@ class StrategySpec:
     banned_scope: tuple[str, ...] = ()
     verdict_status: str | None = None
     slot_kind: str | None = None
+    exit_datasets: tuple[str, ...] = ()
 
 
 def _normalize_optional_note_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
@@ -226,13 +227,21 @@ def validate_strategy(
         if ds not in DATASETS:
             raise StrategyRegistryError(f"策略 {sid} 引用了未知数据集: {ds!r}")
 
+    raw_exit_datasets = meta.get("exit_datasets")
+    exit_datasets: tuple[str, ...] = ()
+    if raw_exit_datasets is not None:
+        exit_datasets = _normalize_str_tuple(raw_exit_datasets, "exit_datasets")
+        for ds in exit_datasets:
+            if ds not in DATASETS:
+                raise StrategyRegistryError(f"策略 {sid} 的 META.exit_datasets 引用了未知数据集: {ds!r}")
+
     raw_dfields = meta.get("dataset_fields")
     dataset_fields: dict[str, tuple[str, ...]] = {}
     if raw_dfields is not None:
         if not isinstance(raw_dfields, dict):
             raise StrategyRegistryError("META.dataset_fields 必须为字典")
         for ds, raw_fields in raw_dfields.items():
-            if ds not in datasets:
+            if ds not in datasets and ds not in exit_datasets:
                 raise StrategyRegistryError(f"META.dataset_fields 引用了未在 datasets 中声明的数据集: {ds!r}")
             fields = _normalize_str_tuple(raw_fields, f"dataset_fields.{ds}")
             allowed = DATASETS[ds]["fields"]
@@ -354,6 +363,7 @@ def validate_strategy(
         banned_scope=banned_scope,
         verdict_status=verdict_status,
         slot_kind=slot_kind,
+        exit_datasets=exit_datasets,
     )
 
 

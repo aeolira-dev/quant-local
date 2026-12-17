@@ -1210,6 +1210,114 @@ class TwoStageRunnerTests(unittest.TestCase):
         self.assertEqual(len(seen_starts), 2)
         self.assertLessEqual(seen_starts[1], "2025-08-05")
 
+    def test_run_check_exit_skips_pit_by_default_and_honors_exit_datasets(self) -> None:
+        from core.models import ExitAdvice, PositionInput
+        from strategies.registry import StrategyRegistry, StrategyRegistryError, validate_strategy
+        from strategies.runner import run_check_exit
+
+        pit_datasets = (
+            "financial_ttm",
+            "shareholder_count",
+            "top10_holders",
+            "holder_trade",
+            "equity_pledge",
+            "share_float",
+        )
+        base_meta = {
+            "id": "exit_pit_default_test",
+            "name": "默认跳过 PIT 退出测试",
+            "version": "1.0.0",
+            "visibility": "public",
+            "schedule": {"draft": "post_close", "confirm": "none"},
+            "factors": (),
+            "datasets": ("realtime_quote", "daily_bars") + pit_datasets,
+            "uses_ai_evidence": False,
+            "params": {},
+            "description": "未声明 exit_datasets 时 run_check_exit 仅拉取 realtime_quote 和 daily_bars",
+        }
+        seen_ctx: dict[str, object] = {}
+
+        def _exit_hook(ctx, pos_list, _params):
+            seen_ctx["ft"] = ctx.financial_ttm("600000.SH")
+            seen_ctx["ep"] = ctx.equity_pledge("600000.SH")
+            seen_ctx["sc"] = ctx.shareholder_count("600000.SH")
+            return [
+                ExitAdvice(
+                    symbol=pos.symbol,
+                    name=pos.name,
+                    action="hold",
+                    reason="持有",
+                    current_price=10.5,
+                    return_pct=5.0,
+                    checks=(),
+                )
+                for pos in pos_list
+            ]
+
+        reg = StrategyRegistry()
+        reg.register(validate_strategy(base_meta, screen_post_close=lambda c, p: None, check_exit=_exit_hook))
+        reg.register(
+            validate_strategy(
+                {
+                    **base_meta,
+                    "id": "exit_pit_opt_in_test",
+                    "exit_datasets": ("financial_ttm", "equity_pledge"),
+                },
+                screen_post_close=lambda c, p: None,
+                check_exit=_exit_hook,
+            )
+        )
+
+        # 非法 exit_datasets 名称应被校验拦截
+        with self.assertRaises(StrategyRegistryError):
+            validate_strategy(
+                {**base_meta, "id": "bad_exit_ds", "exit_datasets": ("nonexistent_ds",)},
+                screen_post_close=lambda c, p: None,
+                check_exit=_exit_hook,
+            )
+
+        fetched_ds: list[str] = []
+
+        def mock_fetcher(dataset, _settings, **kwargs):
+            fetched_ds.append(dataset)
+            if dataset == "realtime_quote":
+                recs = [{"symbol": "600000.SH", "name": "浦发银行", "last": 10.5}]
+            elif dataset == "daily_bars":
+                recs = [{"symbol": "600000.SH", "trade_date": "2026-12-01", "close": 10.0, "adj_factor": 1.0}]
+            elif dataset == "financial_ttm":
+                recs = [{"symbol": "600000.SH", "trade_date": "2026-12-01", "ann_date": "2026-10-30", "roe_ttm": 12.0}]
+            elif dataset == "equity_pledge":
+                recs = [{"symbol": "600000.SH", "trade_date": "2026-12-01", "effective_date": "2026-11-25", "pledge_ratio": 1.5}]
+            else:
+                recs = []
+            return DataResult(
+                dataset=dataset,
+                source="mock",
+                endpoint=dataset,
+                requested_at=datetime(2026, 12, 1, 9, 26, tzinfo=SHANGHAI),
+                records=recs,
+            )
+
+        positions = [PositionInput(symbol="600000.SH", entry_date="2026-11-20", entry_price=10.0, shares=100)]
+
+        # 1) 默认未声明 exit_datasets：绝不拉取 6 张 PIT 表
+        run_check_exit("exit_pit_default_test", positions, "2026-12-01", strategy_registry=reg, fetcher=mock_fetcher)
+        self.assertEqual(fetched_ds, ["realtime_quote", "daily_bars"])
+        self.assertIsNone(seen_ctx["ft"])
+        self.assertIsNone(seen_ctx["ep"])
+        self.assertIsNone(seen_ctx["sc"])
+
+        # 2) 显式声明 exit_datasets=("financial_ttm", "equity_pledge")：仅按需拉取这两张 PIT 表
+        fetched_ds.clear()
+        seen_ctx.clear()
+        run_check_exit("exit_pit_opt_in_test", positions, "2026-12-01", strategy_registry=reg, fetcher=mock_fetcher)
+        self.assertEqual(fetched_ds, ["realtime_quote", "daily_bars", "financial_ttm", "equity_pledge"])
+        self.assertIsNotNone(seen_ctx["ft"])
+        self.assertEqual(seen_ctx["ft"]["roe_ttm"], 12.0)
+        self.assertIsNotNone(seen_ctx["ep"])
+        self.assertEqual(seen_ctx["ep"]["pledge_ratio"], 1.5)
+        self.assertIsNone(seen_ctx["sc"])
+
     def test_strategies_package_does_not_import_polars(self) -> None:
         proc = subprocess.run(
             [sys.executable, "-c", "import sys, strategies; assert 'polars' not in sys.modules"],

@@ -1374,7 +1374,9 @@ def run_confirm_before_trade(
     if fetcher is None and settings is not None and plan.market_context is None:
         try:
             plan.market_context = fetch_market_context(
-                settings, snapshot_result=datasets_map.get("market_snapshot")
+                settings,
+                snapshot_result=datasets_map.get("market_snapshot"),
+                allow_slow_fallback=False,
             )
         except Exception:
             pass
@@ -1418,7 +1420,8 @@ def run_check_exit(
     quote_by_symbol: dict[str, dict[str, Any]] = {}
     bars_by_symbol: dict[str, list[dict[str, Any]]] = {}
 
-    if "realtime_quote" in spec.datasets:
+    exit_declared = frozenset(spec.exit_datasets)
+    if "realtime_quote" in spec.datasets or "realtime_quote" in exit_declared:
         qt_res = fetch_fn(
             "realtime_quote",
             settings,
@@ -1429,7 +1432,7 @@ def run_check_exit(
         gaps.extend(qt_res.gaps)
         quote_by_symbol = _index_by_symbol(qt_res.records, copy_row=not readonly_views)
 
-    if "daily_bars" in spec.datasets:
+    if "daily_bars" in spec.datasets or "daily_bars" in exit_declared:
         earliest_entry = min(date.fromisoformat(p.entry_date) for p in pos_list)
         lookback_days = max(110, min(1800, (as_of_d - earliest_entry).days + 60))
         start_iso = (as_of_d - timedelta(days=lookback_days)).isoformat()
@@ -1470,8 +1473,10 @@ def run_check_exit(
         ("equity_pledge", equity_pledge_by_symbol),
         ("share_float", share_float_by_symbol),
     )
+    # 仅在策略显式声明 META["exit_datasets"] 时才于 check_exit 预拉 PIT 财报/股东表，
+    # 避免盘前/早盘复核因未命中当日缓存而无意义全市场拉取 6 张 PIT 表。
     for ds_name, target_map in pit_exit_targets:
-        if ds_name in spec.datasets:
+        if ds_name in exit_declared:
             pit_kwargs: dict[str, Any] = {
                 "required_fields": spec.dataset_fields.get(ds_name, ()),
                 "trade_date": as_of_iso,
@@ -1489,6 +1494,20 @@ def run_check_exit(
                     copy_row=not readonly_views,
                 )
             )
+
+    if "sw_industry" in exit_declared:
+        sw_kwargs: dict[str, Any] = {
+            "required_fields": spec.dataset_fields.get("sw_industry", ()),
+            "trade_date": as_of_iso,
+        }
+        if readonly_views:
+            sw_kwargs["symbols"] = symbols
+        sw_res = fetch_fn("sw_industry", settings, **sw_kwargs)
+        datasets_map["sw_industry"] = sw_res
+        gaps.extend(sw_res.gaps)
+        sw_industry_by_symbol = _index_by_symbol(
+            sw_res.records, as_of_iso=as_of_iso, copy_row=not readonly_views
+        )
 
     def _scoped_exit_fetch(ds: str, **kw: Any) -> DataResult:
         return fetch_fn(ds, settings, **kw)
@@ -1517,7 +1536,7 @@ def run_check_exit(
         equity_pledge_by_symbol=equity_pledge_by_symbol,
         share_float_by_symbol=share_float_by_symbol,
         sw_industry_by_symbol=sw_industry_by_symbol,
-        declared_datasets=frozenset(spec.datasets),
+        declared_datasets=frozenset(spec.datasets) | exit_declared,
         dataset_fields=spec.dataset_fields,
         scoped_fetcher=_scoped_exit_fetch,
         readonly_views=readonly_views,

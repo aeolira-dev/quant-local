@@ -12,6 +12,8 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
+import time as _time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from core.config import DEFAULT_ROOT, ENV_VAR, SOURCE_ROOT, SUBDIRS, ConfigError, Settings
@@ -164,6 +166,7 @@ from research import (
     start_multifactor_study_job,
 )
 from strategies import (
+    CONFIRM_WINDOWS,
     StrategyRegistry,
     discover_strategies,
     run_check_exit,
@@ -277,6 +280,31 @@ _MAX_NAV_CACHE_ENTRIES = 64
 _BENCHMARK_BARS_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _BACKTEST_AUX_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _BACKTEST_NAV_CACHE: OrderedDict[tuple[str, int, int], list[tuple[str, float]]] = OrderedDict()
+
+_TRADING_DAY_CACHE_TTL_SEC = 600.0
+_MAX_TRADING_DAY_CACHE_ENTRIES = 128
+_TRADING_DAY_CACHE_LOCK = threading.Lock()
+_TRADING_DAY_CACHE: OrderedDict[
+    tuple[str, str],
+    tuple[float, str, tuple[bool, str | None]],
+] = OrderedDict()
+
+_MAX_LOCAL_SW_CACHE_ENTRIES = 8
+_LOCAL_SW_CACHE_LOCK = threading.Lock()
+_LOCAL_SW_JSON_CACHE: OrderedDict[tuple[str, int, int], dict[str, str]] = OrderedDict()
+
+
+def clear_trading_day_cache() -> None:
+    """清空定时交易日历校验的进程内短缓存（供测试或强制刷新使用）。"""
+    with _TRADING_DAY_CACHE_LOCK:
+        _TRADING_DAY_CACHE.clear()
+
+
+def _workspace_root_key(settings: Settings) -> str:
+    try:
+        return str(settings.root.expanduser().resolve())
+    except OSError:
+        return str(settings.root)
 
 
 def _stat_fingerprint(path: Path) -> tuple[str, int, int] | None:
@@ -898,11 +926,25 @@ def check_trading_day_if_scheduled(
     as_of_iso: str,
     *,
     fetcher: Callable[..., DataResult] | None = None,
+    cache_ttl_sec: float = _TRADING_DAY_CACHE_TTL_SEC,
 ) -> tuple[bool, str | None]:
-    """在定时执行前校验目标日期是否为 A 股交易日；日历源失败不静默跳过。"""
+    """在定时执行前校验目标日期是否为 A 股交易日；日历源失败不静默跳过（成功结果按工作区+日期短缓存）。"""
     as_of_d = date.fromisoformat(as_of_iso)
     if as_of_d.weekday() >= 5:
         return False, f"{as_of_iso} 为周末休市日，跳过定时执行"
+
+    cache_key = (_workspace_root_key(settings), as_of_iso)
+    today_iso = now_shanghai().date().isoformat()
+    if cache_ttl_sec > 0:
+        now_mono = _time.monotonic()
+        with _TRADING_DAY_CACHE_LOCK:
+            cached = _TRADING_DAY_CACHE.get(cache_key)
+            if cached is not None:
+                expires_at, cached_day, cached_result = cached
+                if now_mono < expires_at and cached_day == today_iso:
+                    _TRADING_DAY_CACHE.move_to_end(cache_key)
+                    return cached_result
+                _TRADING_DAY_CACHE.pop(cache_key, None)
 
     fetch_fn = fetcher or data_fetch
     start_iso = (as_of_d - timedelta(days=15)).isoformat()
@@ -918,32 +960,123 @@ def check_trading_day_if_scheduled(
         gap_msg = "；".join(g.message for g in cal_res.gaps[:3]) or "无有效交易日历记录"
         raise EntryError(f"交易日历核验失败（{gap_msg}），请核查数据源或使用 --no-check-calendar")
 
+    result: tuple[bool, str | None] | None = None
     if as_of_iso in trading_days:
-        return True, None
+        result = (True, None)
+    else:
+        min_day, max_day = min(trading_days), max(trading_days)
+        official_full_cov = (
+            cal_res.source in ("fuyao", "tushare")
+            and not any(g.code == "CALENDAR_COVERAGE" for g in cal_res.gaps)
+        )
+        if (min_day <= as_of_iso <= max_day) or official_full_cov:
+            result = (False, f"{as_of_iso} 非 A 股交易日，跳过定时执行")
 
-    min_day, max_day = min(trading_days), max(trading_days)
-    official_full_cov = (
-        cal_res.source in ("fuyao", "tushare")
-        and not any(g.code == "CALENDAR_COVERAGE" for g in cal_res.gaps)
+    if result is None:
+        raise EntryError(
+            f"当前交易日历源（{cal_res.source or '未知'}）仅覆盖至 {max_day}，"
+            f"无法确认 {as_of_iso} 是否为交易日"
+        )
+
+    if cache_ttl_sec > 0:
+        expires_at = _time.monotonic() + float(cache_ttl_sec)
+        with _TRADING_DAY_CACHE_LOCK:
+            _TRADING_DAY_CACHE[cache_key] = (expires_at, today_iso, result)
+            _TRADING_DAY_CACHE.move_to_end(cache_key)
+            while len(_TRADING_DAY_CACHE) > _MAX_TRADING_DAY_CACHE_ENTRIES:
+                _TRADING_DAY_CACHE.popitem(last=False)
+    return result
+
+
+_COMPACT_MAX_SKIPPED_BUYS = 3
+_COMPACT_EXIT_ADVICE_FIELDS = (
+    "symbol",
+    "name",
+    "action",
+    "reason",
+    "current_price",
+    "return_pct",
+    "as_of",
+    "source",
+)
+
+
+def _format_report_info(
+    exported: ExportedReport,
+    *,
+    include_path: bool = True,
+    compact: bool = False,
+) -> dict[str, Any]:
+    chat_summary = (
+        render_chat_summary(
+            exported.bundle,
+            report_filename=exported.html_filename,
+            compact=True,
+        )
+        if compact
+        else exported.chat_summary
     )
-    if (min_day <= as_of_iso <= max_day) or official_full_cov:
-        return False, f"{as_of_iso} 非 A 股交易日，跳过定时执行"
-
-    raise EntryError(
-        f"当前交易日历源（{cal_res.source or '未知'}）仅覆盖至 {max_day}，"
-        f"无法确认 {as_of_iso} 是否为交易日"
-    )
-
-
-def _format_report_info(exported: ExportedReport, *, include_path: bool = True) -> dict[str, Any]:
     info: dict[str, Any] = {
         "html_filename": exported.html_filename,
-        "chat_summary": exported.chat_summary,
+        "chat_summary": chat_summary,
         "stats": exported.bundle.stats.to_dict(),
     }
     if include_path:
         info["html_path"] = str(exported.html_path)
     return info
+
+
+def _compact_confirm_sim(sim_info: dict[str, Any]) -> dict[str, Any]:
+    """裁剪 confirm 自动模拟返回载荷：仅保留非 hold 退出明细 + hold_count、skipped_buys 摘要与原因计数，保留全部成交/拒单/跳过卖出。"""
+    compacted = dict(sim_info)
+
+    raw_events = sim_info.get("events")
+    if isinstance(raw_events, list):
+        _REDUNDANT_EVENT_KEYS = frozenset({"account_id", "run_id", "trading_day", "ts"})
+        compacted["events"] = [
+            {
+                k: v
+                for k, v in ev.items()
+                if v is not None and k not in _REDUNDANT_EVENT_KEYS
+            }
+            if isinstance(ev, dict)
+            else ev
+            for ev in raw_events
+        ]
+
+    raw_advices = sim_info.get("exit_advices")
+    if isinstance(raw_advices, list):
+        hold_count = 0
+        non_hold: list[dict[str, Any]] = []
+        for item in raw_advices:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("action") or "") == "hold":
+                hold_count += 1
+                continue
+            non_hold.append(
+                {k: item[k] for k in _COMPACT_EXIT_ADVICE_FIELDS if k in item and item[k] is not None}
+            )
+        compacted["exit_advices"] = non_hold
+        compacted["hold_count"] = hold_count
+        compacted["exit_advices_total"] = len(raw_advices)
+
+    raw_skipped_buys = sim_info.get("skipped_buys")
+    if isinstance(raw_skipped_buys, list):
+        reason_counts: dict[str, int] = {}
+        for item in raw_skipped_buys:
+            reason = str(item.get("reason") or "未说明原因") if isinstance(item, dict) else str(item)
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        ordered_reasons = dict(sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+        compacted["skipped_buys"] = [
+            dict(item) if isinstance(item, dict) else item
+            for item in raw_skipped_buys[:_COMPACT_MAX_SKIPPED_BUYS]
+        ]
+        compacted["skipped_buys_total"] = len(raw_skipped_buys)
+        compacted["skipped_buys_by_reason"] = ordered_reasons
+        compacted["skipped_buys_truncated"] = len(raw_skipped_buys) > _COMPACT_MAX_SKIPPED_BUYS
+
+    return compacted
 
 
 def _ensure_shanghai_now(now: datetime | None) -> datetime:
@@ -1308,6 +1441,244 @@ def _enrich_missing_exit_advice_names(
     ]
 
 
+def _read_local_sw_json_cache(path: Path) -> dict[str, str] | None:
+    """只读解析单个 data/cache/sw_industry/YYYY-MM-DD.json 缓存（按文件指纹进程内复用）。"""
+    fp = _stat_fingerprint(path)
+    if fp is None:
+        return None
+    with _LOCAL_SW_CACHE_LOCK:
+        cached = _LOCAL_SW_JSON_CACHE.get(fp)
+        if cached is not None:
+            _LOCAL_SW_JSON_CACHE.move_to_end(fp)
+            return cached
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("dataset") != "sw_industry":
+        return None
+    raw_gaps = payload.get("gaps")
+    if isinstance(raw_gaps, list) and any(
+        isinstance(g, dict) and g.get("code") == "POSSIBLY_TRUNCATED" for g in raw_gaps
+    ):
+        return None
+    records = payload.get("records")
+    if not isinstance(records, list) or not records:
+        return None
+    mapping: dict[str, str] = {}
+    for row in records:
+        if not isinstance(row, dict):
+            continue
+        raw_s = row.get("symbol")
+        raw_in = row.get("industry_name")
+        if not raw_s or not raw_in:
+            continue
+        ind_str = str(raw_in).strip()
+        if not ind_str:
+            continue
+        try:
+            ns = normalize_symbol(str(raw_s))
+        except ValueError:
+            continue
+        mapping.setdefault(ns, ind_str)
+    if not mapping:
+        return None
+    with _LOCAL_SW_CACHE_LOCK:
+        _LOCAL_SW_JSON_CACHE[fp] = mapping
+        _LOCAL_SW_JSON_CACHE.move_to_end(fp)
+        while len(_LOCAL_SW_JSON_CACHE) > _MAX_LOCAL_SW_CACHE_ENTRIES:
+            _LOCAL_SW_JSON_CACHE.popitem(last=False)
+    return mapping
+
+
+def _sw_version_allowed_and_rank(industry_code: str, as_of_iso: str) -> tuple[bool, int]:
+    code = industry_code.strip().upper()
+    if code.startswith(("8017", "8018")):
+        return (as_of_iso >= "2014-02-21"), 2
+    if code.startswith("8019"):
+        return (as_of_iso >= "2021-07-30"), 3
+    return True, 1
+
+
+def _lookup_local_sw_parquet(
+    settings: Settings,
+    as_of_iso: str,
+    target_syms: set[str],
+) -> tuple[dict[str, str], bool]:
+    """按 PIT 区间只读查询本地 aux/sw_industry.parquet（优先 history/aux，次选 cloud_archive/aux）。"""
+    data_dir = settings.path("data")
+    candidates = [
+        p
+        for p in (
+            data_dir / "history" / "aux" / "sw_industry.parquet",
+            data_dir / "cloud_archive" / "aux" / "sw_industry.parquet",
+        )
+        if p.is_file()
+    ]
+    if not candidates:
+        return {}, False
+    try:
+        import polars as pl
+    except Exception:  # noqa: BLE001
+        return {}, False
+
+    found: dict[str, str] = {}
+    has_local = False
+    remaining = set(target_syms)
+
+    for p in candidates:
+        try:
+            lf = pl.scan_parquet(str(p))
+            cols = set(lf.collect_schema().names())
+            if not {"symbol", "industry_name"}.issubset(cols):
+                continue
+            total_rows = lf.select(pl.len()).collect().item()
+            if not total_rows or int(total_rows) <= 0:
+                continue
+            has_local = True
+            if not remaining:
+                break
+            pick_cols = [
+                c
+                for c in ("symbol", "industry_code", "industry_name", "in_date", "out_date")
+                if c in cols
+            ]
+            df = (
+                lf.filter(
+                    pl.col("symbol")
+                    .cast(pl.String)
+                    .str.to_uppercase()
+                    .is_in(sorted(remaining))
+                )
+                .select(pick_cols)
+                .collect()
+            )
+        except Exception:  # noqa: BLE001
+            continue
+
+        has_in_date = "in_date" in cols
+        best_by_sym: dict[str, tuple[tuple[str, int, int, str], str]] = {}
+        for row in df.iter_rows(named=True):
+            raw_s = row.get("symbol")
+            raw_name = row.get("industry_name")
+            if not raw_s or not raw_name:
+                continue
+            ind_name = str(raw_name).strip()
+            if not ind_name:
+                continue
+            try:
+                ns = normalize_symbol(str(raw_s))
+            except ValueError:
+                continue
+            if ns not in remaining:
+                continue
+            if not has_in_date:
+                found.setdefault(ns, ind_name)
+                continue
+            in_d = _norm_iso_day(row.get("in_date"))
+            out_d = _norm_iso_day(row.get("out_date")) or None
+            if in_d and out_d and in_d > out_d:
+                continue
+            if in_d and in_d > as_of_iso:
+                continue
+            if out_d is not None and as_of_iso > out_d:
+                continue
+            code = str(row.get("industry_code") or "").strip().upper()
+            allowed, ver_rank = _sw_version_allowed_and_rank(code, as_of_iso)
+            if not allowed:
+                continue
+            key = (in_d, ver_rank, 1 if out_d is None else 0, code)
+            prev = best_by_sym.get(ns)
+            if prev is None or key > prev[0]:
+                best_by_sym[ns] = (key, ind_name)
+
+        for ns, (_, ind_name) in best_by_sym.items():
+            found.setdefault(ns, ind_name)
+        remaining -= set(found.keys())
+        if not remaining:
+            break
+
+    return found, has_local
+
+
+def _load_local_sw_industries(
+    settings: Settings,
+    as_of_iso: str,
+    symbols: Sequence[str],
+) -> tuple[dict[str, str], bool]:
+    """优先复用本地 sw_industry.parquet 或 cache/sw_industry/ 最近一日已有缓存解析持仓申万行业。"""
+    target_syms: set[str] = set()
+    for raw_s in symbols:
+        try:
+            target_syms.add(normalize_symbol(str(raw_s)))
+        except ValueError:
+            continue
+    if not target_syms:
+        return {}, False
+
+    found: dict[str, str] = {}
+    has_local = False
+
+    # 扫描本地按日 JSON 缓存（严格 PIT：仅使用 <= as_of_iso 的日期，按日期降序）
+    cache_dir = settings.path("data") / "cache" / "sw_industry"
+    cache_files: list[tuple[str, Path]] = []
+    if cache_dir.is_dir():
+        try:
+            for p in cache_dir.glob("*.json"):
+                if p.name.startswith(".") or not p.is_file():
+                    continue
+                stem = p.stem
+                if len(stem) != 10:
+                    continue
+                try:
+                    date.fromisoformat(stem)
+                except ValueError:
+                    continue
+                if stem <= as_of_iso:
+                    cache_files.append((stem, p))
+        except OSError:
+            cache_files = []
+        cache_files.sort(key=lambda item: item[0], reverse=True)
+
+    # 1. 若命中当日 JSON 缓存，直接复用
+    if cache_files and cache_files[0][0] == as_of_iso:
+        same_day_map = _read_local_sw_json_cache(cache_files[0][1])
+        if same_day_map:
+            has_local = True
+            for sym in target_syms:
+                if sym in same_day_map:
+                    found[sym] = same_day_map[sym]
+            if len(found) == len(target_syms):
+                return found, True
+        cache_files = cache_files[1:]
+
+    # 2. 查询本地 PIT sw_industry.parquet（仅过滤缺失的少量老持仓代码）
+    remaining = target_syms - set(found.keys())
+    if remaining:
+        pq_found, pq_has_local = _lookup_local_sw_parquet(settings, as_of_iso, remaining)
+        if pq_has_local:
+            has_local = True
+        for sym, ind_name in pq_found.items():
+            found.setdefault(sym, ind_name)
+        if len(found) == len(target_syms):
+            return found, True
+
+    # 3. 复用 cache/sw_industry/ 最近一日（< as_of_iso）有效缓存补全或兜底
+    remaining = target_syms - set(found.keys())
+    if remaining or not has_local:
+        for _, p in cache_files:
+            prev_map = _read_local_sw_json_cache(p)
+            if not prev_map:
+                continue
+            has_local = True
+            for sym in remaining:
+                if sym in prev_map:
+                    found.setdefault(sym, prev_map[sym])
+            break
+
+    return found, has_local
+
+
 def _advance_sim_for_confirm_internal(
     settings: Settings,
     run_id: str,
@@ -1437,19 +1808,25 @@ def _advance_sim_for_confirm_internal(
     if is_buffered and held_symbols:
         missing_ind_held = [s for s in held_symbols if not held_industries.get(s)]
         if missing_ind_held and "sw_industry" in spec.datasets:
-            try:
-                sw_res = fetch_fn("sw_industry", settings, trade_date=archived.as_of_date)
-                for row in sw_res.records:
-                    raw_s = row.get("symbol")
-                    raw_in = row.get("industry_name")
-                    if raw_s and raw_in:
-                        try:
-                            ns = normalize_symbol(str(raw_s))
-                            held_industries.setdefault(ns, str(raw_in).strip())
-                        except ValueError:
-                            continue
-            except Exception:
-                pass
+            local_sw, has_local_sw = _load_local_sw_industries(
+                settings, archived.as_of_date, missing_ind_held
+            )
+            for ns, ind_name in local_sw.items():
+                held_industries.setdefault(ns, ind_name)
+            if not has_local_sw:
+                try:
+                    sw_res = fetch_fn("sw_industry", settings, trade_date=archived.as_of_date)
+                    for row in sw_res.records:
+                        raw_s = row.get("symbol")
+                        raw_in = row.get("industry_name")
+                        if raw_s and raw_in:
+                            try:
+                                ns = normalize_symbol(str(raw_s))
+                                held_industries.setdefault(ns, str(raw_in).strip())
+                            except ValueError:
+                                continue
+                except Exception:
+                    pass
 
         existing_exit_syms = {ei.symbol for ei in exit_intents}
         remaining_for_buf = [s for s in held_symbols if s not in existing_exit_syms]
@@ -1836,6 +2213,7 @@ def execute_confirm(
     auto_sim: bool = False,
     export_html: bool = False,
     refresh_portal: bool = True,
+    compact: bool = False,
     strategy_registry: StrategyRegistry | None = None,
     fetcher: Callable[..., DataResult] | None = None,
     now: datetime | None = None,
@@ -1997,8 +2375,10 @@ def execute_confirm(
         "gap_count": len(plan.gaps),
         "ai_calls": plan.ai_calls,
     }
+    if compact:
+        out["compact"] = True
     if sim_info is not None:
-        out["sim"] = sim_info
+        out["sim"] = _compact_confirm_sim(sim_info) if compact else sim_info
     if export_html:
         exported = export_report(
             settings,
@@ -2006,7 +2386,7 @@ def execute_confirm(
             exit_advices=exit_advices or None,
             now=now_dt,
         )
-        out["report"] = _format_report_info(exported)
+        out["report"] = _format_report_info(exported, compact=compact)
     if refresh_portal and (export_html or auto_sim):
         _refresh_paper_portal(
             settings,
@@ -2175,27 +2555,45 @@ def list_strategy_summaries(
     settings: Settings | None,
     *,
     visibility: str | None = None,
+    confirm_window: str | None = None,
+    compact: bool = False,
     include_path: bool = False,
     strategy_registry: StrategyRegistry | None = None,
 ) -> list[dict[str, Any]]:
-    """列出已发现并校验通过的策略元信息摘要。"""
+    """列出已发现并校验通过的策略元信息摘要（支持 confirm_window 过滤与 compact 精简模式）。"""
+    if confirm_window is not None and confirm_window not in CONFIRM_WINDOWS:
+        raise ValueError(f"无效 confirm_window 过滤值: {confirm_window!r}")
     reg = strategy_registry if strategy_registry is not None else discover_strategies(settings)
     items: list[dict[str, Any]] = []
     for spec in reg.list_strategies(visibility=visibility):
-        entry: dict[str, Any] = {
-            "id": spec.id,
-            "name": spec.name,
-            "version": spec.version,
-            "visibility": spec.visibility,
-            "category": spec.category,
-            "schedule": {"draft": spec.draft_window, "confirm": spec.confirm_window},
-            "factors": list(spec.factors),
-            "datasets": list(spec.datasets),
-            "uses_ai_evidence": spec.uses_ai_evidence,
-            "params": dict(spec.params),
-            "description": spec.description,
-            "source_sha256": spec.source_sha256,
-        }
+        if confirm_window is not None and spec.confirm_window != confirm_window:
+            continue
+        if compact:
+            entry: dict[str, Any] = {
+                "id": spec.id,
+                "name": spec.name,
+                "version": spec.version,
+                "visibility": spec.visibility,
+                "category": spec.category,
+                "schedule": {"draft": spec.draft_window, "confirm": spec.confirm_window},
+                "uses_ai_evidence": spec.uses_ai_evidence,
+                "rebalance_mode": spec.rebalance_mode,
+            }
+        else:
+            entry = {
+                "id": spec.id,
+                "name": spec.name,
+                "version": spec.version,
+                "visibility": spec.visibility,
+                "category": spec.category,
+                "schedule": {"draft": spec.draft_window, "confirm": spec.confirm_window},
+                "factors": list(spec.factors),
+                "datasets": list(spec.datasets),
+                "uses_ai_evidence": spec.uses_ai_evidence,
+                "params": dict(spec.params),
+                "description": spec.description,
+                "source_sha256": spec.source_sha256,
+            }
         if include_path and spec.source_path is not None:
             entry["source_path"] = str(spec.source_path)
         items.append(entry)

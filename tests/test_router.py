@@ -1518,6 +1518,121 @@ class RouterAndHealthTests(unittest.TestCase):
                 [("fuyao", "FIELD_NOT_PROVIDED"), ("tencent", "FIELD_NOT_PROVIDED")],
             )
 
+    def test_fetch_market_context_ttl_cache_workspace_isolation_and_fast_fallback(self) -> None:
+        from data.router import clear_market_context_cache, fetch_market_context
+
+        clear_market_context_cache()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ws_a = Path(tmp) / "ws_a"
+                ws_b = Path(tmp) / "ws_b"
+                settings_a = _make_settings(ws_a, creds={"FUYAO_API_KEY": "fk"})
+                settings_b = _make_settings(ws_b, creds={"FUYAO_API_KEY": "fk"})
+
+                snap_ok = DataResult(
+                    dataset="market_snapshot",
+                    source="fuyao",
+                    endpoint="/api/a-share/prices/snapshot",
+                    requested_at=datetime(2026, 11, 26, 9, 26, tzinfo=SHANGHAI),
+                    as_of=datetime(2026, 11, 26, 9, 26, tzinfo=SHANGHAI),
+                    records=[
+                        {"symbol": "600000.SH", "pct_change": 1.2, "amount": 1000.0},
+                        {"symbol": "000001.SZ", "pct_change": -0.5, "amount": 500.0},
+                    ],
+                )
+                idx_rows = [
+                    {"symbol": "000001.SH", "name": "上证指数", "last": 3300.0, "change_pct": 0.4}
+                ]
+
+                # 1) 同工作区 60 秒内连续调用仅拉取 1 次，且返回深拷贝防调用方污染缓存
+                with (
+                    patch("data.fuyao.fetch_market_snapshot", return_value=snap_ok) as fy_snap,
+                    patch("data.fuyao.fetch_index_snapshot", return_value=(idx_rows, snap_ok.as_of, [])) as fy_idx,
+                    patch("data.sina.fetch_market_snapshot") as sina_snap,
+                ):
+                    c1 = fetch_market_context(settings_a, allow_slow_fallback=False)
+                    self.assertIsNotNone(c1)
+                    assert c1 is not None
+                    c1["advancing"] = 999
+                    c1["indices"][0]["last"] = -1.0
+
+                    c2 = fetch_market_context(settings_a, allow_slow_fallback=False)
+                    self.assertIsNotNone(c2)
+                    assert c2 is not None
+                    self.assertEqual(c2["advancing"], 1)
+                    self.assertEqual(c2["declining"], 1)
+                    self.assertEqual(c2["indices"][0]["last"], 3300.0)
+                    self.assertEqual(fy_snap.call_count, 1)
+                    self.assertEqual(fy_idx.call_count, 1)
+                    sina_snap.assert_not_called()
+
+                    # 2) 不同工作区缓存严格隔离
+                    c_b = fetch_market_context(settings_b, allow_slow_fallback=False)
+                    self.assertIsNotNone(c_b)
+                    self.assertEqual(fy_snap.call_count, 2)
+                    self.assertEqual(fy_idx.call_count, 2)
+
+                # 3) allow_slow_fallback=False 且主源扶摇超时时：绝不回退新浪分页，也不回退陈旧 last_good，快速降级返回仅有指数
+                clear_market_context_cache()
+                last_good = settings_a.path("data") / "last_good" / "market_snapshot.json"
+                last_good.parent.mkdir(parents=True, exist_ok=True)
+                last_good.write_text(json.dumps(snap_ok.to_dict(), ensure_ascii=False), encoding="utf-8")
+
+                with (
+                    patch("data.fuyao.fetch_market_snapshot", side_effect=SourceError("TIMEOUT", "fuyao timeout")) as fy_snap_to,
+                    patch("data.sina.fetch_market_snapshot") as sina_snap_no,
+                    patch("data.fuyao.fetch_index_snapshot", return_value=(idx_rows, snap_ok.as_of, [])) as fy_idx_ok,
+                ):
+                    degraded = fetch_market_context(settings_a, allow_slow_fallback=False)
+                    self.assertIsNotNone(degraded)
+                    assert degraded is not None
+                    self.assertNotIn("advancing", degraded)
+                    self.assertEqual(degraded["indices"], idx_rows)
+                    self.assertEqual(degraded["source"], "fuyao")
+                    self.assertEqual(fy_snap_to.call_count, 1)
+                    self.assertEqual(fy_idx_ok.call_count, 1)
+                    sina_snap_no.assert_not_called()
+
+                    # 同工作区在 TTL 内再次调用直接复用降级结果，不重复触发超时风暴
+                    degraded2 = fetch_market_context(settings_a, allow_slow_fallback=False)
+                    self.assertEqual(degraded2, degraded)
+                    self.assertEqual(fy_snap_to.call_count, 1)
+
+                # 4) 指数快照也失败时快速降级返回 None，且仍不回退新浪
+                clear_market_context_cache()
+                with (
+                    patch("data.fuyao.fetch_market_snapshot", side_effect=SourceError("TIMEOUT", "fuyao timeout")),
+                    patch("data.fuyao.fetch_index_snapshot", side_effect=SourceError("TIMEOUT", "index timeout")),
+                    patch("data.sina.fetch_market_snapshot") as sina_snap_none,
+                ):
+                    none_ctx = fetch_market_context(settings_a, allow_slow_fallback=False)
+                    self.assertIsNone(none_ctx)
+                    sina_snap_none.assert_not_called()
+
+                # 5) 默认 allow_slow_fallback=True 保持向后兼容，允许回退新浪
+                clear_market_context_cache()
+                sina_ok = DataResult(
+                    dataset="market_snapshot",
+                    source="sina",
+                    endpoint="/sina",
+                    requested_at=datetime(2026, 11, 26, 15, 5, tzinfo=SHANGHAI),
+                    received_at=datetime(2026, 11, 26, 15, 5, tzinfo=SHANGHAI),
+                    records=[{"symbol": "600000.SH", "pct_change": 2.5, "amount": 800.0}],
+                )
+                with (
+                    patch("data.fuyao.fetch_market_snapshot", side_effect=SourceError("TIMEOUT", "fuyao timeout")),
+                    patch("data.fuyao.fetch_index_snapshot", side_effect=SourceError("TIMEOUT", "index timeout")),
+                    patch("data.sina.fetch_market_snapshot", return_value=sina_ok) as sina_snap_fb,
+                ):
+                    fb_ctx = fetch_market_context(settings_a, allow_slow_fallback=True)
+                    self.assertIsNotNone(fb_ctx)
+                    assert fb_ctx is not None
+                    self.assertEqual(fb_ctx["advancing"], 1)
+                    self.assertEqual(fb_ctx["source"], "sina")
+                    self.assertEqual(sina_snap_fb.call_count, 1)
+        finally:
+            clear_market_context_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

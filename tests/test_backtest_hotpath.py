@@ -521,9 +521,28 @@ class TestRunCheckExitSymbolsFiltering(unittest.TestCase):
                     "schedule": {"draft": "post_close", "confirm": "none"},
                     "factors": (),
                     "datasets": ("realtime_quote",) + pit_ds_names,
+                    "exit_datasets": pit_ds_names,
                     "uses_ai_evidence": False,
                     "params": {},
                     "description": "test pit exit",
+                },
+                screen_post_close=lambda c, p: None,
+                check_exit=check_exit_fn,
+            )
+        )
+        s_reg.register(
+            validate_strategy(
+                {
+                    "id": "pit_exit_default_skip",
+                    "name": "pit_exit_default_skip",
+                    "version": "1.0.0",
+                    "visibility": "public",
+                    "schedule": {"draft": "post_close", "confirm": "none"},
+                    "factors": (),
+                    "datasets": ("realtime_quote",) + pit_ds_names,
+                    "uses_ai_evidence": False,
+                    "params": {},
+                    "description": "default run_check_exit skips PIT tables",
                 },
                 screen_post_close=lambda c, p: None,
                 check_exit=check_exit_fn,
@@ -581,6 +600,14 @@ class TestRunCheckExitSymbolsFiltering(unittest.TestCase):
                         self.assertNotIn("symbols", pit_calls[ds_name])
                         self.assertEqual(seen_objs[ds_name], source_rows[ds_name])
                         self.assertIsNot(seen_objs[ds_name], source_rows[ds_name])
+
+                # 未声明 exit_datasets 时默认不预拉 6 张 PIT 表
+                pit_calls.clear()
+                seen_objs.clear()
+                run_check_exit("pit_exit_default_skip", positions, as_of, strategy_registry=s_reg, fetcher=Fetcher())
+                self.assertEqual(pit_calls, {})
+                for ds_name in pit_ds_names:
+                    self.assertIsNone(seen_objs[ds_name])
 
 
 class TestDemoMomentumLiquidHotpathParity(unittest.TestCase):

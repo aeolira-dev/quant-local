@@ -69,7 +69,7 @@ from entry.workspace import (
 )
 from ledger import list_runs
 from report import SanitizeContext, build_sanitize_context, sanitize_data, sanitize_text
-from strategies import StrategyRegistry
+from strategies import CONFIRM_WINDOWS, StrategyRegistry
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "quant-local"
@@ -499,6 +499,16 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "enum": ["public", "private"],
                         "description": "可选过滤：public 或 private。",
                     },
+                    "confirm_window": {
+                        "type": "string",
+                        "enum": list(CONFIRM_WINDOWS),
+                        "description": "可选按交易前复核窗口过滤（如 pre_open_auction、post_auction_0926、pre_close_1450、none）。",
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "是否返回精简摘要（省略超长 params/description/factors/datasets，避免多策略列表被截断；默认 false）。",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -561,6 +571,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "auto_sim": {"type": "boolean", "default": False, "description": "是否自动按策略退出检查卖出并按复核结果买入推进前向模拟账户（同 run_id 防重）。"},
                     "export_report": {"type": "boolean", "default": True, "description": "是否同时导出脱敏 HTML 研报与对话摘要。"},
                     "refresh_portal": {"type": "boolean", "default": True, "description": "完成后是否刷新模拟盘中心与全站根入口（默认 true；批量串行跑多策略时可传 false，全部结束后统一调用 quant_refresh_portal）。"},
+                    "compact": {"type": "boolean", "default": False, "description": "是否返回精简载荷（仅裁剪返回体：sim.exit_advices 仅保留非 hold 明细并附 hold_count、sim.skipped_buys 摘要与原因计数、report 使用精简摘要，离线 HTML 研报与不可变 runs/ 归档保持完整不变；默认 false）。"},
                 },
                 "required": ["strategy_id"],
                 "additionalProperties": False,
@@ -1236,9 +1247,15 @@ class QuantMCPServer:
         vis = _optional_str(args, "visibility")
         if vis is not None and vis not in ("public", "private"):
             raise ValueError(f"visibility 必须为 'public' 或 'private': {vis!r}")
+        confirm_window = _optional_str(args, "confirm_window")
+        if confirm_window is not None and confirm_window not in CONFIRM_WINDOWS:
+            raise ValueError(f"confirm_window 必须为 {CONFIRM_WINDOWS} 之一: {confirm_window!r}")
+        compact = _optional_bool(args, "compact", False)
         items = list_strategy_summaries(
             settings,
             visibility=vis,
+            confirm_window=confirm_window,
+            compact=compact,
             include_path=False,
             strategy_registry=self._strategy_registry,
         )
@@ -1290,6 +1307,7 @@ class QuantMCPServer:
         auto_sim = _optional_bool(args, "auto_sim", False)
         do_export = _optional_bool(args, "export_report", True)
         refresh_portal = _optional_bool(args, "refresh_portal", True)
+        compact = _optional_bool(args, "compact", False)
         res = execute_confirm(
             settings,
             strategy_id,
@@ -1301,6 +1319,7 @@ class QuantMCPServer:
             auto_sim=auto_sim,
             export_html=do_export,
             refresh_portal=refresh_portal,
+            compact=compact,
             strategy_registry=self._strategy_registry,
             fetcher=self._fetcher,
             now=self._current_now(),
@@ -2307,11 +2326,21 @@ class QuantMCPServer:
                         stale_warn,
                         self._sanitize_ctx(used_settings),
                     )
-                safe_text = json.dumps(
-                    cleaned,
-                    ensure_ascii=False,
-                    indent=2,
-                    allow_nan=False,
+                is_compact_req = isinstance(arguments, dict) and arguments.get("compact") is True
+                safe_text = (
+                    json.dumps(
+                        cleaned,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    )
+                    if is_compact_req
+                    else json.dumps(
+                        cleaned,
+                        ensure_ascii=False,
+                        indent=2,
+                        allow_nan=False,
+                    )
                 )
                 return {
                     "content": [{"type": "text", "text": safe_text}],

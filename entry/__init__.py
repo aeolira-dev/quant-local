@@ -3,6 +3,7 @@
 from entry.workspace import (
     EntryError,
     check_trading_day_if_scheduled,
+    clear_trading_day_cache,
     execute_account_init,
     execute_account_list,
     execute_account_mark,
@@ -94,6 +95,7 @@ __all__ = [
     "build_parser",
     "build_schedule_specs",
     "check_trading_day_if_scheduled",
+    "clear_trading_day_cache",
     "earliest_datetime_for",
     "execute_account_init",
     "execute_account_list",

@@ -1,6 +1,8 @@
 """可解释策略库、注册表与两段式运行器。"""
 
 from strategies.registry import (
+    CONFIRM_WINDOWS,
+    DRAFT_WINDOWS,
     StrategyRegistry,
     StrategyRegistryError,
     StrategySpec,
@@ -15,6 +17,8 @@ from strategies.runner import (
 )
 
 __all__ = [
+    "CONFIRM_WINDOWS",
+    "DRAFT_WINDOWS",
     "StrategyContext",
     "StrategyExecutionError",
     "StrategyRegistry",

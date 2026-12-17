@@ -1029,6 +1029,11 @@ class ShareholderFactorsAndContextTests(unittest.TestCase):
                     "equity_pledge",
                     "share_float",
                 ),
+                "exit_datasets": (
+                    "holder_trade",
+                    "equity_pledge",
+                    "share_float",
+                ),
                 "uses_ai_evidence": False,
                 "params": {},
                 "description": "test shareholder context",
@@ -1090,7 +1095,8 @@ class ShareholderFactorsAndContextTests(unittest.TestCase):
         self.assertIsNone(observed["draft"]["sf_leak"])
         self.assertAlmostEqual(observed["draft"]["f_ep"].value, 1.2, places=6)
 
-        # check_exit 同样具备只读 PIT 过滤
+        # check_exit 仅按显式 exit_datasets 按需预拉并具备只读 PIT 过滤
+        seen_fetches.clear()
         advices = run_check_exit(
             "test_sh_strat",
             [
@@ -1102,6 +1108,7 @@ class ShareholderFactorsAndContextTests(unittest.TestCase):
             fetcher=fake_fetcher,
         )
         self.assertEqual(len(advices), 2)
+        self.assertEqual(set(seen_fetches), {"holder_trade", "equity_pledge", "share_float"})
         self.assertEqual(observed["exit"]["ep_ok"]["pledge_ratio"], 1.2)
         self.assertIsNone(observed["exit"]["ep_leak"])
         self.assertEqual(observed["exit"]["sf_ok"]["upcoming_float_ratio_pct"], 0.8)
