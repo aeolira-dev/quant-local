@@ -42,5 +42,5 @@ Drive the decoupled local A-share quantitative system via the `quant-local` MCP 
 ## Updating the Local Plugin (CLI, One-Way Only)
 
 - Audit drift / isolation state: `uv run python -m entry plugin status --fetch`
-- Pull upstream updates into the read-only production runtime (`uv sync --frozen` + Rust rebuild if needed + atomic `plugin.json`/`SKILL.md`/`mcp_config.json` refresh): `uv run python -m entry plugin sync` (or `--ref v0.2.4` to pin a release tag).
+- Pull upstream updates into the read-only production runtime (`uv sync --frozen` + Rust rebuild if needed + atomic `plugin.json`/`SKILL.md`/`mcp_config.json` refresh): `uv run python -m entry plugin sync` (or `--ref v0.2.6` to pin a release tag).
 - Never resolve local runtime drift by committing inside the production directory; either discard unintended local changes with `--reset-to-upstream` (after confirming with the user) or land changes in the upstream repo first.
